@@ -2,18 +2,20 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use sec_kit_core::{AuditRun, Profile, ScanConfig, ScanReport, Severity};
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
+use sec_kit_remediate::{apply_all, default_remediators, plan_all, snapshot};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
+use sec_kit_report::{crosswalk, drift as drift_report, pdf, sarif};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "sec-kit",
     version,
-    about = "Read-only cybersecurity hardening, PQ readiness, AI/MCP safety, and FinOps audit toolkit",
+    about = "Read-only-first cybersecurity hardening, PQ readiness, AI/MCP safety, and FinOps audit toolkit",
     long_about = None
 )]
 struct Cli {
@@ -25,9 +27,17 @@ struct Cli {
 enum Command {
     /// Run host, repository, AI-stack, and domain audits.
     Scan(ScanArgs),
+    /// Preview safe remediations as unified diffs. Never writes to disk.
+    Diff(PlanArgs),
+    /// Apply approved remediations with an atomic rollback snapshot.
+    Apply(ApplyArgs),
+    /// Verify hashes and roll back a snapshot.
+    Undo(UndoArgs),
+    /// Render a saved scan report as JSON, SARIF, or PDF.
+    Report(ReportArgs),
     /// List the read-only checks this build can run.
     Checks,
-    /// Model Context Protocol server (read-only).
+    /// Model Context Protocol server (read-only, diff-only).
     Mcp {
         #[command(subcommand)]
         action: McpAction,
@@ -48,21 +58,83 @@ struct ScanArgs {
     /// Skip all network probes.
     #[arg(long)]
     offline: bool,
+    /// Compare against a previous JSON report and report drift.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
     /// Output format.
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
-    /// Write the report to a file instead of stdout.
+    /// Write output to a file instead of stdout.
+    #[arg(long = "out", alias = "output")]
+    out: Option<PathBuf>,
+    /// Exit 1 when a finding at or above this severity exists (default: high).
     #[arg(long)]
-    output: Option<PathBuf>,
+    fail_on: Option<String>,
     /// Suppress human-readable status lines.
     #[arg(long)]
     quiet: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct PlanArgs {
+    /// Capability tier: starter, pro, or agency. Family is read-only.
+    #[arg(long, default_value = "starter")]
+    profile: String,
+    /// Workspace whose `.env` and configs are considered.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Emit JSON instead of unified diffs.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ApplyArgs {
+    #[arg(long, default_value = "starter")]
+    profile: String,
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Confirm the mutation. Without this flag nothing is written.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct UndoArgs {
+    /// Snapshot ID to restore.
+    snapshot_id: String,
+    /// Overwrite locally modified targets.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ReportArgs {
+    /// Saved scan report (JSON).
+    #[arg(long)]
+    input: PathBuf,
+    /// Output format.
+    #[arg(long, value_enum, default_value = "pdf")]
+    format: ReportFormat,
+    /// Agency branding file (`brand.toml`).
+    #[arg(long)]
+    brand_config: Option<PathBuf>,
+    #[arg(long = "out", alias = "output")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
+    Sarif,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportFormat {
+    Json,
+    Sarif,
+    Pdf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -77,7 +149,7 @@ async fn main() -> ExitCode {
     match run(cli).await {
         // 0 = no High/Critical findings.
         Ok(false) => ExitCode::SUCCESS,
-        // 1 = High or Critical findings present (CI gate).
+        // 1 = High or Critical findings / regressions present (CI gate).
         Ok(true) => ExitCode::from(1),
         // 2 = runtime/CLI error.
         Err(error) => {
@@ -90,6 +162,10 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Scan(args) => scan(args).await,
+        Command::Diff(args) => diff(args),
+        Command::Apply(args) => apply(args),
+        Command::Undo(args) => undo(args),
+        Command::Report(args) => report(args),
         Command::Checks => {
             print_checks();
             Ok(false)
@@ -103,12 +179,21 @@ async fn run(cli: Cli) -> Result<bool> {
     }
 }
 
+fn parse_profile(value: &str) -> Result<Profile> {
+    value
+        .parse::<Profile>()
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
 async fn scan(args: ScanArgs) -> Result<bool> {
     let started = Instant::now();
-    let profile = args
-        .profile
-        .parse::<Profile>()
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let profile = parse_profile(&args.profile)?;
+    let fail_on = match args.fail_on.as_deref() {
+        Some(value) => value
+            .parse::<Severity>()
+            .map_err(|error| anyhow::anyhow!(error))?,
+        None => Severity::High,
+    };
 
     let config = ScanConfig {
         profile,
@@ -130,7 +215,7 @@ async fn scan(args: ScanArgs) -> Result<bool> {
 
     for path in &config.target_paths {
         if !path.is_dir() {
-            anyhow::bail!("--path is not a directory: {}", path.display());
+            bail!("--path is not a directory: {}", path.display());
         }
         let root = path
             .canonicalize()
@@ -139,18 +224,20 @@ async fn scan(args: ScanArgs) -> Result<bool> {
             &mut report,
             audit_repo(&root, profile, &RepoAuditOptions::default()),
         );
-        let ai_findings = ai_stack::scan_ai_configs(std::slice::from_ref(&root), profile);
         report.checks_run += 1;
-        report.findings.extend(ai_findings);
+        report.findings.extend(ai_stack::scan_ai_configs(
+            std::slice::from_ref(&root),
+            profile,
+        ));
         targets.push(format!("repo:{}", root.display()));
     }
 
     if !config.target_domains.is_empty() {
         if config.offline_only {
-            anyhow::bail!("--offline cannot be combined with --domain");
+            bail!("--offline cannot be combined with --domain");
         }
         if !profile.allows_network_probes() {
-            anyhow::bail!("network probes require the starter profile or higher");
+            bail!("network probes require the starter profile or higher");
         }
         for domain in &config.target_domains {
             merge(
@@ -163,26 +250,192 @@ async fn scan(args: ScanArgs) -> Result<bool> {
 
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
     report.sort();
     let report = report.sanitized();
 
-    let rendered = match args.format {
-        OutputFormat::Text => render_text(&report),
-        OutputFormat::Json => serde_json::to_string_pretty(&report)?,
+    // Baseline drift (Spec 04 §5.2).
+    let mut regression = false;
+    let drift = match &args.baseline {
+        Some(path) => {
+            let baseline = drift_report::load_baseline(path)?;
+            let result = drift_report::drift(&report, &baseline);
+            regression = result.has_new_at_or_above(fail_on);
+            Some(result)
+        }
+        None => None,
     };
 
-    match args.output {
-        Some(path) => {
-            std::fs::write(&path, format!("{rendered}\n"))
-                .with_context(|| format!("failed to write {}", path.display()))?;
-            if !args.quiet {
-                eprintln!("report written to {}", path.display());
+    let rendered = match args.format {
+        OutputFormat::Text => {
+            let mut text = render_text(&report);
+            if let Some(drift) = &drift {
+                text.push_str(&render_drift(drift));
             }
+            text
         }
-        None => println!("{rendered}"),
+        OutputFormat::Json => {
+            let mut value = serde_json::to_value(&report)?;
+            if let Some(drift) = &drift {
+                value["drift"] = serde_json::to_value(drift)?;
+            }
+            serde_json::to_string_pretty(&value)?
+        }
+        OutputFormat::Sarif => {
+            let mut value = sarif::to_sarif(&report);
+            if let Some(drift) = &drift {
+                value["runs"][0]["properties"]["drift"] = serde_json::to_value(drift)?;
+            }
+            serde_json::to_string_pretty(&value)?
+        }
+    };
+
+    emit(&rendered, args.out.as_deref(), args.quiet)?;
+
+    Ok(report.has_at_or_above(fail_on) || regression)
+}
+
+fn diff(args: PlanArgs) -> Result<bool> {
+    let profile = parse_profile(&args.profile)?;
+    let workspace = args
+        .path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", args.path.display()))?;
+    let home = home_dir()?;
+
+    let mut report = ScanReport::new(profile, workspace.display().to_string());
+    merge(&mut report, current_host_adapter().audit(profile));
+    merge(
+        &mut report,
+        audit_repo(&workspace, profile, &RepoAuditOptions::default()),
+    );
+
+    let remediators = default_remediators(&home, &workspace);
+    let actions = plan_all(&remediators, &report.findings, profile)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&actions)?);
+        return Ok(false);
     }
 
-    Ok(report.has_at_or_above(Severity::High))
+    if actions.is_empty() {
+        println!(
+            "No applicable remediations for profile={} at {}",
+            profile,
+            workspace.display()
+        );
+        return Ok(false);
+    }
+
+    for action in &actions {
+        println!(
+            "# {} — {} ({})\n{}",
+            action.finding_id, action.description, action.action_id, action.unified_diff
+        );
+    }
+    if !actions.iter().any(|action| action.requires_elevation) {
+        println!("# dry run: no files were modified. Apply with `sec-kit apply --yes`.");
+    }
+    Ok(false)
+}
+
+fn apply(args: ApplyArgs) -> Result<bool> {
+    let profile = parse_profile(&args.profile)?;
+    if !profile.allows_remediation() {
+        bail!("profile `family` is read-only; remediation requires starter or higher");
+    }
+    let workspace = args
+        .path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", args.path.display()))?;
+    let home = home_dir()?;
+
+    let mut report = ScanReport::new(profile, workspace.display().to_string());
+    merge(&mut report, current_host_adapter().audit(profile));
+    merge(
+        &mut report,
+        audit_repo(&workspace, profile, &RepoAuditOptions::default()),
+    );
+
+    let remediators = default_remediators(&home, &workspace);
+    let actions = plan_all(&remediators, &report.findings, profile)?;
+
+    if actions.is_empty() {
+        println!("No applicable remediations.");
+        return Ok(false);
+    }
+
+    if !args.yes {
+        println!("Planned actions (dry run — nothing written):");
+        for action in &actions {
+            println!("  {} — {}", action.finding_id, action.description);
+        }
+        println!("\nRe-run with `--yes` to apply.");
+        return Ok(false);
+    }
+
+    let directory = apply_all(&remediators, &actions)?;
+    let snapshot_id = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    println!(
+        "Applied {} action(s). Snapshot: {snapshot_id}",
+        actions.len()
+    );
+    println!("Roll back with `sec-kit undo {snapshot_id}`.");
+    Ok(false)
+}
+
+fn undo(args: UndoArgs) -> Result<bool> {
+    let outcome = snapshot::undo(&args.snapshot_id, args.force)?;
+    println!(
+        "Restored {} file(s) from snapshot {}:",
+        outcome.restored.len(),
+        outcome.snapshot_id
+    );
+    for path in &outcome.restored {
+        println!("  {}", path.display());
+    }
+    Ok(false)
+}
+
+fn report(args: ReportArgs) -> Result<bool> {
+    let raw = std::fs::read_to_string(&args.input)
+        .with_context(|| format!("cannot read {}", args.input.display()))?;
+    let report: ScanReport = serde_json::from_str(&raw)
+        .with_context(|| format!("{} is not a scan report", args.input.display()))?;
+
+    match args.format {
+        ReportFormat::Json => {
+            let text = serde_json::to_string_pretty(&report.sanitized())?;
+            emit(&text, args.out.as_deref(), false)?;
+        }
+        ReportFormat::Sarif => {
+            let text = serde_json::to_string_pretty(&sarif::to_sarif(&report))?;
+            emit(&text, args.out.as_deref(), false)?;
+        }
+        ReportFormat::Pdf => {
+            let brand = match &args.brand_config {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("cannot read {}", path.display()))?;
+                    pdf::BrandConfig::parse_toml(&text)
+                }
+                None => pdf::BrandConfig::default(),
+            };
+            let bytes = pdf::render_pdf(&report, &brand)?;
+            match args.out {
+                Some(path) => {
+                    std::fs::write(&path, &bytes)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
+                }
+                None => bail!("--out is required for PDF output (binary stdout is not supported)"),
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn merge(report: &mut ScanReport, run: AuditRun) {
@@ -190,6 +443,44 @@ fn merge(report: &mut ScanReport, run: AuditRun) {
     report.checks_skipped += run.checks_skipped;
     report.findings.extend(run.findings);
     report.errors.extend(run.errors);
+}
+
+fn emit(rendered: &str, out: Option<&std::path::Path>, quiet: bool) -> Result<()> {
+    match out {
+        Some(path) => {
+            std::fs::write(path, format!("{rendered}\n"))
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            if !quiet {
+                eprintln!("report written to {}", path.display());
+            }
+        }
+        None => println!("{rendered}"),
+    }
+    Ok(())
+}
+
+fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .context("cannot determine home directory")
+}
+
+fn render_drift(drift: &drift_report::DriftReport) -> String {
+    let (new, resolved, unchanged) = drift.counts();
+    let mut out =
+        format!("\ndrift vs baseline: {new} new, {resolved} resolved, {unchanged} unchanged\n");
+    for finding in &drift.new_findings {
+        out.push_str(&format!(
+            "  + [{}] {}\n",
+            finding.severity.as_str().to_uppercase(),
+            finding.rule_id
+        ));
+    }
+    for finding in &drift.resolved_findings {
+        out.push_str(&format!("  - {}\n", finding.rule_id));
+    }
+    out
 }
 
 fn render_text(report: &ScanReport) -> String {
@@ -229,6 +520,12 @@ fn render_text(report: &ScanReport) -> String {
         }
         if !finding.remediation.is_empty() {
             out.push_str(&format!("  fix: {}\n", finding.remediation));
+        }
+        if !finding.compliance_tags.is_empty() {
+            out.push_str(&format!(
+                "  controls: {}\n",
+                finding.compliance_tags.join(", ")
+            ));
         }
         if finding.auto_fixable {
             out.push_str("  fixable: yes\n");
@@ -278,5 +575,7 @@ fn print_checks() {
     );
     println!("MCP-      AI & MCP safety     MCP-001..009");
     println!("CODE-     static code         CODE-001..010");
-    println!("FINOPS-   cost leaks          FINOPS-001..004");
+    println!("FINOPS-   cost leaks          FINOPS-001..004 (agency profile)");
+    println!();
+    println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot>");
 }

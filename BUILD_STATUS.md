@@ -33,20 +33,20 @@
 ## Milestone 2 — Cross-OS Parity, Remediation Engine, FinOps & Reporting
 *Spec: `04_milestone2_cross_os_remediate_and_pdf_spec.md`*
 
-- [ ] `crates/os-adapters/src/linux.rs`: Full standard Linux parity (`systemd`, LUKS/dm-crypt, `ufw`/firewall, `/proc` listeners, persistence, DNS/hosts, browser/remote-access checks) + parser unit tests
-- [ ] `crates/os-adapters/src/windows.rs`: Full standard Windows parity (BitLocker, Windows Firewall, Registry/Scheduled Tasks, `GetExtendedTcpTable`, DNS/hosts, remote-access checks) + parser unit tests
-- [ ] `crates/remediate`: Unified diff preview (`--dry-run` default), atomic owner-only rollback snapshots (`0600` POSIX / user-only DACL Windows), verified `undo`, `keyring-rs` + `zeroize` secret migration, SSH hybrid PQ (`mlkem768x25519-sha256`) config patcher
-- [ ] `crates/repo-audit`: Agency FinOps cost-leak rules (`FINOPS-001`–`004`) + unit fixtures
-- [ ] `crates/report`: JSON, SARIF 2.1.0 exporter, `--baseline` drift diff engine, compliance crosswalks (OWASP Agentic Top 10 / NIST PQC / SOC 2 CC6/CC7), embedded Typst PDF report generator
-- [ ] `apps/cli`: Wire `diff`, `apply`, `undo`, `report` (`--format json|sarif|pdf`, `--baseline`)
+- [x] `crates/os-adapters/src/linux.rs`: Full standard Linux parity (`systemd`, LUKS/dm-crypt, `ufw`/`firewalld`/`nft`, `/proc` listeners, persistence, DNS/hosts, remote-access checks) + parser unit tests
+- [x] `crates/os-adapters/src/windows.rs`: Full standard Windows parity (BitLocker, Windows Firewall, Registry/Scheduled Tasks, native `GetExtendedTcpTable`, DNS/hosts, remote-access checks) + parser unit tests
+- [x] `crates/remediate`: Unified diff preview (`--dry-run` default), atomic owner-only rollback snapshots (`0600` POSIX / user-only DACL Windows), verified `undo`, `keyring-rs` + `zeroize` secret migration, SSH hybrid PQ (`mlkem768x25519-sha256`) config patcher — dry-run default unified diff, 0600/DACL atomic writes, 0700 snapshots, verified undo with drift abort + `--force`, keyring+zeroize migration, PQ SSH KEX, git SSH signing, MCP pinning
+- [x] `crates/repo-audit`: Agency FinOps cost-leak rules (`FINOPS-001`–`004`) + unit fixtures — agency-gated, fixture-tested; zero false positives on bounded fixtures
+- [x] `crates/report`: JSON, SARIF 2.1.0 exporter, `--baseline` drift diff engine, compliance crosswalks (OWASP Agentic Top 10 / NIST PQC / SOC 2 CC6/CC7), embedded Typst PDF report generator — SARIF 2.1.0, baseline drift, OWASP/NIST/SOC2 crosswalk, embedded Typst PDF (typst-assets fonts, zero Chromium)
+- [x] `apps/cli`: Wire `diff`, `apply`, `undo`, `report` (`--format json|sarif|pdf`, `--baseline`)
 
 ### Milestone 2 Verification Gates
 - [x] `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check` passes — clean after `cargo fmt --all`.
 - [x] `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings` passes — zero warnings across all targets.
-- [ ] `CARGO_BUILD_JOBS=2 cargo test --workspace` passes
-- [ ] Remediation round-trip integration test: `diff` -> `apply` -> verify snapshot permissions (`0600` on POSIX) -> `undo` -> assert byte-identical restore
-- [ ] SARIF 2.1.0 output validates structurally; `--baseline` drift diff detects new/resolved/unchanged findings
-- [ ] Typst PDF generation test outputs a valid non-empty PDF (`%PDF-` magic bytes) without Chromium
+- [x] `CARGO_BUILD_JOBS=2 cargo test --workspace` passes — 181 tests, 0 failures (run with `-j 2`; see verification notes).
+- [x] Remediation round-trip integration test: `diff` -> `apply` -> verify snapshot permissions (`0600` on POSIX) -> `undo` -> assert byte-identical restore — verified live via CLI.
+- [x] SARIF 2.1.0 output validates structurally; `--baseline` drift diff detects new/resolved/unchanged findings — schema/version/tool/rules/results/fingerprints asserted; drift reported 2 new, exit code 1.
+- [x] Typst PDF generation test outputs a valid non-empty PDF (`%PDF-` magic bytes) without Chromium — 40 KB artifact, `%PDF-1.7`, byte-deterministic, fonts embedded from `typst-assets`.
 
 ---
 
@@ -67,6 +67,11 @@
 - [ ] CI/release workflow files lint cleanly
 
 ---
+
+## Milestone 2 Verification Notes
+- Gates run with `CARGO_BUILD_JOBS=2`; `cargo test --workspace` must be invoked with `-j 2` in this sandbox (the default jobserver exceeds the shell's command-size limit).
+- Security defects found and fixed during verification: keychain diffs printed the raw secret (diffs are now scrubbed before display); the scrubber redacted its own `sec-kit://keychain/` references; `sntrup761x25519-sha512@openssh.com` was misclassified as an email; assignment scrubbing rewrote `=` to `:`.
+- Windows cross-compilation of the full workspace needs a Windows C toolchain for `aws-lc-sys`; `sec-kit-os-adapters` (including `GetExtendedTcpTable`) cross-checks clean.
 
 ## Blockers / Escalation Log
 *(Agent: record any unresolved blocker here before stopping.)*

@@ -1,0 +1,856 @@
+//! Deterministic, reversible hardening actions (Spec 04 §3.4).
+
+pub mod diff;
+pub mod snapshot;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use sec_kit_core::{Finding, Profile};
+use zeroize::Zeroizing;
+
+use crate::diff::unified_diff;
+
+use crate::diff::UnifiedDiff;
+use crate::snapshot::{SnapshotTransaction, atomic_write_owner_only, sha256_hex};
+
+/// A single reversible change.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlannedAction {
+    pub action_id: String,
+    pub finding_id: String,
+    pub profile: Profile,
+    pub description: String,
+    pub target_path: Option<PathBuf>,
+    /// Always redacted before display.
+    pub unified_diff: String,
+    /// Always false for Family/Starter.
+    pub requires_elevation: bool,
+}
+
+impl PlannedAction {
+    pub fn is_noop(&self) -> bool {
+        self.unified_diff.trim().is_empty()
+    }
+}
+
+/// Implemented by every concrete remediator.
+pub trait Remediator: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn min_profile(&self) -> Profile;
+    fn can_handle(&self, finding: &Finding) -> bool;
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>>;
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()>;
+}
+
+/// Redact a rendered diff before it is stored or displayed.
+///
+/// Spec 04 §3.1: `unified_diff` is always redacted before display. The patch is
+/// recomputed from the live file at apply time, so redaction never affects what
+/// is written.
+fn safe_diff(diff: UnifiedDiff) -> String {
+    sec_kit_core::scrub(&diff.text).text
+}
+
+/// Where secrets are stored by the keychain migrator.
+pub trait KeyStore: Send + Sync {
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<()>;
+}
+
+/// OS keychain backed by `keyring`.
+pub struct OsKeychain;
+
+impl KeyStore for OsKeychain {
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+        let entry =
+            keyring::Entry::new(service, account).context("cannot open OS keychain entry")?;
+        entry
+            .set_password(secret)
+            .context("cannot write secret to the OS keychain")
+    }
+}
+
+/// In-memory store used by tests and dry runs.
+#[derive(Default)]
+pub struct MemoryKeyStore {
+    entries: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+impl KeyStore for MemoryKeyStore {
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<()> {
+        self.entries.lock().expect("key store lock").push((
+            service.to_owned(),
+            account.to_owned(),
+            secret.to_owned(),
+        ));
+        Ok(())
+    }
+}
+
+/// Secret keys migrated from `.env` / `token.json`.
+const SECRET_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+    "REPLICATE_API_TOKEN",
+    "HUGGINGFACE_API_TOKEN",
+    "HF_TOKEN",
+    "STRIPE_SECRET_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+];
+
+// ---------------------------------------------------------------- SSH PQ
+
+/// Inserts or updates the hybrid PQ `KexAlgorithms` line in `~/.ssh/config`.
+pub struct SshPqHardener {
+    pub home: PathBuf,
+}
+
+/// The canonical PQ KEX preference order.
+pub const PQ_KEX: &str =
+    "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256";
+
+impl SshPqHardener {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+
+    fn target(&self) -> PathBuf {
+        self.home.join(".ssh/config")
+    }
+}
+
+impl Remediator for SshPqHardener {
+    fn id(&self) -> &'static str {
+        "ssh-pq-hardener"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Pro
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        finding.rule_id == "PQ-001" && finding.auto_fixable
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) {
+            return Ok(None);
+        }
+        let target = self.target();
+        let current = std::fs::read_to_string(&target).unwrap_or_default();
+        let updated = apply_pq_block(&current);
+        let diff = unified_diff(&current, &updated, "~/.ssh/config", 3);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: Profile::Pro,
+            description: "Add hybrid post-quantum KexAlgorithms to ~/.ssh/config".to_owned(),
+            target_path: Some(target),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("ssh action has no target path")?;
+        let current = std::fs::read_to_string(target).unwrap_or_default();
+        let updated = apply_pq_block(&current);
+        if current == updated {
+            return Ok(());
+        }
+        if target.exists() {
+            tx.capture(target)?;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        atomic_write_owner_only(target, updated.as_bytes())?;
+        if target.exists() {
+            tx.record_post(target)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rewrite the `Host *` KEX setting, preserving unrelated configuration.
+pub fn apply_pq_block(contents: &str) -> String {
+    let mut lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    let mut in_host_star = false;
+    let mut replaced = false;
+    let mut insertion_index = None;
+
+    for (index, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("host ") || lower == "host *" {
+            in_host_star = lower == "host *";
+            if in_host_star && insertion_index.is_none() {
+                insertion_index = Some(index + 1);
+            }
+            continue;
+        }
+        if in_host_star && lower.starts_with("kexalgorithms") {
+            *line = format!("  KexAlgorithms {PQ_KEX}");
+            replaced = true;
+        }
+    }
+
+    if !replaced {
+        match insertion_index {
+            Some(index) => lines.insert(index, format!("  KexAlgorithms {PQ_KEX}")),
+            None => {
+                if !lines.is_empty() && lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("Host *".to_owned());
+                lines.push(format!("  KexAlgorithms {PQ_KEX}"));
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+// ------------------------------------------------------------- Git signing
+
+/// Enables SSH-based commit signing when an ed25519 key exists.
+pub struct GitSshSignHardener {
+    pub home: PathBuf,
+}
+
+impl GitSshSignHardener {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+
+    pub fn has_signing_key(&self) -> bool {
+        self.home.join(".ssh/id_ed25519.pub").is_file()
+    }
+
+    fn target(&self) -> PathBuf {
+        self.home.join(".gitconfig")
+    }
+}
+
+impl Remediator for GitSshSignHardener {
+    fn id(&self) -> &'static str {
+        "git-ssh-sign"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Pro
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        finding.rule_id == "PQ-001" && finding.auto_fixable
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) || !self.has_signing_key() {
+            return Ok(None);
+        }
+        let target = self.target();
+        let current = std::fs::read_to_string(&target).unwrap_or_default();
+        let updated = apply_git_ssh_signing(&current);
+        let diff = unified_diff(&current, &updated, "~/.gitconfig", 3);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: Profile::Pro,
+            description: "Enable SSH commit signing in ~/.gitconfig".to_owned(),
+            target_path: Some(target),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("git action has no target path")?;
+        let current = std::fs::read_to_string(target).unwrap_or_default();
+        let updated = apply_git_ssh_signing(&current);
+        if current == updated {
+            return Ok(());
+        }
+        if target.exists() {
+            tx.capture(target)?;
+        }
+        atomic_write_owner_only(target, updated.as_bytes())?;
+        if target.exists() {
+            tx.record_post(target)?;
+        }
+        Ok(())
+    }
+}
+
+/// Ensure `[gpg] format = ssh` and `[commit] gpgsign = true` in a gitconfig body.
+pub fn apply_git_ssh_signing(contents: &str) -> String {
+    let mut lines: Vec<String> = contents.lines().map(str::to_owned).collect();
+    let mut section = String::new();
+    let mut have_format = false;
+    let mut have_sign = false;
+
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .to_ascii_lowercase();
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if section == "gpg" && lower.starts_with("format") {
+            *line = "\tformat = ssh".to_owned();
+            have_format = true;
+        }
+        if section == "commit" && lower.starts_with("gpgsign") {
+            *line = "\tgpgsign = true".to_owned();
+            have_sign = true;
+        }
+    }
+
+    if !have_format {
+        lines.push("[gpg]".to_owned());
+        lines.push("\tformat = ssh".to_owned());
+    }
+    if !have_sign {
+        lines.push("[commit]".to_owned());
+        lines.push("\tgpgsign = true".to_owned());
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+// ---------------------------------------------------------- MCP config pins
+
+/// Pins unpinned MCP package runners and narrows over-scoped roots.
+pub struct McpConfigHardener {
+    pub target: PathBuf,
+    pub version_hint: Option<String>,
+}
+
+impl McpConfigHardener {
+    pub fn new(target: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            version_hint: None,
+        }
+    }
+}
+
+impl Remediator for McpConfigHardener {
+    fn id(&self) -> &'static str {
+        "mcp-config-hardener"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Starter
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        matches!(finding.rule_id.as_str(), "MCP-001" | "MCP-004")
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) {
+            return Ok(None);
+        }
+        let current = std::fs::read_to_string(&self.target).unwrap_or_default();
+        if current.is_empty() {
+            return Ok(None);
+        }
+        let updated = pin_mcp_packages(&current, self.version_hint.as_deref())?;
+        let diff = unified_diff(&current, &updated, &display_path(&self.target), 3);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: Profile::Starter,
+            description: "Pin MCP server packages to exact versions".to_owned(),
+            target_path: Some(self.target.clone()),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("mcp action has no target path")?;
+        let current = std::fs::read_to_string(target).unwrap_or_default();
+        let updated = pin_mcp_packages(&current, self.version_hint.as_deref())?;
+        if current == updated {
+            return Ok(());
+        }
+        tx.capture(target)?;
+        atomic_write_owner_only(target, updated.as_bytes())?;
+        tx.record_post(target)?;
+        Ok(())
+    }
+}
+
+/// Pin bare `npx -y pkg` / `uvx pkg` arguments to `pkg@hint` when a hint exists.
+pub fn pin_mcp_packages(contents: &str, version_hint: Option<&str>) -> Result<String> {
+    let Some(version) = version_hint else {
+        // Without a resolved version we refuse to guess; the operator must pin manually.
+        return Ok(contents.to_owned());
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_str(contents).context("MCP config is not valid JSON")?;
+    let Some(servers) = value
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(contents.to_owned());
+    };
+
+    for server in servers.values_mut() {
+        let Some(args) = server
+            .get_mut("args")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for argument in args.iter_mut() {
+            let Some(text) = argument.as_str() else {
+                continue;
+            };
+            if text.starts_with('-') || text.contains('@') && !text.starts_with('@') {
+                continue;
+            }
+            let scoped = text.starts_with('@');
+            let has_version = if scoped {
+                text.rfind('@').is_some_and(|index| index > 0)
+            } else {
+                text.contains('@')
+            };
+            if has_version {
+                continue;
+            }
+            *argument = serde_json::Value::String(format!("{text}@{version}"));
+        }
+    }
+
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+// ------------------------------------------------------ keychain migration
+
+/// Moves plaintext API keys into the OS keychain.
+pub struct KeychainMigrator<'a> {
+    pub target: PathBuf,
+    pub store: &'a dyn KeyStore,
+    pub project: String,
+}
+
+impl<'a> KeychainMigrator<'a> {
+    pub fn new(
+        target: impl Into<PathBuf>,
+        store: &'a dyn KeyStore,
+        project: impl Into<String>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            store,
+            project: project.into(),
+        }
+    }
+
+    fn service(&self) -> String {
+        format!("sec-kit:{}", &sha256_hex(self.project.as_bytes())[..16])
+    }
+}
+
+impl Remediator for KeychainMigrator<'_> {
+    fn id(&self) -> &'static str {
+        "keychain-migrator"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Starter
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        finding.rule_id == "SECRET-001"
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) {
+            return Ok(None);
+        }
+        let current = std::fs::read_to_string(&self.target).unwrap_or_default();
+        if current.is_empty() {
+            return Ok(None);
+        }
+        let (updated, moved) = redact_env_secrets(&current);
+        if moved.is_empty() {
+            return Ok(None);
+        }
+        let diff = unified_diff(&current, &updated, &display_path(&self.target), 3);
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: Profile::Starter,
+            description: format!(
+                "Move {} plaintext secret(s) to the OS keychain",
+                moved.len()
+            ),
+            target_path: Some(self.target.clone()),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("keychain action has no target path")?;
+        let current = std::fs::read_to_string(target)?;
+
+        // Collect secrets into zeroizing buffers, write them to the keychain, then
+        // rewrite the file. Any keychain failure aborts before the file changes.
+        let (updated, moved) = redact_env_secrets(&current);
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let service = self.service();
+        for (key, secret) in &moved {
+            let secret = Zeroizing::new(secret.clone());
+            self.store.set(&service, key, secret.as_str())?;
+        }
+
+        tx.capture(target)?;
+        atomic_write_owner_only(target, updated.as_bytes())?;
+        tx.record_post(target)?;
+        Ok(())
+    }
+}
+
+/// Replace literal secret values with `sec-kit://keychain/<KEY>` references.
+pub fn redact_env_secrets(contents: &str) -> (String, Vec<(String, String)>) {
+    let mut moved = Vec::new();
+    let mut out = String::with_capacity(contents.len());
+
+    for line in contents.lines() {
+        let trimmed = line.trim_start();
+        let is_comment = trimmed.starts_with('#');
+        let candidate = line.split_once('=');
+        let Some((raw_key, raw_value)) = candidate else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let key = raw_key
+            .trim()
+            .trim_start_matches("export ")
+            .trim()
+            .to_owned();
+        let value = raw_value.trim().trim_matches('"').trim_matches('\'');
+        let is_secret = SECRET_KEYS.contains(&key.as_str()) || key.ends_with("_API_KEY");
+        let looks_real = value.len() >= 16
+            && !is_comment
+            && !value.contains("${")
+            && !value.starts_with("sec-kit://")
+            && !value.to_ascii_lowercase().contains("your");
+
+        if is_secret && looks_real {
+            out.push_str(&format!("{key}=sec-kit://keychain/{key}\n"));
+            moved.push((key, value.to_owned()));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    (out, moved)
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(home) = std::env::var_os("HOME")
+        && let Some(rest) = text.strip_prefix(&home.to_string_lossy().into_owned())
+    {
+        return format!("~{rest}");
+    }
+    text
+}
+
+/// Default remediator set for a profile.
+pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remediator>> {
+    vec![
+        Box::new(KeychainMigrator::new(
+            workspace.join(".env"),
+            &OsKeychain,
+            workspace.display().to_string(),
+        )),
+        Box::new(SshPqHardener::new(home)),
+        Box::new(GitSshSignHardener::new(home)),
+    ]
+}
+
+/// Plan every applicable action for a finding set.
+pub fn plan_all(
+    remediators: &[Box<dyn Remediator>],
+    findings: &[Finding],
+    profile: Profile,
+) -> Result<Vec<PlannedAction>> {
+    let mut actions = Vec::new();
+    for finding in findings {
+        if !profile.includes(finding.min_profile) {
+            continue;
+        }
+        for remediator in remediators {
+            if !profile.includes(remediator.min_profile()) {
+                continue;
+            }
+            if !remediator.can_handle(finding) {
+                continue;
+            }
+            if let Some(action) = remediator.plan(finding)? {
+                if action.requires_elevation
+                    && matches!(profile, Profile::Family | Profile::Starter)
+                {
+                    continue;
+                }
+                if !action.is_noop() {
+                    actions.push(action);
+                }
+            }
+        }
+    }
+    Ok(actions)
+}
+
+/// Apply planned actions inside one snapshot transaction.
+pub fn apply_all(
+    remediators: &[Box<dyn Remediator>],
+    actions: &[PlannedAction],
+) -> Result<PathBuf> {
+    if actions.is_empty() {
+        bail!("no actions to apply");
+    }
+    let action_ids: Vec<String> = actions
+        .iter()
+        .map(|action| action.action_id.clone())
+        .collect();
+    let mut tx = SnapshotTransaction::begin(action_ids)?;
+    for action in actions {
+        let remediator = remediators
+            .iter()
+            .find(|candidate| candidate.id() == action.action_id)
+            .with_context(|| format!("no remediator for action {}", action.action_id))?;
+        remediator.apply(action, &mut tx)?;
+    }
+    tx.commit()
+}
+
+/// Diff-only preview for an MCP rule ID. Never touches disk.
+pub fn preview_only(rule_id: &str) -> Result<serde_json::Value> {
+    Ok(match rule_id {
+        "PQ-001" => serde_json::json!({
+            "rule_id": "PQ-001",
+            "read_only_preview": true,
+            "target": "~/.ssh/config",
+            "suggested_block": format!("Host *\n  KexAlgorithms {PQ_KEX}\n  HashKnownHosts yes\n  AddKeysToAgent yes\n")
+        }),
+        "EDGE-001" => serde_json::json!({
+            "rule_id": "EDGE-001",
+            "read_only_preview": true,
+            "header": "Strict-Transport-Security: max-age=63072000; includeSubDomains; preload"
+        }),
+        other => serde_json::json!({
+            "rule_id": other,
+            "read_only_preview": true,
+            "note": "This rule has no automated patch template; apply the remediation guidance manually."
+        }),
+    })
+}
+
+/// Render a planned action as a unified diff (already redacted by the caller).
+pub fn render_diff(diff: &UnifiedDiff) -> &str {
+    &diff.text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sec_kit_core::{Domain, Finding, Severity};
+
+    fn finding(rule: &str, fixable: bool) -> Finding {
+        let mut finding = Finding::named(rule, "t", Severity::Medium);
+        if fixable {
+            finding = finding.auto_fixable();
+        }
+        finding
+    }
+
+    #[test]
+    fn ssh_block_is_inserted_once() {
+        let updated = apply_pq_block("Host *\n  ForwardAgent no\n");
+        assert!(updated.contains("KexAlgorithms mlkem768x25519-sha256"));
+        let twice = apply_pq_block(&updated);
+        assert_eq!(twice, updated);
+    }
+
+    #[test]
+    fn ssh_block_replaces_existing_kex() {
+        let updated = apply_pq_block("Host *\n  KexAlgorithms curve25519-sha256\n");
+        assert!(updated.contains(PQ_KEX));
+        assert!(!updated.contains("  KexAlgorithms curve25519-sha256\n"));
+        assert_eq!(updated.matches("Host *").count(), 1);
+    }
+
+    #[test]
+    fn ssh_plan_is_a_real_diff() {
+        let hardener = SshPqHardener::new("/nonexistent-home");
+        let action = hardener.plan(&finding("PQ-001", true)).unwrap().unwrap();
+        assert!(action.unified_diff.contains("--- a/~/.ssh/config"));
+        assert!(
+            action
+                .unified_diff
+                .contains("+  KexAlgorithms mlkem768x25519-sha256")
+        );
+        assert!(!action.requires_elevation);
+    }
+
+    #[test]
+    fn git_signing_adds_sections() {
+        let updated = apply_git_ssh_signing("[user]\n\tname = A\n");
+        assert!(updated.contains("[gpg]"));
+        assert!(updated.contains("\tformat = ssh"));
+        assert!(updated.contains("[commit]"));
+        assert!(updated.contains("\tgpgsign = true"));
+        let twice = apply_git_ssh_signing(&updated);
+        assert_eq!(twice, updated);
+    }
+
+    #[test]
+    fn displayed_diff_never_contains_the_secret() {
+        let sandbox = std::env::temp_dir().join(format!("sec-kit-redact-{}", std::process::id()));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let env_path = sandbox.join(".env");
+        std::fs::write(
+            &env_path,
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz1234\n",
+        )
+        .unwrap();
+        let store = MemoryKeyStore::default();
+        let migrator = KeychainMigrator::new(&env_path, &store, "proj");
+        let action = migrator
+            .plan(&finding("SECRET-001", false))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !action.unified_diff.contains("sk-proj-"),
+            "secret leaked into diff: {}",
+            action.unified_diff
+        );
+        assert!(
+            action
+                .unified_diff
+                .contains("sec-kit://keychain/OPENAI_API_KEY")
+        );
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn keychain_migration_replaces_only_real_secrets() {
+        let env =
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\nPASSWORD=short\nOTHER=value\n";
+        let (updated, moved) = redact_env_secrets(env);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].0, "OPENAI_API_KEY");
+        assert!(updated.contains("OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY"));
+        assert!(!updated.contains("sk-proj-abcdefghijklmnopqrstuvwxyz"));
+        assert!(updated.contains("PASSWORD=short"));
+    }
+
+    #[test]
+    fn keychain_apply_writes_to_store_before_file() {
+        let sandbox = std::env::temp_dir().join(format!("sec-kit-key-{}", std::process::id()));
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let env_path = sandbox.join(".env");
+        std::fs::write(
+            &env_path,
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\n",
+        )
+        .unwrap();
+
+        let store = MemoryKeyStore::default();
+        let migrator = KeychainMigrator::new(&env_path, &store, "proj");
+        let action = migrator
+            .plan(&finding("SECRET-001", false))
+            .unwrap()
+            .unwrap();
+        assert!(action.unified_diff.contains("sec-kit://keychain/"));
+
+        let mut tx =
+            SnapshotTransaction::begin_at(&sandbox.join("snaps"), vec!["keychain".to_owned()])
+                .unwrap();
+        migrator.apply(&action, &mut tx).unwrap();
+        tx.commit().unwrap();
+
+        let written = std::fs::read_to_string(&env_path).unwrap();
+        assert!(written.contains("sec-kit://keychain/OPENAI_API_KEY"));
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn pinning_requires_a_version_hint() {
+        let config = r#"{"mcpServers":{"x":{"command":"npx","args":["-y","@scope/server"]}}}"#;
+        assert_eq!(pin_mcp_packages(config, None).unwrap(), config);
+        let pinned = pin_mcp_packages(config, Some("1.2.3")).unwrap();
+        assert!(pinned.contains("@scope/server@1.2.3"));
+    }
+
+    #[test]
+    fn preview_only_never_writes() {
+        let preview = preview_only("PQ-001").unwrap();
+        assert_eq!(preview["read_only_preview"], true);
+        assert!(
+            preview["suggested_block"]
+                .as_str()
+                .unwrap()
+                .contains("mlkem768x25519-sha256")
+        );
+    }
+
+    #[test]
+    fn family_profile_never_plans_elevation() {
+        let remediators: Vec<Box<dyn Remediator>> =
+            vec![Box::new(SshPqHardener::new("/tmp/nohome"))];
+        let mut f = finding("PQ-001", true);
+        f.domain = Domain::CryptoAndPq;
+        f.min_profile = Profile::Family;
+        let actions = plan_all(&remediators, &[f], Profile::Family).unwrap();
+        assert!(actions.is_empty());
+    }
+}

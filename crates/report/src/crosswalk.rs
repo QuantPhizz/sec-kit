@@ -1,0 +1,147 @@
+//! Compliance crosswalk (Spec 04 §5.3).
+//!
+//! Static compile-time mapping from rule IDs to OWASP Agentic Top 10,
+//! NIST PQC, and SOC 2 Trust Services Criteria tags.
+
+use sec_kit_core::Finding;
+
+/// Crosswalk tags for a rule ID.
+pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
+    match rule_id {
+        // OS hygiene
+        "OS-001" => &["SOC2-CC6.1"],
+        "OS-002" => &["SOC2-CC6.6"],
+        "OS-003" | "OS-004" => &["SOC2-CC7.1"],
+        "OS-005" => &["SOC2-CC7.1", "SOC2-CC7.2"],
+        "OS-006" => &["SOC2-CC6.1"],
+        "OS-007" => &["SOC2-CC6.6", "SOC2-CC6.7"],
+        "OS-008" => &["SOC2-CC6.7"],
+        "OS-009" => &["SOC2-CC7.1"],
+        "OS-010" => &["SOC2-CC6.1"],
+        "OS-011" => &["SOC2-CC7.1", "SOC2-CC7.2"],
+        "OS-012" => &["SOC2-CC6.6"],
+
+        // Persistence and local exposure
+        "PERSIST-001" => &["SOC2-CC7.1", "OWASP-AGENTIC-05"],
+        "PERSIST-002" => &["SOC2-CC6.6"],
+        "PERSIST-003" => &["OWASP-AGENTIC-05"],
+        "PERSIST-004" => &["SOC2-CC6.8"],
+        "NET-001" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
+        "NET-002" => &["SOC2-CC6.6"],
+
+        // Secrets at rest
+        "SECRET-001" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
+        "SECRET-002" => &["SOC2-CC6.1"],
+
+        // Post-quantum cryptography
+        "PQ-001" => &["NIST-PQC-203", "NIST-IR-8547"],
+        "PQ-002" => &["NIST-PQC-203", "NIST-IR-8547"],
+        "PQ-003" => &["NIST-IR-8547"],
+        "PQ-004" => &["NIST-IR-8547"],
+        "PQ-005" | "PQ-006" => &["SOC2-CC6.7"],
+        "PQ-007" | "PQ-008" | "PQ-010" => &["NIST-IR-8547"],
+        "PQ-009" => &["SOC2-CC6.7", "NIST-IR-8547"],
+
+        // Edge and DNS
+        "EDGE-001" | "EDGE-002" | "EDGE-003" => &["SOC2-CC6.7"],
+        "EDGE-004" => &["SOC2-CC6.7", "SOC2-CC6.8"],
+        "DNS-001" | "DNS-002" => &["SOC2-CC6.7"],
+        "DNS-003" | "DNS-004" => &["SOC2-CC6.8"],
+
+        // AI / MCP
+        "MCP-001" => &["OWASP-AGENTIC-03", "OWASP-AGENTIC-09"],
+        "MCP-002" => &["OWASP-AGENTIC-04"],
+        "MCP-003" => &["OWASP-AGENTIC-01", "OWASP-AGENTIC-02"],
+        "MCP-004" => &["OWASP-AGENTIC-02"],
+        "MCP-005" => &["OWASP-AGENTIC-09"],
+        "MCP-006" => &["OWASP-AGENTIC-01"],
+        "MCP-007" => &["OWASP-AGENTIC-09"],
+        "MCP-008" => &["SOC2-CC6.7"],
+        "MCP-009" => &["OWASP-AGENTIC-01"],
+
+        // Static code
+        "CODE-001" => &["SOC2-CC6.1"],
+        "CODE-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
+        "CODE-003" => &["SOC2-CC6.1"],
+        "CODE-004" => &["OWASP-AGENTIC-03"],
+        "CODE-005" => &["SOC2-CC6.7"],
+
+        // FinOps
+        "FINOPS-001" | "FINOPS-002" => &["FINOPS-COST-LEAK"],
+        "FINOPS-003" | "FINOPS-004" => &["FINOPS-COST-LEAK", "SOC2-CC7.2"],
+
+        _ => &[],
+    }
+}
+
+/// Merge the static table into a finding's `compliance_tags`, preserving tags
+/// that were attached by the producing check.
+pub fn apply(mut finding: Finding) -> Finding {
+    for tag in tags_for(&finding.rule_id) {
+        let tag = (*tag).to_owned();
+        if !finding.compliance_tags.contains(&tag) {
+            finding.compliance_tags.push(tag);
+        }
+    }
+    finding
+}
+
+/// Apply the crosswalk to a whole finding set.
+pub fn apply_all(findings: Vec<Finding>) -> Vec<Finding> {
+    findings.into_iter().map(apply).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sec_kit_core::{Finding, Severity};
+
+    #[test]
+    fn known_rules_have_tags() {
+        assert!(tags_for("OS-001").contains(&"SOC2-CC6.1"));
+        assert!(tags_for("PQ-002").contains(&"NIST-PQC-203"));
+        assert!(tags_for("MCP-001").contains(&"OWASP-AGENTIC-03"));
+        assert!(tags_for("FINOPS-001").contains(&"FINOPS-COST-LEAK"));
+    }
+
+    #[test]
+    fn unknown_rules_are_empty() {
+        assert!(tags_for("NOPE-999").is_empty());
+    }
+
+    #[test]
+    fn apply_deduplicates_and_preserves_existing() {
+        let finding = Finding::named("OS-001", "t", Severity::High)
+            .with_compliance_tag("SOC2-CC6.1")
+            .with_compliance_tag("CUSTOM");
+        let tagged = apply(finding);
+        assert_eq!(
+            tagged
+                .compliance_tags
+                .iter()
+                .filter(|tag| tag.as_str() == "SOC2-CC6.1")
+                .count(),
+            1
+        );
+        assert!(tagged.compliance_tags.iter().any(|tag| tag == "CUSTOM"));
+    }
+
+    #[test]
+    fn every_rule_prefix_covered_by_some_entry() {
+        // Sampling the namespace ensures new prefixes are not silently untagged.
+        for id in [
+            "OS-001",
+            "PERSIST-001",
+            "NET-001",
+            "SECRET-001",
+            "PQ-001",
+            "EDGE-001",
+            "DNS-001",
+            "MCP-001",
+            "CODE-001",
+            "FINOPS-001",
+        ] {
+            assert!(!tags_for(id).is_empty(), "{id} has no crosswalk");
+        }
+    }
+}

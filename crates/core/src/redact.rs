@@ -218,8 +218,17 @@ fn scrub_assignments(line: &str) -> (String, usize) {
             continue;
         }
 
+        // Keychain references are pointers, not secrets: never redact them.
+        if line[value_start..].starts_with("sec-kit://keychain/")
+            || line[value_start..].starts_with("\"sec-kit://keychain/")
+            || line[value_start..].starts_with("'sec-kit://keychain/")
+        {
+            search_from = delimiter + 1;
+            continue;
+        }
+
         out.push_str(&line[cursor..delimiter]);
-        out.push(':');
+        out.push(bytes[delimiter] as char);
 
         let value_end;
         if bytes[value_start] == b'"' || bytes[value_start] == b'\'' {
@@ -432,7 +441,7 @@ fn scrub_emails(line: &str) -> (String, usize) {
             !host.is_empty() && tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
         });
 
-        if !valid_domain || local_start < last {
+        if !valid_domain || local_start < last || is_algorithm_local(&line[local_start..index]) {
             index += 1;
             continue;
         }
@@ -446,6 +455,27 @@ fn scrub_emails(line: &str) -> (String, usize) {
 
     out.push_str(&line[last..]);
     (out, count)
+}
+
+/// Algorithm identifiers such as `sntrup761x25519-sha512@openssh.com` are not
+/// email addresses even though they contain `@`.
+fn is_algorithm_local(local: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "sha1",
+        "sha256",
+        "sha384",
+        "sha512",
+        "mlkem",
+        "x25519",
+        "curve25519",
+        "ed25519",
+        "ecdsa",
+        "rsa-sha",
+        "sntrup",
+        "kyber",
+    ];
+    let lower = local.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 fn scrub_home_paths(line: &str) -> (String, usize) {
@@ -690,6 +720,26 @@ mod tests {
             "sent Bearer abcdef1234567890xyz to upstream",
             "abcdef1234567890xyz",
         );
+    }
+
+    #[test]
+    fn does_not_treat_ssh_algorithms_as_emails() {
+        let text = "KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256";
+        assert_eq!(scrub(text).text, text);
+    }
+
+    #[test]
+    fn preserves_assignment_delimiter() {
+        let result = scrub("password=hunter2supersecret");
+        assert!(result.text.starts_with("password="), "{}", result.text);
+    }
+
+    #[test]
+    fn preserves_keychain_references() {
+        let text = "OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY";
+        let result = scrub(text);
+        assert_eq!(result.text, text);
+        assert!(!result.changed());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/net-probes", "crates/os-adapters", "crates/repo-audit", "crates/mcp-server", "apps/cli"]
+members = ["crates/core", "crates/net-probes", "crates/os-adapters", "crates/repo-audit", "crates/remediate", "crates/report", "crates/mcp-server", "apps/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,8 @@ sec-kit-core = { path = "crates/core" }
 sec-kit-net-probes = { path = "crates/net-probes" }
 sec-kit-os-adapters = { path = "crates/os-adapters" }
 sec-kit-repo-audit = { path = "crates/repo-audit" }
+sec-kit-remediate = { path = "crates/remediate" }
+sec-kit-report = { path = "crates/report" }
 sec-kit-mcp-server = { path = "crates/mcp-server" }
 
 anyhow = "1.0"
@@ -36,6 +38,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 walkdir = "2.5"
 webpki-roots = "1.0"
+hex = "0.4"
+keyring = "4.2"
+sha2 = "0.10"
+typst = "0.15"
+typst-pdf = "0.15"
+typst-assets = { version = "0.15", features = ["fonts"] }
+zeroize = { version = "1.8", features = ["derive"] }
 x509-parser = "0.18"
 aws-lc-rs = { version = "1.19", features = ["prefer-post-quantum"] }
 

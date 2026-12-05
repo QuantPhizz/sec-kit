@@ -5,6 +5,7 @@ use ignore::WalkBuilder;
 use sec_kit_core::{AuditRun, Finding, Profile};
 
 use crate::config;
+use crate::finops;
 use crate::rules;
 
 /// Limits that keep a repository audit bounded on large trees.
@@ -152,6 +153,16 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
                 options.max_findings_per_rule,
                 &mut per_rule,
             );
+        }
+        if profile.includes(Profile::Agency) {
+            for finding in finops::scan_file(relative, &contents) {
+                push_capped(
+                    &mut run,
+                    finding,
+                    options.max_findings_per_rule,
+                    &mut per_rule,
+                );
+            }
         }
     }
 

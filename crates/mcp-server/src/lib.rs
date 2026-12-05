@@ -239,24 +239,8 @@ impl SecKitMcpServer {
         &self,
         Parameters(params): Parameters<PreviewPatchParams>,
     ) -> ToolResult {
-        let preview = match params.rule_id.as_str() {
-            "PQ-001" => serde_json::json!({
-                "rule_id": "PQ-001",
-                "read_only_preview": true,
-                "target": "~/.ssh/config",
-                "suggested_block": "Host *\n  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256\n  HashKnownHosts yes\n  AddKeysToAgent yes\n"
-            }),
-            "EDGE-001" => serde_json::json!({
-                "rule_id": "EDGE-001",
-                "read_only_preview": true,
-                "header": "Strict-Transport-Security: max-age=63072000; includeSubDomains; preload"
-            }),
-            other => serde_json::json!({
-                "rule_id": scrub(other).text,
-                "read_only_preview": true,
-                "note": "Automated diff templates for additional rules ship in Milestone 2 (crates/remediate)."
-            }),
-        };
+        let preview = sec_kit_remediate::preview_only(&params.rule_id)
+            .map_err(|error| invalid_params(error.to_string()))?;
         Self::json_result(&preview)
     }
 }

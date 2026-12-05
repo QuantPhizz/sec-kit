@@ -113,6 +113,14 @@ impl OsAdapter for WindowsAdapter {
     }
 
     fn list_listening_ports(&self) -> Vec<ListeningPort> {
+        // Native Win32 table first; `netstat` parsing is the tested fallback.
+        #[cfg(windows)]
+        {
+            let native = crate::win_tcp::native_tcp_listeners();
+            if !native.is_empty() {
+                return native;
+            }
+        }
         let output = command::run(NETSTAT, &["-ano", "-p", "tcp"]);
         audit::listeners_from_netstat(&output.stdout)
     }

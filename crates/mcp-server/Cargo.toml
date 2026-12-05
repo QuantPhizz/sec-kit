@@ -10,6 +10,7 @@ description = "Strictly read-only MCP server exposing sec-kit audit tools"
 sec-kit-core.workspace = true
 sec-kit-net-probes.workspace = true
 sec-kit-os-adapters.workspace = true
+sec-kit-remediate.workspace = true
 sec-kit-repo-audit.workspace = true
 anyhow.workspace = true
 rmcp.workspace = true

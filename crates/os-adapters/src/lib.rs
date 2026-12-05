@@ -10,6 +10,9 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
+#[cfg(windows)]
+mod win_tcp;
+
 use sec_kit_core::{AuditRun, Profile};
 
 pub use audit::HostAuditSuite;

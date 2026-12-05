@@ -2,6 +2,7 @@
 
 pub mod ai_stack;
 pub mod config;
+pub mod finops;
 pub mod rules;
 pub mod scan;
 
