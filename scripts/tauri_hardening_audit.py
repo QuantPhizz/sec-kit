@@ -134,11 +134,25 @@ def check_capabilities() -> None:
                 if lowered.startswith(prefix) or f'"{prefix}' in lowered:
                     fail(f"{path.name}: forbidden permission {name!r}")
 
-    allowed_dialog = any(
-        "dialog:allow-save" in json.dumps(load_json(path)) for path in files
-    )
-    if not allowed_dialog:
+    # Dialog capability allowlist: exactly open + save, nothing broader such as
+    # `dialog:default` or `dialog:allow-ask` (which we never use).
+    allowed_dialog = {"dialog:allow-open", "dialog:allow-save"}
+    seen_dialog: set[str] = set()
+    for path in files:
+        data = load_json(path)
+        for permission in data.get("permissions", []):
+            name = permission if isinstance(permission, str) else json.dumps(permission)
+            if not name.lower().startswith("dialog:"):
+                continue
+            if name not in allowed_dialog:
+                fail(f"{path.name}: dialog permission {name!r} is not allowed")
+            else:
+                seen_dialog.add(name)
+
+    if "dialog:allow-save" not in seen_dialog:
         fail("capabilities must grant dialog:allow-save for report export")
+    if "dialog:allow-open" not in seen_dialog:
+        fail("capabilities must grant dialog:allow-open for project folder selection")
 
 
 def check_commands() -> None:

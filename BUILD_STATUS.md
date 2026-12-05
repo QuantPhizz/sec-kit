@@ -69,6 +69,10 @@
 ---
 
 ## Milestone 3 Verification Notes
+- Project-folder picker (additive, optional): `run_scan` now always audits the device **and** the global AI stack, then adds the selected project folder on top. A missing `repo_path` no longer substitutes the process working directory, so packaged `.app`/`.msi` users no longer audit their install location.
+- `preview_remediation` and `apply_remediation` accept an optional `repo_path` and resolve the workspace from it (or `SEC_KIT_WORKSPACE`), never from `cwd`. The keychain migrator is only registered when a project folder is selected, so `.env` migration cannot target the wrong tree.
+- Capabilities add `dialog:allow-open` beside `dialog:allow-save`; `tauri-plugin-fs` and `tauri-plugin-shell` remain absent. The hardening audit now allowlists exactly those two dialog permissions and fails on `dialog:default`, any other `dialog:*`, `fs:*`, `shell:*`, `http:*`, or a sixth IPC command.
+- Covered by headless tests: no-`cwd`-scan, project-additive scan, `preview → apply → undo` round-trip against a disposable tempdir with an injected `MemoryKeyStore`, and invalid `repo_path` rejection.
 - Post-walkthrough polish (`fix(v1)`): removed `plugins.dialog` from `tauri.conf.json` so `tauri-plugin-dialog` initialises without panicking, raised the default window to 780 px so all seven Family Shield cards sit above the fold, and made the Starter tab run its own `starter`-profile scan (host-only scans now audit `~/.claude*`, Claude Desktop, and Cursor configs).
 - Listener reporting now has a single `NET-002` producer: dual-stack sockets are deduplicated by `(process, port)`, and built-in Apple daemons (ControlCenter on 5000/7000, `rapportd`) are reported at `Info` with AirDrop & Handoff guidance instead of a medium "bind to loopback" instruction. `PERSIST-002` deduplicates vendor names.
 - Typst output: the crosswalk Rule column is `auto` with each ID/control wrapped in a non-breaking `#box`; internal routing hints (`ingress`, `exposure`, …) are filtered out of Controls so only `SOC2-*`/`NIST-*`/`OWASP-*`/`FINOPS-*` appear; the Engagement row is omitted when unset and the footer reads `sec-kit · <Profile>`.

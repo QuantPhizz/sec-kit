@@ -123,20 +123,27 @@ export async function runScan(input: {
 export async function previewRemediation(input: {
   profile: Profile;
   findingIds: string[];
+  repoPath?: string;
 }): Promise<PlannedAction[]> {
   return invoke<PlannedAction[]>("preview_remediation", {
-    request: { profile: input.profile, finding_ids: input.findingIds },
+    request: {
+      profile: input.profile,
+      finding_ids: input.findingIds,
+      repo_path: input.repoPath ?? null,
+    },
   });
 }
 
 export async function applyRemediation(input: {
   actionIds: string[];
   userConfirmed: boolean;
+  repoPath?: string;
 }): Promise<SnapshotManifest> {
   return invoke<SnapshotManifest>("apply_remediation", {
     request: {
       action_ids: input.actionIds,
       user_confirmed: input.userConfirmed,
+      repo_path: input.repoPath ?? null,
     },
   });
 }

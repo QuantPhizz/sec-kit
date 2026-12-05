@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import type { PlannedAction, ScanReport, SnapshotManifest } from "../ipc";
 import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
 
@@ -6,6 +7,19 @@ import { applyRemediation, previewRemediation, undoRemediation, toUiError } from
 
 interface Props {
   report: ScanReport | null;
+  projectPath: string | null;
+  scanning: boolean;
+  onSelectProject: (path: string | null) => void;
+  error: string | null;
+}
+
+/** Shorten a long POSIX or Windows path, keeping the tail readable. */
+function shortenPath(path: string, limit = 52): string {
+  if (path.length <= limit) return path;
+  const tail = path.slice(-(limit - 1));
+  const boundary = tail.search(/[\\/]/);
+  const trimmed = boundary >= 0 ? tail.slice(boundary + 1) : tail;
+  return `…/${trimmed}`;
 }
 
 const MCP_RULES = [
@@ -23,7 +37,13 @@ function isAiRule(ruleId: string): boolean {
   return MCP_RULES.includes(ruleId) || SECRET_RULES.includes(ruleId);
 }
 
-export default function StarterWizard({ report }: Props) {
+export default function StarterWizard({
+  report,
+  projectPath,
+  scanning,
+  onSelectProject,
+  error: scanError,
+}: Props) {
   const [actions, setActions] = useState<PlannedAction[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [manifest, setManifest] = useState<SnapshotManifest | null>(null);
@@ -41,6 +61,7 @@ export default function StarterWizard({ report }: Props) {
       const planned = await previewRemediation({
         profile: "starter",
         findingIds: aiFindings.map((finding) => finding.rule_id),
+        ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
       setActions(planned);
       setSelected(planned.map((action) => action.action_id));
@@ -61,6 +82,7 @@ export default function StarterWizard({ report }: Props) {
       const result = await applyRemediation({
         actionIds: selected,
         userConfirmed: true,
+        ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
       setManifest(result);
       setActions([]);
@@ -97,8 +119,65 @@ export default function StarterWizard({ report }: Props) {
     );
   }
 
+  async function chooseFolder(): Promise<void> {
+    setError(null);
+    try {
+      const chosen = await open({ directory: true, multiple: false, title: "Select project folder" });
+      if (typeof chosen === "string") {
+        setActions([]);
+        setSelected([]);
+        setManifest(null);
+        onSelectProject(chosen);
+      }
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    }
+  }
+
+  function clearFolder(): void {
+    setActions([]);
+    setSelected([]);
+    setManifest(null);
+    onSelectProject(null);
+  }
+
   return (
     <section className="space-y-6">
+      <div className="card">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold">Project folder (optional)</h2>
+            {projectPath === null ? (
+              <p className="mt-1 text-sm text-shield-muted">No folder selected</p>
+            ) : (
+              <p className="mt-1 truncate font-mono text-sm text-shield-text" title={projectPath}>
+                {shortenPath(projectPath)}
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 gap-2">
+            <button type="button" className="btn-quiet" onClick={chooseFolder} disabled={scanning}>
+              Select Project Folder
+            </button>
+            {projectPath !== null && (
+              <button type="button" className="btn-quiet" onClick={clearFolder} disabled={scanning}>
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+        <p className="mt-3 text-xs text-shield-muted">
+          Device checks and your global AI configuration (~/.claude, Claude Desktop, Cursor) are
+          always scanned. Selecting a folder additionally audits that project and enables .env
+          keychain migration and MCP pinning against it.
+        </p>
+        {scanError !== null && (
+          <p className="mt-3 rounded-lg border border-shield-bad bg-red-950/40 p-3 text-sm text-red-200">
+            {scanError}
+          </p>
+        )}
+      </div>
+
       <div className="card">
         <h2 className="text-xl font-bold">AI Hygiene &amp; Secrets</h2>
         <p className="mt-2 text-sm text-shield-muted">

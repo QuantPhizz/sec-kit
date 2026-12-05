@@ -11,7 +11,7 @@ use sec_kit_core::{AuditRun, Profile, ScanReport, scrub};
 use sec_kit_net_probes::{ProbeOptions, audit_domain, normalize_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_remediate::snapshot::{self, SnapshotManifest};
-use sec_kit_remediate::{PlannedAction, apply_all, default_remediators, plan_all};
+use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
 use sec_kit_report::{crosswalk, pdf};
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,10 @@ pub struct PreviewRemediationRequest {
     /// Rule IDs (`PQ-001`, `SECRET-001`, ...). Empty means every applicable finding.
     #[serde(default)]
     pub finding_ids: Vec<String>,
+    /// Project folder selected by the user. `None` means device + global AI
+    /// configuration only — never the process working directory.
+    #[serde(default)]
+    pub repo_path: Option<String>,
 }
 
 /// `apply_remediation` request.
@@ -82,6 +86,9 @@ pub struct PreviewRemediationRequest {
 pub struct ApplyRemediationRequest {
     pub action_ids: Vec<String>,
     pub user_confirmed: bool,
+    /// Must match the folder the preview was produced from.
+    #[serde(default)]
+    pub repo_path: Option<String>,
 }
 
 /// `undo_remediation` request.
@@ -150,38 +157,42 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     let mut report = ScanReport::new(profile, String::new());
     let mut targets = Vec::new();
 
-    let mut repo_root: Option<PathBuf> = None;
+    // 1. Device posture is always audited.
+    let adapter = current_host_adapter();
+    let platform = adapter.platform();
+    merge(&mut report, adapter.audit(profile));
+    targets.push(format!("host:{platform}"));
 
-    if let Some(repo_path) = request.repo_path.as_deref() {
-        let root = canonical_dir(repo_path)?;
-        merge(
-            &mut report,
-            audit_repo(&root, profile, &RepoAuditOptions::default()),
-        );
-        repo_root = Some(root);
-    } else {
-        let adapter = current_host_adapter();
-        let platform = adapter.platform();
-        merge(&mut report, adapter.audit(profile));
-        targets.push(format!("host:{platform}"));
-    }
+    // 2. Optional project folder, validated before use. When absent we never
+    //    substitute the process working directory: in a packaged `.app`/`.msi`
+    //    that would silently audit the install location.
+    let repo_root: Option<PathBuf> = match request.repo_path.as_deref() {
+        Some(path) => Some(canonical_dir(path)?),
+        None => None,
+    };
 
-    // The AI stack lives in the user's home directory, not in the repository,
-    // so it must be audited on host-only scans too. Repo-local configs are
-    // added as extra targets when a workspace is supplied.
+    // 3. Global AI configuration always runs for starter and above; when a
+    //    project is selected its repo-local configs are added to the same pass
+    //    (standard home paths are de-duplicated internally).
     if profile.includes(Profile::Starter) {
-        let mut ai_targets: Vec<PathBuf> = Vec::new();
-        if let Some(root) = repo_root.as_ref() {
-            ai_targets.push(root.clone());
-            targets.push(format!("repo:{}", root.display()));
-        }
+        let ai_targets: Vec<PathBuf> = repo_root.iter().cloned().collect();
         report.checks_run += 1;
         report
             .findings
             .extend(ai_stack::scan_ai_configs(&ai_targets, profile));
-        if repo_root.is_none() {
-            targets.push("ai-stack:standard".to_owned());
-        }
+        targets.push(match repo_root.as_ref() {
+            Some(root) => format!("ai-stack:{}", root.display()),
+            None => "ai-stack:global".to_owned(),
+        });
+    }
+
+    // 4. Repository scan only when a folder was explicitly chosen.
+    if let Some(root) = repo_root.as_ref() {
+        merge(
+            &mut report,
+            audit_repo(root, profile, &RepoAuditOptions::default()),
+        );
+        targets.push(format!("repo:{}", root.display()));
     }
 
     if !request.domains.is_empty() {
@@ -213,6 +224,14 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
 pub fn preview_remediation(
     request: PreviewRemediationRequest,
 ) -> Result<Vec<PlannedAction>, UiError> {
+    preview_remediation_with(request, &sec_kit_remediate::OsKeychain)
+}
+
+/// Testable core of [`preview_remediation`] with an injectable key store.
+pub(crate) fn preview_remediation_with(
+    request: PreviewRemediationRequest,
+    store: &dyn sec_kit_remediate::KeyStore,
+) -> Result<Vec<PlannedAction>, UiError> {
     if !request.profile.allows_remediation() {
         return Err(UiError::forbidden(
             "profile `family` is read-only; remediation requires starter or higher",
@@ -220,8 +239,8 @@ pub fn preview_remediation(
     }
 
     let home = home_dir()?;
-    let workspace = workspace_dir()?;
-    let report = scan_blocking(request.profile, &workspace)?;
+    let workspace = resolve_workspace(request.repo_path.as_deref())?;
+    let report = scan_blocking(request.profile, workspace.as_deref())?;
 
     let selected: Vec<_> = report
         .findings
@@ -232,7 +251,7 @@ pub fn preview_remediation(
         .cloned()
         .collect();
 
-    let remediators = default_remediators(&home, &workspace);
+    let remediators = remediators_for(&home, workspace.as_deref(), store);
     let mut actions = plan_all(&remediators, &selected, request.profile)?;
     // Defence in depth: diffs are already scrubbed by the remediators.
     for action in &mut actions {
@@ -243,6 +262,14 @@ pub fn preview_remediation(
 
 /// Apply planned actions and return the rollback manifest.
 pub fn apply_remediation(request: ApplyRemediationRequest) -> Result<SnapshotManifest, UiError> {
+    apply_remediation_with(request, &sec_kit_remediate::OsKeychain)
+}
+
+/// Testable core of [`apply_remediation`] with an injectable key store.
+pub(crate) fn apply_remediation_with(
+    request: ApplyRemediationRequest,
+    store: &dyn sec_kit_remediate::KeyStore,
+) -> Result<SnapshotManifest, UiError> {
     if !request.user_confirmed {
         return Err(UiError::forbidden(
             "user_confirmed must be true before any write",
@@ -253,12 +280,13 @@ pub fn apply_remediation(request: ApplyRemediationRequest) -> Result<SnapshotMan
     }
 
     let home = home_dir()?;
-    let workspace = workspace_dir()?;
+    let workspace = resolve_workspace(request.repo_path.as_deref())?;
 
     // Recompute the plan from live state; never trust client-supplied diffs.
-    let report = scan_blocking(Profile::Pro, &workspace)?;
-    let remediators = default_remediators(&home, &workspace);
-    let planned = plan_all(&remediators, &report.findings, Profile::Pro)?;
+    let profile = Profile::Pro;
+    let report = scan_blocking(profile, workspace.as_deref())?;
+    let remediators = remediators_for(&home, workspace.as_deref(), store);
+    let planned = plan_all(&remediators, &report.findings, profile)?;
 
     let selected: Vec<PlannedAction> = planned
         .into_iter()
@@ -338,22 +366,59 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
     })
 }
 
-/// Workspace the wizard operates on. The desktop app is single-project by design.
-fn workspace_dir() -> Result<PathBuf, UiError> {
-    if let Some(value) = std::env::var_os("SEC_KIT_WORKSPACE") {
-        return canonical_dir(&value.to_string_lossy());
+/// Resolve the project folder a remediation should target.
+///
+/// Order: explicit selection, then `SEC_KIT_WORKSPACE`. The process working
+/// directory is deliberately never used — inside a packaged `.app`/`.msi` it is
+/// the install location, not a user project.
+fn resolve_workspace(repo_path: Option<&str>) -> Result<Option<PathBuf>, UiError> {
+    if let Some(path) = repo_path {
+        if path.trim().is_empty() {
+            return Err(UiError::invalid("repo_path must not be empty"));
+        }
+        return canonical_dir(path).map(Some);
     }
-    std::env::current_dir()
-        .map_err(|error| UiError::internal(format!("cannot determine workspace: {error}")))
+    if let Some(value) = std::env::var_os("SEC_KIT_WORKSPACE") {
+        return canonical_dir(&value.to_string_lossy()).map(Some);
+    }
+    Ok(None)
 }
 
-fn scan_blocking(profile: Profile, workspace: &Path) -> Result<ScanReport, UiError> {
-    let mut report = ScanReport::new(profile, workspace.display().to_string());
-    merge(&mut report, current_host_adapter().audit(profile));
-    merge(
-        &mut report,
-        audit_repo(workspace, profile, &RepoAuditOptions::default()),
+/// Remediators for the current session. The keychain migrator is only included
+/// when a project folder is selected, because it rewrites `<workspace>/.env`.
+fn remediators_for<'a>(
+    home: &Path,
+    workspace: Option<&Path>,
+    store: &'a dyn sec_kit_remediate::KeyStore,
+) -> Vec<Box<dyn sec_kit_remediate::Remediator + 'a>> {
+    let mut remediators: Vec<Box<dyn sec_kit_remediate::Remediator + 'a>> = Vec::new();
+    if let Some(workspace) = workspace {
+        remediators.push(Box::new(sec_kit_remediate::KeychainMigrator::new(
+            workspace.join(".env"),
+            store,
+            workspace.display().to_string(),
+        )));
+    }
+    remediators.push(Box::new(sec_kit_remediate::SshPqHardener::new(home)));
+    remediators.push(Box::new(sec_kit_remediate::GitSshSignHardener::new(home)));
+    remediators
+}
+
+fn scan_blocking(profile: Profile, workspace: Option<&Path>) -> Result<ScanReport, UiError> {
+    let mut report = ScanReport::new(
+        profile,
+        workspace.map_or_else(
+            || "host:device".to_owned(),
+            |path| path.display().to_string(),
+        ),
     );
+    merge(&mut report, current_host_adapter().audit(profile));
+    if let Some(workspace) = workspace {
+        merge(
+            &mut report,
+            audit_repo(workspace, profile, &RepoAuditOptions::default()),
+        );
+    }
     report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
     report.sort();
     Ok(report.sanitized())
@@ -392,6 +457,7 @@ mod tests {
         let error = preview_remediation(PreviewRemediationRequest {
             profile: Profile::Family,
             finding_ids: Vec::new(),
+            repo_path: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "forbidden");
@@ -402,6 +468,7 @@ mod tests {
         let error = apply_remediation(ApplyRemediationRequest {
             action_ids: vec!["ssh-pq-hardener".to_owned()],
             user_confirmed: false,
+            repo_path: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "forbidden");
@@ -413,6 +480,7 @@ mod tests {
         let error = apply_remediation(ApplyRemediationRequest {
             action_ids: Vec::new(),
             user_confirmed: true,
+            repo_path: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -423,6 +491,7 @@ mod tests {
         let error = apply_remediation(ApplyRemediationRequest {
             action_ids: vec!["not-a-real-action".to_owned()],
             user_confirmed: true,
+            repo_path: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -592,12 +661,287 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(
-            report.target.contains("ai-stack:standard"),
-            "host-only scan should record the AI stack target, got {}",
+            report.target.contains("ai-stack:global"),
+            "host-only scan should record the global AI stack target, got {}",
             report.target
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn starter_scan_without_repo_does_not_scan_cwd() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+        let home = temp_workspace("cwd-home");
+        let cwd = temp_workspace("cwd-project");
+        // A project marker that would trip the secret rule if cwd were scanned.
+        std::fs::write(
+            cwd.join(".env"),
+            "OPENAI_API_KEY=sk-proj-cwdmarkerabcdefghijklmnop\n",
+        )
+        .unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_cwd = std::env::current_dir().ok();
+        // SAFETY: process-global env/cwd, guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        std::env::set_current_dir(&cwd).unwrap();
+
+        let result = tauri_block_on(run_scan(RunScanRequest {
+            profile: Profile::Starter,
+            repo_path: None,
+            domains: Vec::new(),
+        }));
+
+        // SAFETY: restore process-global state under the same lock.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        if let Some(previous) = previous_cwd {
+            let _ = std::env::set_current_dir(previous);
+        }
+
+        let report = result.expect("starter scan should succeed");
+        assert!(
+            !report.target.contains("repo:"),
+            "cwd must never be scanned as a repo, got target {}",
+            report.target
+        );
+        assert!(
+            report.target.contains("host:"),
+            "device scan must still run"
+        );
+        assert!(
+            report.target.contains("ai-stack:global"),
+            "global AI stack must still run, got {}",
+            report.target
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.technical_detail.contains("cwdmarker")),
+            "cwd contents leaked into the report"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn project_selection_is_additive_to_the_device_scan() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+        let home = temp_workspace("additive-home");
+        let project = temp_workspace("additive-project");
+        std::fs::write(
+            project.join(".env"),
+            "OPENAI_API_KEY=sk-proj-projectmarkerabcdefghijkl\n",
+        )
+        .unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        let result = tauri_block_on(run_scan(RunScanRequest {
+            profile: Profile::Starter,
+            repo_path: Some(project.display().to_string()),
+            domains: Vec::new(),
+        }));
+
+        // SAFETY: restore under the same lock.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+
+        let report = result.expect("scan should succeed");
+        let target = &report.target;
+        assert!(
+            target.contains("host:"),
+            "device scan must be present: {target}"
+        );
+        assert!(
+            target.contains("repo:"),
+            "project scan must be present: {target}"
+        );
+        assert!(
+            target.contains("ai-stack:"),
+            "AI stack must be present: {target}"
+        );
+        assert!(
+            report.findings.iter().any(|finding| finding
+                .technical_detail
+                .contains("projectmarker")
+                || finding
+                    .location
+                    .as_deref()
+                    .is_some_and(|loc| loc.contains(".env"))),
+            "project .env finding missing"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn preview_and_apply_target_the_selected_project_folder() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+        // Two folders: only the selected one may be touched.
+        let home = temp_workspace("e2e-home");
+        let project = temp_workspace("e2e-project");
+        let other = temp_workspace("e2e-other");
+        let secret = "OPENAI_API_KEY=sk-proj-e2esupersecret1234567890\n";
+        std::fs::write(project.join(".env"), secret).unwrap();
+        std::fs::write(other.join(".env"), secret).unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_state = std::env::var_os("XDG_STATE_HOME");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        }
+
+        let store = sec_kit_remediate::MemoryKeyStore::default();
+        let repo_path = project.display().to_string();
+
+        // 1. scan (starter, project selected)
+        let scan = tauri_block_on(run_scan(RunScanRequest {
+            profile: Profile::Starter,
+            repo_path: Some(repo_path.clone()),
+            domains: Vec::new(),
+        }))
+        .expect("scan should succeed");
+        assert!(
+            scan.findings.iter().any(|f| f.rule_id == "SECRET-001"),
+            "project .env secret must be found"
+        );
+
+        // 2. preview — keychain action against the selected folder
+        let actions = preview_remediation_with(
+            PreviewRemediationRequest {
+                profile: Profile::Starter,
+                finding_ids: vec!["SECRET-001".to_owned()],
+                repo_path: Some(repo_path.clone()),
+            },
+            &store,
+        )
+        .expect("preview should succeed");
+        let action = actions
+            .iter()
+            .find(|action| action.action_id == "keychain-migrator")
+            .expect("expected a keychain action");
+        let target = action.target_path.as_ref().expect("action has a target");
+        assert_eq!(
+            target.canonicalize().unwrap(),
+            project.join(".env").canonicalize().unwrap()
+        );
+
+        // The preview is a redacted unified diff: the raw secret must never be
+        // displayed, while the replacement reference is visible for review.
+        assert!(
+            !action.unified_diff.contains("e2esupersecret"),
+            "secret leaked into the preview diff:\n{}",
+            action.unified_diff
+        );
+        assert!(
+            action
+                .unified_diff
+                .contains("sec-kit://keychain/OPENAI_API_KEY"),
+            "diff should show the replacement reference:\n{}",
+            action.unified_diff
+        );
+        assert!(
+            action.unified_diff.contains("--- a/") && action.unified_diff.contains("+++ b/"),
+            "diff should be a unified diff:\n{}",
+            action.unified_diff
+        );
+
+        // Capture the pre-image hash to prove the undo is byte-identical.
+        let pre_image_sha =
+            sec_kit_remediate::snapshot::sha256_hex(&std::fs::read(project.join(".env")).unwrap());
+
+        // 3. apply
+        let manifest = apply_remediation_with(
+            ApplyRemediationRequest {
+                action_ids: vec![action.action_id.clone()],
+                user_confirmed: true,
+                repo_path: Some(repo_path.clone()),
+            },
+            &store,
+        )
+        .expect("apply should succeed");
+        let migrated = std::fs::read_to_string(project.join(".env")).unwrap();
+        assert!(migrated.contains("sec-kit://keychain/OPENAI_API_KEY"));
+        assert!(!migrated.contains("e2esupersecret"));
+        assert_eq!(store.entries().len(), 1, "secret must reach the key store");
+        assert_eq!(
+            std::fs::read_to_string(other.join(".env")).unwrap(),
+            secret,
+            "an unselected folder must never be modified"
+        );
+
+        // 4. undo — byte-identical restore
+        let undo = undo_remediation(UndoRemediationRequest {
+            snapshot_id: manifest.snapshot_id.clone(),
+            force: false,
+        })
+        .expect("undo should succeed");
+        assert_eq!(undo.restored.len(), 1);
+        let restored = std::fs::read(project.join(".env")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&restored),
+            secret,
+            "undo must restore the exact pre-image"
+        );
+        assert_eq!(
+            sec_kit_remediate::snapshot::sha256_hex(&restored),
+            pre_image_sha,
+            "undo must be byte-identical (SHA-256 mismatch)"
+        );
+
+        // SAFETY: restore under the same lock.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match previous_state {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn remediation_rejects_a_repo_path_that_is_not_a_directory() {
+        let error = preview_remediation_with(
+            PreviewRemediationRequest {
+                profile: Profile::Starter,
+                finding_ids: Vec::new(),
+                repo_path: Some("/definitely/not/here".to_owned()),
+            },
+            &sec_kit_remediate::MemoryKeyStore::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
     }
 
     #[test]

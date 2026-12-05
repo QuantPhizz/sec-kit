@@ -10,23 +10,46 @@ type Tab = "family" | "starter";
 export default function App() {
   const [tab, setTab] = useState<Tab>("family");
   const [report, setReport] = useState<ScanReport | null>(null);
+  const [projectPath, setProjectPath] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  const scan = useCallback(async (requested?: Profile) => {
-    const profile: Profile = requested ?? (tab === "family" ? "family" : "starter");
-    setScanning(true);
-    setError(null);
-    try {
-      const result = await runScan({ profile, domains: [] });
-      setReport(result);
-    } catch (caught) {
-      setError(toUiError(caught).message);
-    } finally {
-      setScanning(false);
-    }
-  }, [tab]);
+  const scan = useCallback(
+    async (requested?: Profile, repoPath?: string | null) => {
+      const profile: Profile = requested ?? (tab === "family" ? "family" : "starter");
+      const target = repoPath === undefined ? projectPath : repoPath;
+      setScanning(true);
+      setError(null);
+      try {
+        const result = await runScan({
+          profile,
+          domains: [],
+          ...(target !== null ? { repoPath: target } : {}),
+        });
+        setReport(result);
+      } catch (caught) {
+        setError(toUiError(caught).message);
+      } finally {
+        setScanning(false);
+      }
+    },
+    [tab, projectPath],
+  );
+
+  /**
+   * Selecting or clearing a folder re-runs the starter scan against the new
+   * target and drops any stale report so diffs cannot be previewed against a
+   * folder the user is no longer looking at.
+   */
+  const changeProject = useCallback(
+    (path: string | null) => {
+      setProjectPath(path);
+      setReport(null);
+      void scan("starter", path);
+    },
+    [scan],
+  );
 
   /**
    * Each tab needs a report for its own profile: the Starter tab audits home
@@ -78,7 +101,13 @@ export default function App() {
             onExport={() => setExporting(true)}
           />
         ) : (
-          <StarterWizard report={report} />
+          <StarterWizard
+            report={report}
+            projectPath={projectPath}
+            scanning={scanning}
+            onSelectProject={changeProject}
+            error={error}
+          />
         )}
       </main>
 

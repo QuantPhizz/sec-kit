@@ -76,6 +76,13 @@ pub struct MemoryKeyStore {
     entries: std::sync::Mutex<Vec<(String, String, String)>>,
 }
 
+impl MemoryKeyStore {
+    /// Snapshot of `(service, account, secret)` entries, for assertions.
+    pub fn entries(&self) -> Vec<(String, String, String)> {
+        self.entries.lock().expect("key store lock").clone()
+    }
+}
+
 impl KeyStore for MemoryKeyStore {
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<()> {
         self.entries.lock().expect("key store lock").push((
@@ -616,7 +623,7 @@ pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remedia
 
 /// Plan every applicable action for a finding set.
 pub fn plan_all(
-    remediators: &[Box<dyn Remediator>],
+    remediators: &[Box<dyn Remediator + '_>],
     findings: &[Finding],
     profile: Profile,
 ) -> Result<Vec<PlannedAction>> {
@@ -649,7 +656,7 @@ pub fn plan_all(
 
 /// Apply planned actions inside one snapshot transaction.
 pub fn apply_all(
-    remediators: &[Box<dyn Remediator>],
+    remediators: &[Box<dyn Remediator + '_>],
     actions: &[PlannedAction],
 ) -> Result<PathBuf> {
     if actions.is_empty() {
