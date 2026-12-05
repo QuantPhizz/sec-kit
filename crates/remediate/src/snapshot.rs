@@ -341,7 +341,7 @@ fn apply_owner_only_dacl(file: &std::fs::File) -> Result<()> {
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide.as_ptr(),
-            SDDL_REVISION_1 as u32,
+            SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),
         )
