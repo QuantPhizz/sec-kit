@@ -17,7 +17,7 @@
     #grid(
       columns: (1fr, 1fr),
       align: (left, right),
-      [#data.agency_name · #data.engagement_id],
+      [#box([sec-kit · #data.profile_label])],
       [Page #counter(page).display() of #counter(page).final().first()],
     )
   ],
@@ -36,14 +36,20 @@
   #v(1.6cm)
   #line(length: 100%, stroke: 1.4pt + accent)
   #v(1.1cm)
+  // Rows with an empty value (for example an unset engagement id) are omitted.
+  #let meta = (
+    ("Engagement", data.engagement_id),
+    ("Profile", data.profile_label),
+    ("Target", data.target),
+    ("Generated", data.generated_at),
+    ("Engine", "sec-kit " + data.tool_version),
+  ).filter(pair => pair.at(1) != "")
   #grid(
     columns: (1fr, 1fr),
     row-gutter: 0.55cm,
-    [*Engagement*], [#data.engagement_id],
-    [*Profile*], [#data.profile],
-    [*Target*], [#data.target],
-    [*Generated*], [#data.generated_at],
-    [*Engine*], [sec-kit #data.tool_version],
+    ..meta
+      .map(pair => ([*#pair.at(0)*], [#box(pair.at(1))]))
+      .flatten(),
   )
   #v(1fr)
   #block(
@@ -151,7 +157,9 @@
   No mapped findings in this engagement.
 ] else [
   #table(
-    columns: (1.7cm, 1fr, 5.4cm),
+    // `auto` keeps rule IDs on one line; `box` makes each identifier
+    // non-breaking so `PERSIST-001` never splits at the hyphen.
+    columns: (auto, 1fr, 5.6cm),
     stroke: rule-stroke,
     inset: 0.14cm,
     align: (left, left, left),
@@ -162,9 +170,11 @@
     ),
     ..data.crosswalk
       .map(row => (
-        text(size: 8pt)[#row.rule_id],
+        box(text(size: 8pt)[#row.rule_id]),
         text(size: 8pt)[#row.title],
-        text(size: 8pt, fill: muted)[#row.tags],
+        row.tags
+          .map(tag => box(text(size: 7.5pt, fill: muted)[#tag]))
+          .join(text(", ")),
       ))
       .flatten(),
   )
@@ -191,7 +201,7 @@
       #grid(
         columns: (1fr, auto),
         align: (left, right),
-        text(size: 10pt, weight: "bold")[#finding.rule_id — #finding.title],
+        [#box(text(size: 10pt, weight: "bold")[#finding.rule_id]) — #finding.title],
         text(size: 7.5pt, weight: "bold", fill: muted)[#finding.severity_label],
       )
       #v(0.12cm)
@@ -210,7 +220,7 @@
       ]
       #if finding.compliance != "" [
         #v(0.06cm)
-        #text(size: 7pt, fill: muted)[Controls: #finding.compliance]
+        #text(size: 7pt, fill: muted)[Controls: #box(finding.compliance)]
       ]
       #if finding.auto_fixable [
         #v(0.06cm)

@@ -69,6 +69,9 @@
 ---
 
 ## Milestone 3 Verification Notes
+- Post-walkthrough polish (`fix(v1)`): removed `plugins.dialog` from `tauri.conf.json` so `tauri-plugin-dialog` initialises without panicking, raised the default window to 780 px so all seven Family Shield cards sit above the fold, and made the Starter tab run its own `starter`-profile scan (host-only scans now audit `~/.claude*`, Claude Desktop, and Cursor configs).
+- Listener reporting now has a single `NET-002` producer: dual-stack sockets are deduplicated by `(process, port)`, and built-in Apple daemons (ControlCenter on 5000/7000, `rapportd`) are reported at `Info` with AirDrop & Handoff guidance instead of a medium "bind to loopback" instruction. `PERSIST-002` deduplicates vendor names.
+- Typst output: the crosswalk Rule column is `auto` with each ID/control wrapped in a non-breaking `#box`; internal routing hints (`ingress`, `exposure`, …) are filtered out of Controls so only `SOC2-*`/`NIST-*`/`OWASP-*`/`FINOPS-*` appear; the Engagement row is omitted when unset and the footer reads `sec-kit · <Profile>`.
 - The Spec 05 example CSP contains `style-src 'self' 'unsafe-inline'`, which the repository's own `tauri-hardening-audit` rejects. The stricter form (`style-src 'self'`) was implemented: all UI styling is Tailwind classes and the audit fails the build on any inline `style={...}`.
 - Spec 05 names two commands `undo_snapshot` and `export_safe_report`; the delivery uses the five names specified for this milestone (`run_scan`, `preview_remediation`, `apply_remediation`, `undo_remediation`, `export_report`). The audit pins the count to exactly five.
 - `tauri build` bundling (dmg/msi/deb) requires Apple/Azure signing credentials and therefore runs only in `release.yml`; locally the crate, the frontend, and the IPC layer build and test cleanly.

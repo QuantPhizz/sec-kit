@@ -7,6 +7,13 @@
    `unsafe-inline` exemption. */
 
 @layer base {
+  /* Native controls and scrollbars follow the dark palette. This is a CSS file
+     compiled into the bundle, so the CSP keeps `style-src 'self'` with no
+     inline-style exemption. */
+  :root {
+    color-scheme: dark;
+  }
+
   html,
   body,
   #root {

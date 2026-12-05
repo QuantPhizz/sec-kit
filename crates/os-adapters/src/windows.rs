@@ -22,11 +22,6 @@ const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell
 const NETSTAT: &str = r"C:\Windows\System32\netstat.exe";
 const NET: &str = r"C:\Windows\System32\net.exe";
 const SCHTASKS: &str = r"C:\Windows\System32\schtasks.exe";
-
-const SENSITIVE_PORTS: &[u16] = &[
-    21, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986,
-];
-
 const DEFENDER_QUERY: &str = "$s=Get-MpComputerStatus; Write-Output (\"{0}|{1}|{2}\" -f $s.AntivirusEnabled,$s.RealTimeProtectionEnabled,$s.AntivirusSignatureAge)";
 const SECURE_BOOT_QUERY: &str = "try { Confirm-SecureBootUEFI } catch { 'Unavailable' }";
 
@@ -244,7 +239,6 @@ pub fn audit_host(adapter: &WindowsAdapter) -> AuditRun {
     check_rdp(&mut run);
     check_smb1(&mut run);
     check_automatic_updates(&mut run);
-    check_listeners(&mut run);
     check_password_policy(&mut run);
     check_secure_boot(&mut run);
 
@@ -540,43 +534,6 @@ fn check_automatic_updates(run: &mut AuditRun) {
                 "Remove the NoAutoUpdate policy and enforce update rings with deadlines.",
             )
             .with_compliance_tag("patching"),
-        );
-    }
-}
-
-fn check_listeners(run: &mut AuditRun) {
-    let output = command::run(NETSTAT, &["-ano", "-p", "tcp"]);
-    if output.missing || !output.success {
-        run.checks_skipped += 1;
-        return;
-    }
-    run.checks_run += 1;
-    let mut seen: BTreeMap<u16, Listener> = BTreeMap::new();
-    for listener in parse_netstat_listeners(&output.stdout) {
-        if listener.all_interfaces {
-            seen.entry(listener.port).or_insert(listener);
-        }
-    }
-    for (port, listener) in seen {
-        let severity = if SENSITIVE_PORTS.contains(&port) {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-        run.findings.push(
-            Finding::new(
-                "NET-002",
-                "Service is listening on all network interfaces",
-                severity,
-                Domain::EdgeAndTls,
-            )
-            .with_plain_summary("A local service accepts connections from adjacent networks.")
-            .with_technical_detail(format!("{} listening on port {port}", listener.address))
-            .with_location(format!("{}:{port}", listener.address))
-            .with_remediation(
-                "Bind the service to 127.0.0.1 or block the port at the Windows Firewall.",
-            )
-            .with_compliance_tag("exposure"),
         );
     }
 }

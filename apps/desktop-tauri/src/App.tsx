@@ -14,11 +14,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  const scan = useCallback(async () => {
+  const scan = useCallback(async (requested?: Profile) => {
+    const profile: Profile = requested ?? (tab === "family" ? "family" : "starter");
     setScanning(true);
     setError(null);
     try {
-      const profile: Profile = tab === "family" ? "family" : "starter";
       const result = await runScan({ profile, domains: [] });
       setReport(result);
     } catch (caught) {
@@ -27,6 +27,22 @@ export default function App() {
       setScanning(false);
     }
   }, [tab]);
+
+  /**
+   * Each tab needs a report for its own profile: the Starter tab audits home
+   * directory AI configs that a Family scan never reads. Switching tabs
+   * therefore triggers a scan when the current report does not match.
+   */
+  const selectTab = useCallback(
+    (next: Tab) => {
+      setTab(next);
+      const wanted: Profile = next === "family" ? "family" : "starter";
+      if (report === null || report.profile !== wanted) {
+        void scan(wanted);
+      }
+    },
+    [report, scan],
+  );
 
   const tabClass = (value: Tab): string =>
     value === tab
@@ -43,10 +59,10 @@ export default function App() {
           <h1 className="text-2xl font-bold">Security Shield</h1>
         </div>
         <nav aria-label="Sections" className="flex gap-1 rounded-xl border border-shield-line p-1">
-          <button type="button" className={tabClass("family")} onClick={() => setTab("family")}>
+          <button type="button" className={tabClass("family")} onClick={() => selectTab("family")}>
             Family Shield
           </button>
-          <button type="button" className={tabClass("starter")} onClick={() => setTab("starter")}>
+          <button type="button" className={tabClass("starter")} onClick={() => selectTab("starter")}>
             AI Starter Kit
           </button>
         </nav>
@@ -58,7 +74,7 @@ export default function App() {
             report={report}
             scanning={scanning}
             error={error}
-            onScan={scan}
+            onScan={() => void scan()}
             onExport={() => setExporting(true)}
           />
         ) : (

@@ -278,7 +278,14 @@ pub fn remote_access_findings(
         return Vec::new();
     }
 
-    let names: Vec<String> = tools.iter().map(|(tool, _)| tool.clone()).collect();
+    // Deduplicate by vendor name: one tool can appear in several sources
+    // (launchd entry + running service + registry Run key).
+    let mut names: Vec<String> = Vec::new();
+    for (tool, _) in &tools {
+        if !names.iter().any(|existing| existing == tool) {
+            names.push(tool.clone());
+        }
+    }
     vec![
         Finding::named(
             "PERSIST-002",
@@ -365,17 +372,10 @@ pub fn browser_extension_findings(
 
 /// Build findings for local AI/dev servers bound to every interface.
 pub fn local_port_findings(ports: &[ListeningPort]) -> Vec<Finding> {
-    let exposed: Vec<String> = ports
+    let exposed: Vec<String> = dedupe_listeners(ports)
         .iter()
         .filter(|port| port.all_interfaces() && AI_DEV_PORTS.contains(&port.port))
-        .map(|port| {
-            format!(
-                "{}:{}{}",
-                port.address,
-                port.port,
-                process_suffix(&port.process)
-            )
-        })
+        .map(render_listener)
         .collect();
     if exposed.is_empty() {
         return Vec::new();
@@ -403,44 +403,145 @@ pub fn local_port_findings(ports: &[ListeningPort]) -> Vec<Finding> {
     ]
 }
 
-/// Build findings for generic services bound to every interface.
+/// Deduplicate listeners by `(process, port)` so dual-stack IPv4/IPv6 entries
+/// representing the same socket are reported once.
+pub fn dedupe_listeners(ports: &[ListeningPort]) -> Vec<ListeningPort> {
+    let mut seen: Vec<(String, u16)> = Vec::new();
+    let mut unique = Vec::new();
+    for port in ports {
+        let key = (port.process.to_ascii_lowercase(), port.port);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        unique.push(port.clone());
+    }
+    unique
+}
+
+/// Render the `address:port (process)` form used in evidence strings.
+fn render_listener(port: &ListeningPort) -> String {
+    format!(
+        "{}:{}{}",
+        port.address,
+        port.port,
+        process_suffix(&port.process)
+    )
+}
+
+/// Built-in Apple daemons that legitimately bind wide interfaces.
+///
+/// These are not misconfigurations: they back AirPlay Receiver and Continuity.
+/// They are surfaced at `Info` with accurate guidance instead of being reported
+/// as a medium-severity "bind to loopback" defect.
+pub fn is_apple_system_daemon(process: &str, port: u16) -> bool {
+    let name = process.to_ascii_lowercase();
+    let control_center = matches!(
+        name.as_str(),
+        "controlce" | "controlcenter" | "control center"
+    );
+    let airplay_port = matches!(port, 5000 | 7000);
+    (control_center && airplay_port) || name == "rapportd"
+}
+
+/// Guidance for Apple daemons, keyed to where the setting actually lives.
+fn apple_daemon_guidance(port: u16) -> &'static str {
+    match port {
+        5000 | 7000 => {
+            "This is AirPlay Receiver. If you do not use AirPlay, turn it off in System Settings → General → AirDrop & Handoff → AirPlay Receiver."
+        }
+        _ => {
+            "This is Continuity/Handoff. If you do not use it, turn it off in System Settings → General → AirDrop & Handoff."
+        }
+    }
+}
+
+/// Canonical `NET-002` producer.
+///
+/// Emits at most two findings: one informational finding for Apple system
+/// daemons, and one medium/high finding for third-party services. Listeners are
+/// deduplicated by `(process, port)` and never also reported per-port elsewhere.
 pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
-    let exposed: Vec<String> = ports
-        .iter()
-        .filter(|port| port.all_interfaces() && !AI_DEV_PORTS.contains(&port.port))
-        .map(|port| {
-            format!(
-                "{}:{}{}",
-                port.address,
-                port.port,
-                process_suffix(&port.process)
-            )
-        })
-        .collect();
-    if exposed.is_empty() {
-        return Vec::new();
+    let mut findings = Vec::new();
+    let mut system_daemons: Vec<String> = Vec::new();
+    let mut third_party: Vec<(u16, String)> = Vec::new();
+
+    for port in dedupe_listeners(ports) {
+        if !port.all_interfaces() || AI_DEV_PORTS.contains(&port.port) {
+            continue;
+        }
+        let rendered = render_listener(&port);
+        if is_apple_system_daemon(&port.process, port.port) {
+            system_daemons.push(format!("{rendered} — {}", apple_daemon_guidance(port.port)));
+        } else {
+            third_party.push((port.port, rendered));
+        }
     }
 
-    vec![
-        Finding::named(
-            "NET-002",
-            "Service is listening on all network interfaces",
-            Severity::Medium,
-        )
-        .with_min_profile(Profile::Family)
-        .with_plain_summary(
-            "A service on this computer accepts connections from other devices on the network instead of only from this machine.",
-        )
-        .with_technical_detail(format!(
-            "{} listener(s) bound to all interfaces: {}",
-            exposed.len(),
-            truncate_list(&exposed, 8)
-        ))
-        .with_remediation(
-            "Bind the service to 127.0.0.1 or restrict the port at the host firewall.",
-        )
-        .with_compliance_tag("SOC2-CC6.6"),
-    ]
+    if !system_daemons.is_empty() {
+        findings.push(
+            Finding::named(
+                "NET-002",
+                "Built-in system service accepts local network connections",
+                Severity::Info,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "A service that came with your Mac accepts connections from other devices on your network. This is normal for AirPlay and Continuity, and you can turn it off if you do not use those features.",
+            )
+            .with_technical_detail(format!(
+                "{} built-in listener(s): {}",
+                system_daemons.len(),
+                truncate_list(&system_daemons, 4)
+            ))
+            .with_remediation(
+                "No action needed unless you want to reduce exposure: turn off AirPlay Receiver in System Settings → General → AirDrop & Handoff.",
+            )
+            .with_compliance_tag("SOC2-CC6.6"),
+        );
+    }
+
+    if !third_party.is_empty() {
+        let remote_admin = third_party
+            .iter()
+            .any(|(port, _)| is_remote_admin_port(*port));
+        let severity = if remote_admin {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let rendered: Vec<String> = third_party.iter().map(|(_, line)| line.clone()).collect();
+        findings.push(
+            Finding::named(
+                "NET-002",
+                "Service is listening on all network interfaces",
+                severity,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "A service on this computer accepts connections from other devices on the network instead of only from this machine.",
+            )
+            .with_technical_detail(format!(
+                "{} listener(s) bound to all interfaces: {}",
+                rendered.len(),
+                truncate_list(&rendered, 8)
+            ))
+            .with_remediation(
+                "Bind the service to 127.0.0.1 or restrict the port at the host firewall.",
+            )
+            .with_compliance_tag("SOC2-CC6.6"),
+        );
+    }
+
+    findings
+}
+
+/// Ports that expose remote administration or high-value data services.
+pub fn is_remote_admin_port(port: u16) -> bool {
+    matches!(
+        port,
+        21 | 22 | 23 | 445 | 548 | 3389 | 5900 | 5988 | 6379 | 9200 | 11211 | 27017
+    )
 }
 
 /// Build findings for SSH key permissions and PQ key exchange.
@@ -1111,6 +1212,187 @@ mod tests {
         assert_eq!(wildcard.len(), 1);
         assert!(wildcard[0].technical_detail.contains("8080"));
         assert!(!wildcard[0].technical_detail.contains("11434"));
+    }
+
+    #[test]
+    fn wildcard_listeners_emit_one_finding_not_one_per_port() {
+        let ports = vec![
+            ListeningPort {
+                address: "0.0.0.0".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            }, // sec-kit:ignore
+            ListeningPort {
+                address: "0.0.0.0".to_owned(),
+                port: 9090,
+                process: "grafana".to_owned(),
+            }, // sec-kit:ignore
+            ListeningPort {
+                address: "::".to_owned(),
+                port: 7070,
+                process: "java".to_owned(),
+            }, // sec-kit:ignore
+        ];
+        let findings = wildcard_listener_findings(&ports);
+        assert_eq!(findings.len(), 1, "expected a single aggregate finding");
+        assert_eq!(findings[0].rule_id, "NET-002");
+        assert_eq!(findings[0].severity, Severity::Medium);
+        for port in ["8080", "9090", "7070"] {
+            assert_eq!(
+                findings[0].technical_detail.matches(port).count(),
+                1,
+                "{port} must appear exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_stack_sockets_are_deduplicated_by_process_and_port() {
+        // macOS `lsof` reports the same socket once per address family.
+        let ports = vec![
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            },
+            ListeningPort {
+                address: "[::]".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            },
+            ListeningPort {
+                address: "0.0.0.0".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            }, // sec-kit:ignore
+        ];
+        let deduped = dedupe_listeners(&ports);
+        assert_eq!(deduped.len(), 1);
+        let findings = wildcard_listener_findings(&ports);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].technical_detail.matches("8080").count(), 1);
+    }
+
+    #[test]
+    fn distinct_processes_on_the_same_port_are_kept() {
+        let ports = vec![
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            },
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 8080,
+                process: "python".to_owned(),
+            },
+        ];
+        assert_eq!(dedupe_listeners(&ports).len(), 2);
+    }
+
+    #[test]
+    fn apple_daemons_are_informational_with_airplay_guidance() {
+        let ports = vec![
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 5000,
+                process: "ControlCe".to_owned(),
+            },
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 7000,
+                process: "ControlCe".to_owned(),
+            },
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 49152,
+                process: "rapportd".to_owned(),
+            },
+        ];
+        let findings = wildcard_listener_findings(&ports);
+        assert_eq!(
+            findings.len(),
+            1,
+            "daemons must not also emit a medium finding"
+        );
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].technical_detail.contains("ControlCe"));
+        assert!(findings[0].technical_detail.contains("rapportd"));
+        let guidance = format!("{} {}", findings[0].plain_summary, findings[0].remediation);
+        assert!(guidance.contains("AirDrop & Handoff"), "{guidance}");
+        assert!(!findings[0].remediation.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn apple_daemons_and_third_party_services_are_reported_separately() {
+        let ports = vec![
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 5000,
+                process: "ControlCe".to_owned(),
+            },
+            ListeningPort {
+                address: "*".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            },
+        ];
+        let findings = wildcard_listener_findings(&ports);
+        assert_eq!(findings.len(), 2);
+        let info = findings
+            .iter()
+            .find(|f| f.severity == Severity::Info)
+            .unwrap();
+        let medium = findings
+            .iter()
+            .find(|f| f.severity == Severity::Medium)
+            .unwrap();
+        assert!(info.technical_detail.contains("5000"));
+        assert!(!info.technical_detail.contains("8080"));
+        assert!(medium.technical_detail.contains("8080"));
+        assert!(!medium.technical_detail.contains("ControlCe"));
+    }
+
+    #[test]
+    fn remote_admin_ports_raise_the_aggregate_to_high() {
+        let ports = vec![ListeningPort {
+            address: "*".to_owned(),
+            port: 5900,
+            process: "screensharingd".to_owned(),
+        }];
+        let findings = wildcard_listener_findings(&ports);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn remote_access_tool_names_are_deduplicated() {
+        let entries = vec![
+            PersistenceEntry {
+                name: "LogMeIn".to_owned(),
+                program: "/Library/LogMeIn/bin/LogMeIn".to_owned(),
+                arguments: Vec::new(),
+                source: "/Library/LaunchDaemons/com.logmein.plist".to_owned(),
+                signature: SignatureState::Valid,
+                remote_access: Some(RemoteAccessTool::LogMeIn),
+            },
+            PersistenceEntry {
+                name: "logmein-helper".to_owned(),
+                program: "/Library/LogMeIn/bin/helper".to_owned(),
+                arguments: Vec::new(),
+                source: "/Library/LaunchAgents/com.logmein.helper.plist".to_owned(),
+                signature: SignatureState::Valid,
+                remote_access: Some(RemoteAccessTool::LogMeIn),
+            },
+        ];
+        let findings = remote_access_findings(&entries, &["logmein".to_owned()]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].technical_detail.matches("LogMeIn").count(),
+            1,
+            "tool name must not repeat: {}",
+            findings[0].technical_detail
+        );
     }
 
     #[test]

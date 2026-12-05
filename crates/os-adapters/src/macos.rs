@@ -180,7 +180,6 @@ pub fn audit_host(adapter: &MacOsAdapter) -> AuditRun {
     check_guest_account(&mut run);
     check_remote_login(&mut run);
     check_screen_sharing(&mut run);
-    check_listeners(&mut run);
     check_os_version(&mut run);
 
     // Family Shield: persistence, remote access, extensions, ports, SSH, DNS.
@@ -490,47 +489,6 @@ fn check_screen_sharing(run: &mut AuditRun) {
     }
 }
 
-fn check_listeners(run: &mut AuditRun) {
-    let output = command::run(LSOF, &["-nP", "-iTCP", "-sTCP:LISTEN"]);
-    if output.missing || !output.success {
-        run.checks_skipped += 1;
-        return;
-    }
-    run.checks_run += 1;
-
-    let listeners = parse_lsof_listeners(&output.stdout);
-    let mut reported = 0usize;
-    for listener in listeners.values() {
-        if !listener.all_interfaces || reported >= 20 {
-            continue;
-        }
-        reported += 1;
-        let severity = if is_remote_admin_port(listener.port) {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-        run.findings.push(
-            Finding::new(
-                "NET-002",
-                "Service is listening on all network interfaces",
-                severity,
-                Domain::EdgeAndTls,
-            )
-            .with_plain_summary(
-                "A local service accepts connections from adjacent networks, not just loopback.",
-            )
-            .with_technical_detail(format!(
-                "{} listening on *:{}",
-                listener.process, listener.port
-            ))
-            .with_location(format!("0.0.0.0:{}", listener.port)) // sec-kit:ignore
-            .with_remediation("Bind the service to 127.0.0.1 or restrict it with the firewall.")
-            .with_compliance_tag("exposure"),
-        );
-    }
-}
-
 fn check_os_version(run: &mut AuditRun) {
     let output = command::run(SW_VERS, &["-productVersion"]);
     let Some((major, minor, patch)) = from_output(run, &output, parse_os_version) else {
@@ -738,14 +696,6 @@ fn split_address(address: &str) -> Option<(String, u16)> {
     Some((host, port.parse().ok()?))
 }
 
-/// Ports that expose remote administration or high-value data services.
-pub fn is_remote_admin_port(port: u16) -> bool {
-    matches!(
-        port,
-        21 | 22 | 23 | 445 | 548 | 3389 | 5900 | 5988 | 6379 | 9200 | 11211 | 27017
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,12 +770,5 @@ node      456 alice  21u  IPv6 0x3234567890      0t0  TCP [::1]:3000 (LISTEN)
         assert_eq!(listeners[&22].process, "sshd");
         assert!(!listeners[&3000].all_interfaces);
         assert_eq!(listeners[&3000].host, "::1");
-    }
-
-    #[test]
-    fn sensitive_ports_are_high() {
-        assert!(is_remote_admin_port(22));
-        assert!(is_remote_admin_port(5900));
-        assert!(!is_remote_admin_port(8080));
     }
 }

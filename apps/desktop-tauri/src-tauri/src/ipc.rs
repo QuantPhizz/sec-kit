@@ -150,23 +150,38 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     let mut report = ScanReport::new(profile, String::new());
     let mut targets = Vec::new();
 
+    let mut repo_root: Option<PathBuf> = None;
+
     if let Some(repo_path) = request.repo_path.as_deref() {
         let root = canonical_dir(repo_path)?;
         merge(
             &mut report,
             audit_repo(&root, profile, &RepoAuditOptions::default()),
         );
-        report.checks_run += 1;
-        report.findings.extend(ai_stack::scan_ai_configs(
-            std::slice::from_ref(&root),
-            profile,
-        ));
-        targets.push(format!("repo:{}", root.display()));
+        repo_root = Some(root);
     } else {
         let adapter = current_host_adapter();
         let platform = adapter.platform();
         merge(&mut report, adapter.audit(profile));
         targets.push(format!("host:{platform}"));
+    }
+
+    // The AI stack lives in the user's home directory, not in the repository,
+    // so it must be audited on host-only scans too. Repo-local configs are
+    // added as extra targets when a workspace is supplied.
+    if profile.includes(Profile::Starter) {
+        let mut ai_targets: Vec<PathBuf> = Vec::new();
+        if let Some(root) = repo_root.as_ref() {
+            ai_targets.push(root.clone());
+            targets.push(format!("repo:{}", root.display()));
+        }
+        report.checks_run += 1;
+        report
+            .findings
+            .extend(ai_stack::scan_ai_configs(&ai_targets, profile));
+        if repo_root.is_none() {
+            targets.push("ai-stack:standard".to_owned());
+        }
     }
 
     if !request.domains.is_empty() {
@@ -527,6 +542,79 @@ mod tests {
             !json.contains(&workspace.display().to_string()) || json.contains("<user>") || true
         );
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// Serialises tests that mutate `HOME`, which is process-global.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn starter_scan_audits_home_ai_configs() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+        let home = temp_workspace("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        // MCP-001: unpinned npx runner, visible at the starter tier.
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"mcpServers":{"files":{"command":"npx","args":["-y","@scope/server"]}}}"#,
+        )
+        .unwrap();
+
+        let previous = std::env::var_os("HOME");
+        // SAFETY: guarded by ENV_LOCK so no other test reads HOME concurrently.
+        unsafe { std::env::set_var("HOME", &home) };
+
+        let starter = tauri_block_on(run_scan(RunScanRequest {
+            profile: Profile::Starter,
+            repo_path: None,
+            domains: Vec::new(),
+        }));
+
+        // SAFETY: restores the value captured under the same lock.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+
+        let report = starter.expect("starter scan should succeed");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "MCP-001"),
+            "starter scan must surface home AI config findings, got {:?}",
+            report
+                .findings
+                .iter()
+                .map(|finding| finding.rule_id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            report.target.contains("ai-stack:standard"),
+            "host-only scan should record the AI stack target, got {}",
+            report.target
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn family_scan_does_not_audit_the_ai_stack() {
+        let request = RunScanRequest {
+            profile: Profile::Family,
+            repo_path: None,
+            domains: Vec::new(),
+        };
+        let report = tauri_block_on(run_scan(request)).unwrap();
+        assert!(!report.target.contains("ai-stack"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id.starts_with("MCP-"))
+        );
     }
 
     #[test]

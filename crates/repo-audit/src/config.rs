@@ -38,7 +38,10 @@ pub fn classify(relative: &Path) -> Option<ConfigKind> {
     if text.ends_with(".claude/settings.json") || text == ".claude/settings.json" {
         return Some(ConfigKind::ClaudeSettings);
     }
-    if matches!(name.as_ref(), ".mcp.json" | "mcp.json" | "mcp_config.json") {
+    if matches!(
+        name.as_ref(),
+        ".mcp.json" | "mcp.json" | "mcp_config.json" | ".claude.json"
+    ) {
         return Some(ConfigKind::GenericMcp);
     }
     if text.ends_with(".vscode/mcp.json") {
@@ -74,7 +77,12 @@ pub fn check_document(kind: ConfigKind, relative: &Path, text: &str) -> Vec<Find
     };
 
     match kind {
-        ConfigKind::ClaudeSettings => check_claude_settings(&document, relative, &mut findings),
+        ConfigKind::ClaudeSettings => {
+            // Permission posture plus any MCP servers declared inline.
+            check_claude_settings(&document, relative, &mut findings);
+            check_mcp_servers(&document, relative, &mut findings);
+            check_transport_urls(&document, relative, &mut findings);
+        }
         _ => {
             check_mcp_servers(&document, relative, &mut findings);
             check_transport_urls(&document, relative, &mut findings);
@@ -622,6 +630,34 @@ mod tests {
                 .any(|f| f.rule_id == "MCP-001" && f.technical_detail.as_str().contains("1.2.3"))
         );
         assert!(findings.iter().any(|f| f.rule_id == "MCP-004"));
+    }
+
+    #[test]
+    fn claude_settings_audits_inline_mcp_servers() {
+        let document = r#"{
+          "mcpServers": {"files": {"command": "npx", "args": ["-y", "@scope/server"]}}
+        }"#;
+        let findings = check_document(
+            ConfigKind::ClaudeSettings,
+            Path::new(".claude/settings.json"),
+            document,
+        );
+        assert!(
+            findings.iter().any(|f| f.rule_id == "MCP-001"),
+            "Claude settings must audit inline mcpServers: {:?}",
+            findings
+                .iter()
+                .map(|f| f.rule_id.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn claude_code_store_is_classified() {
+        assert_eq!(
+            classify(Path::new(".claude.json")),
+            Some(ConfigKind::GenericMcp)
+        );
     }
 
     #[test]

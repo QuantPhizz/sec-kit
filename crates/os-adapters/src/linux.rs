@@ -21,12 +21,6 @@ const FIREWALLD_CANDIDATES: &[&str] = &["/usr/bin/firewall-cmd", "/usr/sbin/fire
 const NFT_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/usr/bin/nft"];
 const LSBLK_CANDIDATES: &[&str] = &["/usr/bin/lsblk", "/bin/lsblk"];
 const SYSTEMCTL_CANDIDATES: &[&str] = &["/usr/bin/systemctl", "/bin/systemctl"];
-
-/// Sensitive inbound ports that should never listen on a public interface.
-const SENSITIVE_PORTS: &[u16] = &[
-    21, 22, 23, 445, 2049, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017,
-];
-
 pub struct LinuxAdapter;
 
 impl OsAdapter for LinuxAdapter {
@@ -215,7 +209,6 @@ pub fn audit_host(adapter: &LinuxAdapter) -> AuditRun {
     check_disk_encryption(&mut run);
     check_ssh_config(&mut run);
     check_enabled_services(&mut run);
-    check_listeners(&mut run);
     check_world_writable_etc(&mut run);
     check_hosts_hijack(&mut run);
     check_automatic_updates(&mut run);
@@ -456,52 +449,6 @@ fn check_enabled_services(run: &mut AuditRun) {
                 .with_compliance_tag("remote-access"),
             );
         }
-    }
-}
-
-fn check_listeners(run: &mut AuditRun) {
-    let mut listeners = Vec::new();
-    if let Some(text) = command::read_text("/proc/net/tcp", 4_194_304) {
-        listeners.extend(parse_proc_net_tcp(&text, false));
-    }
-    if let Some(text) = command::read_text("/proc/net/tcp6", 4_194_304) {
-        listeners.extend(parse_proc_net_tcp(&text, true));
-    }
-    if listeners.is_empty() {
-        run.checks_skipped += 1;
-        return;
-    }
-    run.checks_run += 1;
-
-    let mut seen = BTreeMap::new();
-    for listener in listeners {
-        if listener.all_interfaces {
-            seen.entry(listener.port).or_insert(listener);
-        }
-    }
-    for (port, listener) in seen {
-        let severity = if SENSITIVE_PORTS.contains(&port) {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-        run.findings.push(
-            Finding::new(
-                "NET-002",
-                "Service is listening on all network interfaces",
-                severity,
-                Domain::EdgeAndTls,
-            )
-            .with_plain_summary(
-                "A local service accepts connections from adjacent networks, not just loopback.",
-            )
-            .with_technical_detail(format!("{} listening on port {port}", listener.address))
-            .with_location(format!("{}:{port}", listener.address))
-            .with_remediation(
-                "Bind the service to 127.0.0.1 or restrict the port with the host firewall.",
-            )
-            .with_compliance_tag("exposure"),
-        );
     }
 }
 

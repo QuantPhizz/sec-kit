@@ -24,7 +24,7 @@
         "label": "main",
         "title": "Sec-Kit Security Shield",
         "width": 1040,
-        "height": 720,
+        "height": 780,
         "minWidth": 860,
         "minHeight": 600,
         "resizable": true,
@@ -36,7 +36,15 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg", "app", "msi", "nsis", "deb", "rpm", "appimage"],
+    "targets": [
+      "dmg",
+      "app",
+      "msi",
+      "nsis",
+      "deb",
+      "rpm",
+      "appimage"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -61,11 +69,11 @@
     },
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ]
       }
     }
-  },
-  "plugins": {
-    "dialog": {}
   }
 }

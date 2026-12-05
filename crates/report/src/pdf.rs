@@ -215,7 +215,7 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
                 "location": finding.location.clone().unwrap_or_default(),
                 "remediation": finding.remediation,
                 "auto_fixable": finding.auto_fixable,
-                "compliance": finding.compliance_tags.join(", "),
+                "compliance": formal_compliance(&finding.compliance_tags),
             })
         })
         .collect();
@@ -237,13 +237,15 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
             continue;
         }
         seen.push(finding.rule_id.clone());
-        if finding.compliance_tags.is_empty() {
+        let tags =
+            crate::crosswalk::formal_tags(finding.compliance_tags.iter().map(String::as_str));
+        if tags.is_empty() {
             continue;
         }
         crosswalk.push(serde_json::json!({
             "rule_id": finding.rule_id,
             "title": finding.title,
-            "tags": finding.compliance_tags.join(", "),
+            "tags": tags,
         }));
     }
     crosswalk.sort_by(|a, b| a["rule_id"].as_str().cmp(&b["rule_id"].as_str()));
@@ -264,10 +266,11 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
     serde_json::json!({
         "agency_name": brand.agency_name,
         "client_name": brand.client_name,
-        "engagement_id": brand.engagement_id,
+        "engagement_id": engagement_or_empty(&brand.engagement_id),
         "primary_color": brand.primary_color,
         "accent_color": brand.accent_color,
         "profile": report.profile.as_str(),
+        "profile_label": profile_label(report.profile),
         "target": report.target,
         "generated_at": report.generated_at.to_rfc3339(),
         "tool_version": report.tool.version,
@@ -287,6 +290,31 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
         "crosswalk": crosswalk,
         "top_actions": top_actions,
     })
+}
+
+/// Join only formal compliance identifiers for customer-facing output.
+fn formal_compliance(tags: &[String]) -> String {
+    crate::crosswalk::formal_tags(tags.iter().map(String::as_str)).join(", ")
+}
+
+/// Placeholder values are treated as "not provided" so the template can omit them.
+fn engagement_or_empty(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") || trimmed == "-" {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Human-facing tier name used in the footer and cover badge.
+pub fn profile_label(profile: sec_kit_core::Profile) -> &'static str {
+    match profile {
+        sec_kit_core::Profile::Family => "Family Shield",
+        sec_kit_core::Profile::Starter => "AI Starter Kit",
+        sec_kit_core::Profile::Pro => "Professional",
+        sec_kit_core::Profile::Agency => "Agency",
+    }
 }
 
 /// Posture grade derived from severity distribution.
@@ -433,6 +461,81 @@ mod tests {
     fn invalid_colors_fall_back() {
         let brand = BrandConfig::parse_toml("primary_color = \"red\"\n");
         assert_eq!(brand.primary_color, "#0F172A");
+    }
+
+    #[test]
+    fn payload_omits_engagement_when_unset() {
+        let payload = build_payload(&sample(), &BrandConfig::default());
+        assert_eq!(
+            payload["engagement_id"], "",
+            "default engagement must be empty so the row is omitted"
+        );
+        assert_eq!(payload["profile_label"], "Professional");
+        assert!(
+            !payload.to_string().contains("N/A"),
+            "no placeholder may survive into the document"
+        );
+    }
+
+    #[test]
+    fn footer_uses_the_profile_label() {
+        let mut report = sample();
+        report.profile = Profile::Family;
+        let payload = build_payload(&report, &BrandConfig::default());
+        assert_eq!(payload["profile_label"], "Family Shield");
+        assert_eq!(profile_label(Profile::Starter), "AI Starter Kit");
+        assert_eq!(profile_label(Profile::Agency), "Agency");
+
+        // The document renders with the profile label and no placeholder text.
+        let bytes = render_pdf(&report, &BrandConfig::default()).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn engagement_is_kept_when_supplied() {
+        let brand = BrandConfig {
+            engagement_id: "ENG-2026-042".to_owned(),
+            ..BrandConfig::default()
+        };
+        let payload = build_payload(&sample(), &brand);
+        assert_eq!(payload["engagement_id"], "ENG-2026-042");
+    }
+
+    #[test]
+    fn crosswalk_and_controls_exclude_internal_tags() {
+        let mut report = ScanReport::new(Profile::Family, "host:test");
+        report.push(
+            Finding::named("NET-002", "Listener", Severity::Medium)
+                .with_technical_detail("0.0.0.0:8080 (node)")
+                .with_compliance_tag("ingress")
+                .with_compliance_tag("exposure")
+                .with_compliance_tag("SOC2-CC6.6"),
+        );
+        let payload = build_payload(&report, &BrandConfig::default());
+
+        let finding = &payload["findings"][0];
+        assert_eq!(finding["compliance"], "SOC2-CC6.6");
+        assert!(!finding["compliance"].to_string().contains("ingress"));
+
+        let tags = payload["crosswalk"][0]["tags"].as_array().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0], "SOC2-CC6.6");
+    }
+
+    #[test]
+    fn crosswalk_omits_rows_without_formal_tags() {
+        let mut report = ScanReport::new(Profile::Family, "host:test");
+        report.push(
+            Finding::named("PERSIST-001", "Startup item", Severity::High)
+                .with_compliance_tag("unsign ed")
+                .with_compliance_tag("ingress"),
+        );
+        let payload = build_payload(&report, &BrandConfig::default());
+        assert_eq!(
+            payload["crosswalk"].as_array().unwrap().len(),
+            0,
+            "internal hints alone must not create a crosswalk row"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ import type { Finding, ScanReport, Severity } from "../ipc";
 
 /** Tier 0 — Family Shield. Zero jargon, strictly read-only. */
 
-export type Posture = "protected" | "attention" | "action";
+export type Posture = "unchecked" | "protected" | "attention" | "action";
 
 export interface ShieldCard {
   id: string;
@@ -88,7 +88,8 @@ export function worstSeverity(findings: Finding[], ruleIds: string[]): Severity 
 }
 
 export function postureFor(report: ScanReport | null): Posture {
-  if (!report) return "protected";
+  // Never show green before a scan has actually run.
+  if (!report) return "unchecked";
   let worst = 0;
   for (const finding of report.findings) {
     worst = Math.max(worst, rank(finding.severity));
@@ -99,6 +100,12 @@ export function postureFor(report: ScanReport | null): Posture {
 }
 
 const POSTURE_COPY: Record<Posture, { title: string; body: string; ring: string; dot: string }> = {
+  unchecked: {
+    title: "Ready to check",
+    body: "This computer has not been checked yet. Run a check to see how it is doing.",
+    ring: "border-shield-line",
+    dot: "bg-shield-muted",
+  },
   protected: {
     title: "Protected",
     body: "Everything we checked looks healthy. No action needed today.",
@@ -119,25 +126,31 @@ const POSTURE_COPY: Record<Posture, { title: string; body: string; ring: string;
   },
 };
 
-const CARD_TONE: Record<"good" | "warn" | "bad", string> = {
+type Tone = "unknown" | "good" | "warn" | "bad";
+
+const CARD_TONE: Record<Tone, string> = {
+  unknown: "border-shield-line",
   good: "border-shield-good",
   warn: "border-shield-warn",
   bad: "border-shield-bad",
 };
 
-const CARD_BADGE: Record<"good" | "warn" | "bad", string> = {
+const CARD_BADGE: Record<Tone, string> = {
+  unknown: "bg-shield-line text-shield-muted",
   good: "bg-green-900 text-green-200",
   warn: "bg-yellow-900 text-yellow-100",
   bad: "bg-red-900 text-red-100",
 };
 
-const CARD_TEXT: Record<"good" | "warn" | "bad", string> = {
+const CARD_TEXT: Record<Tone, string> = {
+  unknown: "Not checked yet",
   good: "Looks good",
   warn: "Worth a look",
   bad: "Needs fixing",
 };
 
-function toneFor(severity: Severity | null): "good" | "warn" | "bad" {
+function toneFor(severity: Severity | null, scanned: boolean): Tone {
+  if (!scanned) return "unknown";
   if (severity === null) return "good";
   if (rank(severity) >= RANK_HIGH) return "bad";
   if (rank(severity) >= RANK_MEDIUM) return "warn";
@@ -162,6 +175,7 @@ export default function FamilyDashboard({
   const posture = postureFor(report);
   const copy = POSTURE_COPY[posture];
   const findings = report?.findings ?? [];
+  const scanned = report !== null;
 
   return (
     <section className="space-y-6">
@@ -195,7 +209,7 @@ export default function FamilyDashboard({
 
       <div className="grid gap-4 sm:grid-cols-2">
         {SHIELD_CARDS.map((card) => {
-          const tone = toneFor(worstSeverity(findings, card.ruleIds));
+          const tone = toneFor(worstSeverity(findings, card.ruleIds), scanned);
           const related = findings.filter((finding) => card.ruleIds.includes(finding.rule_id));
           return (
             <article key={card.id} className={`card border-l-4 ${CARD_TONE[tone]}`}>

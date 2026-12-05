@@ -74,6 +74,32 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// True when a tag is a formal compliance identifier rather than an internal
+/// routing hint such as `ingress`, `exposure`, or `transport`.
+///
+/// Only these appear in customer-facing Controls columns.
+pub fn is_formal_tag(tag: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "SOC2-", "NIST-", "OWASP-", "FINOPS-", "GDPR-", "HIPAA-", "PCI-",
+    ];
+    PREFIXES.iter().any(|prefix| tag.starts_with(prefix))
+}
+
+/// Keep only formal compliance identifiers, preserving order and de-duplicating.
+pub fn formal_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for tag in tags {
+        if !is_formal_tag(tag) {
+            continue;
+        }
+        let owned = tag.to_owned();
+        if !kept.contains(&owned) {
+            kept.push(owned);
+        }
+    }
+    kept
+}
+
 /// Merge the static table into a finding's `compliance_tags`, preserving tags
 /// that were attached by the producing check.
 pub fn apply(mut finding: Finding) -> Finding {
@@ -95,6 +121,44 @@ pub fn apply_all(findings: Vec<Finding>) -> Vec<Finding> {
 mod tests {
     use super::*;
     use sec_kit_core::{Finding, Severity};
+
+    #[test]
+    fn internal_hints_are_not_formal_tags() {
+        for hint in [
+            "ingress",
+            "exposure",
+            "transport",
+            "xss",
+            "patching",
+            "container",
+            "mcp",
+        ] {
+            assert!(
+                !is_formal_tag(hint),
+                "{hint} must not be treated as compliance"
+            );
+        }
+        for tag in [
+            "SOC2-CC6.1",
+            "NIST-PQC-203",
+            "OWASP-AGENTIC-05",
+            "FINOPS-COST-LEAK",
+        ] {
+            assert!(is_formal_tag(tag), "{tag} must be treated as compliance");
+        }
+    }
+
+    #[test]
+    fn formal_tags_filters_and_deduplicates() {
+        let kept = formal_tags([
+            "ingress",
+            "SOC2-CC6.6",
+            "exposure",
+            "SOC2-CC6.6",
+            "NIST-PQC-203",
+        ]);
+        assert_eq!(kept, vec!["SOC2-CC6.6", "NIST-PQC-203"]);
+    }
 
     #[test]
     fn known_rules_have_tags() {
