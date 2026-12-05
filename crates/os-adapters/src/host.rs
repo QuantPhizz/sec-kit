@@ -112,7 +112,7 @@ pub struct ListeningPort {
 
 impl ListeningPort {
     pub fn all_interfaces(&self) -> bool {
-        matches!(self.address.as_str(), "" | "*" | "0.0.0.0" | "::" | "[::]")
+        matches!(self.address.as_str(), "" | "*" | "0.0.0.0" | "::" | "[::]") // sec-kit:ignore
     }
 }
 
@@ -771,7 +771,7 @@ pub fn parse_ssh_config(contents: &str) -> (Vec<String>, usize) {
 /// Detect overrides of well-known domains in a hosts file.
 pub fn parse_hosts_overrides(contents: &str) -> Vec<String> {
     const ALLOWED: &[&str] = &[
-        "localhost",
+        "localhost", // sec-kit:ignore
         "localhost.localdomain",
         "localhost4",
         "localhost6",
@@ -781,7 +781,7 @@ pub fn parse_hosts_overrides(contents: &str) -> Vec<String> {
         "ip6-allnodes",
         "ip6-allrouters",
     ];
-    const LOOPBACK: &[&str] = &["127.0.0.1", "::1", "0.0.0.0"];
+    const LOOPBACK: &[&str] = &["127.0.0.1", "::1", "0.0.0.0"]; // sec-kit:ignore
     let mut overrides = Vec::new();
     for line in contents.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -1087,7 +1087,7 @@ mod tests {
     fn ai_ports_on_all_interfaces_are_high() {
         let ports = vec![
             ListeningPort {
-                address: "0.0.0.0".to_owned(),
+                address: "0.0.0.0".to_owned(), // sec-kit:ignore
                 port: 11434,
                 process: "ollama".to_owned(),
             },
@@ -1097,7 +1097,7 @@ mod tests {
                 process: "lmstudio".to_owned(),
             },
             ListeningPort {
-                address: "0.0.0.0".to_owned(),
+                address: "0.0.0.0".to_owned(), // sec-kit:ignore
                 port: 8080,
                 process: "node".to_owned(),
             },

@@ -267,6 +267,10 @@ const CREDENTIAL_RULE: ContentRule = ContentRule {
 };
 
 fn literal_credential_key(line: &str) -> Option<String> {
+    // `=>` is a match arm or arrow body, not an assignment.
+    if line.contains("=>") {
+        return None;
+    }
     let (key, value) = line.split_once(['=', ':'])?;
     let key = key
         .trim()

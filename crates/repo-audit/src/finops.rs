@@ -218,7 +218,9 @@ fn untimed_network_loop(lower: &str) -> Option<&'static str> {
     {
         return Some("python requests call without timeout=");
     }
-    if lower.contains("fetch(") && !lower.contains("abortsignal.timeout") {
+    if (lower.contains("await fetch(") || lower.contains("return fetch("))
+        && !lower.contains("abortsignal.timeout")
+    {
         return Some("fetch() without AbortSignal.timeout");
     }
     None
@@ -335,6 +337,16 @@ mod tests {
         let findings = scan_file(
             Path::new("jobs/sync.py"),
             "for row in rows:\n    requests.get(row['url'], timeout=5)\n",
+        );
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn detector_needles_do_not_self_match() {
+        // A rule table containing the literal "fetch(" is not a network call.
+        let findings = scan_file(
+            Path::new("src/rules.rs"),
+            "needles: &[\"fetch(\"], for candidate in NEEDLES { }",
         );
         assert!(findings.is_empty());
     }

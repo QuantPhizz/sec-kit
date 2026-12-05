@@ -757,7 +757,7 @@ mod tests {
         let env_path = sandbox.join(".env");
         std::fs::write(
             &env_path,
-            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz1234\n",
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz1234\n", // sec-kit:ignore
         )
         .unwrap();
         let store = MemoryKeyStore::default();
@@ -782,11 +782,11 @@ mod tests {
     #[test]
     fn keychain_migration_replaces_only_real_secrets() {
         let env =
-            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\nPASSWORD=short\nOTHER=value\n";
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\nPASSWORD=short\nOTHER=value\n"; // sec-kit:ignore
         let (updated, moved) = redact_env_secrets(env);
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].0, "OPENAI_API_KEY");
-        assert!(updated.contains("OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY"));
+        assert!(updated.contains("OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY")); // sec-kit:ignore
         assert!(!updated.contains("sk-proj-abcdefghijklmnopqrstuvwxyz"));
         assert!(updated.contains("PASSWORD=short"));
     }
@@ -798,7 +798,7 @@ mod tests {
         let env_path = sandbox.join(".env");
         std::fs::write(
             &env_path,
-            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\n",
+            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\n", // sec-kit:ignore
         )
         .unwrap();
 

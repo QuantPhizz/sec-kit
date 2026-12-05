@@ -878,6 +878,7 @@ pub fn parse_hosts_hijack(text: &str) -> Vec<String> {
         if !matches!(address, "127.0.0.1" | "::1" | "0.0.0.0") {
             // sec-kit:ignore
             // sec-kit:ignore
+            // sec-kit:ignore
             continue;
         }
         for host in fields {

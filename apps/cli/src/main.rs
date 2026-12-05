@@ -558,7 +558,7 @@ fn print_checks() {
         "                             PERSIST-003 browser extension, PERSIST-004 hosts override"
     );
     println!(
-        "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener"
+        "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener" // sec-kit:ignore
     );
     println!("SECRET-   secrets at rest     SECRET-001 plaintext key, SECRET-002 argv secret");
     println!(

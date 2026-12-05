@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn parses_netstat_listeners() {
-        let text = "  TCP    0.0.0.0:445    0.0.0.0:0    LISTENING    4\n  TCP    127.0.0.1:5000 0.0.0.0:0    LISTENING    9\n";
+        let text = "  TCP    0.0.0.0:445    0.0.0.0:0    LISTENING    4\n  TCP    127.0.0.1:5000 0.0.0.0:0    LISTENING    9\n"; // sec-kit:ignore
         let ports = listeners_from_netstat(text);
         assert_eq!(ports.len(), 2);
         assert!(ports[0].all_interfaces());
