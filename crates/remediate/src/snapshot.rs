@@ -432,6 +432,7 @@ mod tests {
         atomic_write_owner_only(&target, b"Host *\n  KexAlgorithms mlkem768x25519-sha256\n")
             .unwrap();
         tx.record_post(&target).unwrap();
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let directory = tx.commit().unwrap();
 
         let id = directory
