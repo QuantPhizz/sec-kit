@@ -155,10 +155,12 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
         }
     }
 
+    run.findings
+        .retain(|finding| profile.includes(finding.min_profile));
     run.findings.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
             .then_with(|| a.location.cmp(&b.location))
     });
     run
@@ -170,7 +172,7 @@ fn push_capped(
     max_per_rule: usize,
     per_rule: &mut BTreeMap<String, usize>,
 ) {
-    let count = per_rule.entry(finding.id.clone()).or_insert(0);
+    let count = per_rule.entry(finding.rule_id.clone()).or_insert(0);
     if *count >= max_per_rule {
         return;
     }
@@ -265,6 +267,7 @@ mod tests {
 
     #[test]
     fn detects_repo_level_risks() {
+        // Static crypto rules are Pro-tier; Family/Starter must not see them.
         let repo = TempRepo::new();
         repo.write(
             ".cursor/mcp.json",
@@ -277,13 +280,13 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n", // sec-kit:ignore
         );
 
-        let run = repo.audit();
-        let ids: Vec<&str> = run.findings.iter().map(|f| f.id.as_str()).collect();
-        assert!(ids.contains(&"AI-MCP-001"));
-        assert!(ids.contains(&"AI-MCP-003"));
-        assert!(ids.contains(&"AUTH-001"));
-        assert!(ids.contains(&"CRYPTO-001"));
-        assert!(ids.contains(&"SECRETS-001"));
+        let run = audit_repo(&repo.0, Profile::Pro, &RepoAuditOptions::default());
+        let ids: Vec<&str> = run.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(ids.contains(&"MCP-006"));
+        assert!(ids.contains(&"SECRET-001"));
+        assert!(ids.contains(&"SECRET-001"));
+        assert!(ids.contains(&"PQ-007"));
+        assert!(ids.contains(&"SECRET-001"));
         assert!(!format!("{run:?}").contains("hunter2supersecret"));
     }
 

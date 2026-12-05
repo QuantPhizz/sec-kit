@@ -97,7 +97,7 @@ impl ScanReport {
         self.findings.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
                 .then_with(|| a.location.cmp(&b.location))
         });
     }
@@ -145,10 +145,10 @@ impl ScanReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finding::Category;
+    use crate::finding::Domain;
 
     fn finding(id: &str, severity: Severity) -> Finding {
-        Finding::new(id, "title", severity, Category::Network).with_summary("summary")
+        Finding::new(id, "title", severity, Domain::EdgeAndTls).with_plain_summary("summary")
     }
 
     #[test]
@@ -159,7 +159,7 @@ mod tests {
         report.push(finding("C-003", Severity::High));
         report.sort();
 
-        let ids: Vec<_> = report.findings.iter().map(|f| f.id.as_str()).collect();
+        let ids: Vec<_> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
         assert_eq!(ids, ["A-001", "C-003", "B-002"]);
     }
 
@@ -188,7 +188,7 @@ mod tests {
         let mut report = ScanReport::new(Profile::Family, "host");
         report.push(
             finding("S-1", Severity::Critical)
-                .with_evidence("token=ghp_abcdefghijklmnopqrstuvwxyz0123"),
+                .with_technical_detail("token=ghp_abcdefghijklmnopqrstuvwxyz0123"),
         );
         report.push_error("failed to read /Users/alice/.ssh/id_ed25519");
 

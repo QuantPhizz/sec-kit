@@ -5,10 +5,15 @@
 
 use std::collections::BTreeMap;
 
-use sec_kit_core::{AuditRun, Category, Finding, Profile, Severity};
+use sec_kit_core::{AuditRun, Domain, Finding, Profile, Severity};
 
 use crate::OsAdapter;
+use crate::audit;
 use crate::command;
+use crate::host::{
+    self, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry, SignatureState,
+    SshHygiene,
+};
 
 const MANAGE_BDE: &str = r"C:\Windows\System32\manage-bde.exe";
 const NETSH: &str = r"C:\Windows\System32\netsh.exe";
@@ -16,6 +21,7 @@ const REG: &str = r"C:\Windows\System32\reg.exe";
 const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 const NETSTAT: &str = r"C:\Windows\System32\netstat.exe";
 const NET: &str = r"C:\Windows\System32\net.exe";
+const SCHTASKS: &str = r"C:\Windows\System32\schtasks.exe";
 
 const SENSITIVE_PORTS: &[u16] = &[
     21, 23, 135, 139, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986,
@@ -31,12 +37,197 @@ impl OsAdapter for WindowsAdapter {
         "windows"
     }
 
+    fn disk_encryption(&self) -> DiskEncryptionStatus {
+        let output = command::run(MANAGE_BDE, &["-status", "C:"]);
+        match parse_bitlocker(&output.combined()) {
+            Some(true) => DiskEncryptionStatus::Encrypted {
+                mechanism: "BitLocker".to_owned(),
+            },
+            Some(false) => DiskEncryptionStatus::Unencrypted,
+            None => DiskEncryptionStatus::Unknown("manage-bde unavailable".to_owned()),
+        }
+    }
+
+    fn firewall_status(&self) -> Option<FirewallStatus> {
+        let output = command::run(NETSH, &["advfirewall", "show", "allprofiles", "state"]);
+        let states = parse_netsh_firewall(&output.combined())?;
+        let enabled = states.values().all(|state| *state);
+        Some(FirewallStatus {
+            enabled,
+            stealth: None,
+            block_all: None,
+            frontend: "netsh advfirewall".to_owned(),
+        })
+    }
+
+    fn list_persistence(&self) -> Vec<PersistenceEntry> {
+        let mut entries = Vec::new();
+
+        for (hive, source) in [
+            (
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "registry:HKLM Run",
+            ),
+            (
+                r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "registry:HKCU Run",
+            ),
+            (
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                "registry:HKLM RunOnce",
+            ),
+        ] {
+            let output = command::run(REG, &["query", hive]);
+            if !output.success {
+                continue;
+            }
+            for (name, command_line) in parse_reg_run_values(&output.stdout) {
+                let (program, arguments) = host::split_command(&command_line);
+                entries.push(PersistenceEntry {
+                    remote_access: crate::host::RemoteAccessTool::detect(&command_line),
+                    name,
+                    program,
+                    arguments,
+                    source: source.to_owned(),
+                    signature: SignatureState::Unknown,
+                });
+            }
+        }
+
+        let tasks = command::run(SCHTASKS, &["/Query", "/FO", "CSV", "/NH"]);
+        if tasks.success {
+            for (name, command_line) in parse_schtasks_csv(&tasks.stdout) {
+                let (program, arguments) = host::split_command(&command_line);
+                entries.push(PersistenceEntry {
+                    remote_access: crate::host::RemoteAccessTool::detect(&command_line),
+                    name,
+                    program,
+                    arguments,
+                    source: "scheduled task".to_owned(),
+                    signature: SignatureState::Unknown,
+                });
+            }
+        }
+
+        entries
+    }
+
+    fn list_listening_ports(&self) -> Vec<ListeningPort> {
+        let output = command::run(NETSTAT, &["-ano", "-p", "tcp"]);
+        audit::listeners_from_netstat(&output.stdout)
+    }
+
+    fn inspect_ssh_hygiene(&self) -> SshHygiene {
+        match std::env::var_os("USERPROFILE") {
+            Some(home) => host::inspect_ssh(std::path::Path::new(&home)),
+            None => SshHygiene::default(),
+        }
+    }
+
+    fn active_remote_access_services(&self) -> Vec<String> {
+        let output = command::run(
+            POWERSHELL,
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Service | Where-Object { $_.Status -eq 'Running' -and $_.Name -match 'anydesk|teamviewer|rustdesk|screenconnect' } | Select-Object -ExpandProperty Name",
+            ],
+        );
+        output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn encrypted_dns(&self) -> Option<bool> {
+        let output = command::run(
+            REG,
+            &[
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
+                "/v",
+                "EnableAutoDoh",
+            ],
+        );
+        if !output.success {
+            return Some(false);
+        }
+        parse_reg_dword(&output.combined(), "EnableAutoDoh").map(|value| value == 2)
+    }
+
     fn audit(&self, _profile: Profile) -> AuditRun {
-        audit_host()
+        audit_host(self)
     }
 }
 
-pub fn audit_host() -> AuditRun {
+/// Parse `reg query ...\Run` output into `(name, command_line)` pairs.
+pub fn parse_reg_run_values(text: &str) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("REG_")
+            && !trimmed.contains("REG_SZ")
+            && !trimmed.contains("REG_EXPAND_SZ")
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let name = tokens[0].to_owned();
+        let command = tokens[2..].join(" ");
+        if command.is_empty() {
+            continue;
+        }
+        values.push((name, command));
+    }
+    values
+}
+
+/// Parse `schtasks /Query /FO CSV /NH` rows into `(task, command)` pairs.
+pub fn parse_schtasks_csv(text: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let fields = split_csv(line);
+        if fields.len() < 3 {
+            continue;
+        }
+        let name = fields[0].clone();
+        let command = fields[fields.len() - 1].clone();
+        if name.is_empty() || command.is_empty() || command == "Task To Run" {
+            continue;
+        }
+        if command.is_empty() {
+            continue;
+        }
+        rows.push((name, command));
+    }
+    rows
+}
+
+fn split_csv(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                fields.push(std::mem::take(&mut current));
+            }
+            other => current.push(other),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+pub fn audit_host(adapter: &WindowsAdapter) -> AuditRun {
     let mut run = AuditRun::new();
     check_bitlocker(&mut run);
     check_defender(&mut run);
@@ -48,6 +239,19 @@ pub fn audit_host() -> AuditRun {
     check_listeners(&mut run);
     check_password_policy(&mut run);
     check_secure_boot(&mut run);
+
+    run.findings.extend(host::shield_findings(
+        &adapter.list_persistence(),
+        &adapter.active_remote_access_services(),
+        &adapter.list_browser_extensions(),
+        &adapter.list_listening_ports(),
+        &adapter.inspect_ssh_hygiene(),
+        adapter.encrypted_dns(),
+        &host::hosts_overrides_at(std::path::Path::new(
+            r"C:\Windows\System32\drivers\etc\hosts",
+        )),
+    ));
+    run.checks_run += 1;
     run
 }
 
@@ -65,17 +269,19 @@ fn check_bitlocker(run: &mut AuditRun) {
     if !enabled {
         run.findings.push(
             Finding::new(
-                "OS-WIN-BITLOCKER-001",
+                "OS-001",
                 "BitLocker is not protecting the system volume",
                 Severity::Critical,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary("The system volume is unencrypted, exposing data to offline access.")
-            .with_evidence("manage-bde reports Protection Off for C:")
+            .with_plain_summary(
+                "The system volume is unencrypted, exposing data to offline access.",
+            )
+            .with_technical_detail("manage-bde reports Protection Off for C:")
             .with_remediation(
                 "Enable BitLocker with TPM + PIN and escrow the recovery key in Entra ID or AD.",
             )
-            .with_tag("at-rest"),
+            .with_compliance_tag("at-rest"),
         );
     }
 }
@@ -104,48 +310,48 @@ fn check_defender(run: &mut AuditRun) {
     if !status.antivirus {
         run.findings.push(
             Finding::new(
-                "OS-WIN-DEFENDER-001",
+                "OS-011",
                 "Microsoft Defender antivirus is disabled",
                 Severity::High,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary("No active malware protection is reported for the host.")
-            .with_evidence("Get-MpComputerStatus: AntivirusEnabled=False")
+            .with_plain_summary("No active malware protection is reported for the host.")
+            .with_technical_detail("Get-MpComputerStatus: AntivirusEnabled=False")
             .with_remediation(
                 "Re-enable Defender or register an approved EDR with Defender for Endpoint.",
             )
-            .with_tag("malware"),
+            .with_compliance_tag("malware"),
         );
     }
     if !status.realtime {
         run.findings.push(
             Finding::new(
-                "OS-WIN-DEFENDER-002",
+                "OS-011",
                 "Defender real-time protection is disabled",
                 Severity::High,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary("Malware can execute without on-access scanning.")
-            .with_evidence("Get-MpComputerStatus: RealTimeProtectionEnabled=False")
+            .with_plain_summary("Malware can execute without on-access scanning.")
+            .with_technical_detail("Get-MpComputerStatus: RealTimeProtectionEnabled=False")
             .with_remediation("Enable real-time protection and investigate GPO/registry overrides.")
-            .with_tag("malware"),
+            .with_compliance_tag("malware"),
         );
     }
     if status.signature_age_days > 3 {
         run.findings.push(
             Finding::new(
-                "OS-WIN-DEFENDER-003",
+                "OS-011",
                 "Defender signatures are stale",
                 Severity::Medium,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary("Signature definitions are more than three days old.")
-            .with_evidence(format!(
+            .with_plain_summary("Signature definitions are more than three days old.")
+            .with_technical_detail(format!(
                 "signature age: {} day(s)",
                 status.signature_age_days
             ))
             .with_remediation("Restore update connectivity and run `Update-MpSignature`.")
-            .with_tag("malware"),
+            .with_compliance_tag("malware"),
         );
     }
 }
@@ -167,17 +373,17 @@ fn check_firewall(run: &mut AuditRun) {
         }
         run.findings.push(
             Finding::new(
-                "OS-WIN-FW-001",
+                "OS-002",
                 format!("Windows Firewall is off for the {profile} profile"),
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("Inbound traffic is unfiltered for this network profile.")
-            .with_evidence(format!("netsh advfirewall: {profile} State OFF"))
+            .with_plain_summary("Inbound traffic is unfiltered for this network profile.")
+            .with_technical_detail(format!("netsh advfirewall: {profile} State OFF"))
             .with_remediation(format!(
                 "Run `netsh advfirewall set {profile} state on` and enforce the profile via GPO."
             ))
-            .with_tag("ingress"),
+            .with_compliance_tag("ingress"),
         );
     }
 }
@@ -204,17 +410,17 @@ fn check_uac(run: &mut AuditRun) {
     if value == 0 {
         run.findings.push(
             Finding::new(
-                "OS-WIN-UAC-001",
+                "OS-004",
                 "User Account Control is disabled",
                 Severity::High,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Elevation happens silently, removing the consent boundary for admin actions.",
             )
-            .with_evidence("EnableLUA = 0")
+            .with_technical_detail("EnableLUA = 0")
             .with_remediation("Set EnableLUA=1 and require consent or credentials for elevation.")
-            .with_tag("privilege"),
+            .with_compliance_tag("privilege"),
         );
     }
 }
@@ -241,15 +447,15 @@ fn check_rdp(run: &mut AuditRun) {
     if value == 0 {
         run.findings.push(
             Finding::new(
-                "OS-WIN-RDP-001",
+                "OS-007",
                 "Remote Desktop is enabled",
                 Severity::High,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("RDP is reachable and commonly targeted by credential attacks.")
-            .with_evidence("fDenyTSConnections = 0")
+            .with_plain_summary("RDP is reachable and commonly targeted by credential attacks.")
+            .with_technical_detail("fDenyTSConnections = 0")
             .with_remediation("Disable RDP unless required, require NLA, and restrict it behind a VPN or bastion.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
 }
@@ -277,15 +483,15 @@ fn check_smb1(run: &mut AuditRun) {
     if value == 1 {
         run.findings.push(
             Finding::new(
-                "OS-WIN-SMB-001",
+                "OS-012",
                 "SMBv1 is enabled",
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("SMBv1 lacks modern integrity protections and is exploited by ransomware worms.")
-            .with_evidence("LanmanServer\\Parameters\\SMB1 = 1")
+            .with_plain_summary("SMBv1 lacks modern integrity protections and is exploited by ransomware worms.")
+            .with_technical_detail("LanmanServer\\Parameters\\SMB1 = 1")
             .with_remediation("Disable SMBv1 (`Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol`).")
-            .with_tag("legacy-protocol"),
+            .with_compliance_tag("legacy-protocol"),
         );
     }
 }
@@ -313,19 +519,19 @@ fn check_automatic_updates(run: &mut AuditRun) {
     if value == Some(1) {
         run.findings.push(
             Finding::new(
-                "OS-WIN-UPDATES-001",
+                "OS-005",
                 "Automatic Windows updates are disabled by policy",
                 Severity::High,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Security updates require manual installation, extending exposure windows.",
             )
-            .with_evidence("WindowsUpdate\\AU\\NoAutoUpdate = 1")
+            .with_technical_detail("WindowsUpdate\\AU\\NoAutoUpdate = 1")
             .with_remediation(
                 "Remove the NoAutoUpdate policy and enforce update rings with deadlines.",
             )
-            .with_tag("patching"),
+            .with_compliance_tag("patching"),
         );
     }
 }
@@ -351,18 +557,18 @@ fn check_listeners(run: &mut AuditRun) {
         };
         run.findings.push(
             Finding::new(
-                "OS-WIN-LISTEN-001",
+                "NET-002",
                 "Service is listening on all network interfaces",
                 severity,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("A local service accepts connections from adjacent networks.")
-            .with_evidence(format!("{} listening on port {port}", listener.address))
+            .with_plain_summary("A local service accepts connections from adjacent networks.")
+            .with_technical_detail(format!("{} listening on port {port}", listener.address))
             .with_location(format!("{}:{port}", listener.address))
             .with_remediation(
                 "Bind the service to 127.0.0.1 or block the port at the Windows Firewall.",
             )
-            .with_tag("exposure"),
+            .with_compliance_tag("exposure"),
         );
     }
 }
@@ -381,17 +587,17 @@ fn check_password_policy(run: &mut AuditRun) {
     if minimum < 12 {
         run.findings.push(
             Finding::new(
-                "OS-WIN-POLICY-001",
+                "OS-006",
                 "Minimum password length is below 12 characters",
                 Severity::Medium,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("Short passwords are vulnerable to offline and online guessing.")
-            .with_evidence(format!("Minimum password length: {minimum}"))
+            .with_plain_summary("Short passwords are vulnerable to offline and online guessing.")
+            .with_technical_detail(format!("Minimum password length: {minimum}"))
             .with_remediation(
                 "Set a 14+ character minimum and pair it with MFA and lockout thresholds.",
             )
-            .with_tag("authentication"),
+            .with_compliance_tag("authentication"),
         );
     }
 }
@@ -420,17 +626,17 @@ fn check_secure_boot(run: &mut AuditRun) {
     if !enabled {
         run.findings.push(
             Finding::new(
-                "OS-WIN-BOOT-001",
+                "OS-003",
                 "Secure Boot is disabled",
                 Severity::Medium,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Boot-time integrity verification is off, permitting bootkit persistence.",
             )
-            .with_evidence("Confirm-SecureBootUEFI returned False")
+            .with_technical_detail("Confirm-SecureBootUEFI returned False")
             .with_remediation("Enable Secure Boot in firmware and re-enable the standard key set.")
-            .with_tag("platform-integrity"),
+            .with_compliance_tag("platform-integrity"),
         );
     }
 }

@@ -1,0 +1,1201 @@
+//! Family Shield host checks shared across platforms.
+//!
+//! Discovery is platform-specific; every parser and rule evaluator here is pure
+//! so fixtures execute on all development machines and CI runners.
+
+use std::path::{Path, PathBuf};
+
+use sec_kit_core::{Domain, Finding, Profile, Severity};
+
+/// Disk encryption state per volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskEncryptionStatus {
+    Encrypted { mechanism: String },
+    Unencrypted,
+    Unknown(String),
+}
+
+/// Host firewall state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallStatus {
+    pub enabled: bool,
+    pub stealth: Option<bool>,
+    pub block_all: Option<bool>,
+    /// Frontend that produced the state (`ufw`, `firewalld`, `socketfilterfw`, ...).
+    pub frontend: String,
+}
+
+/// One startup/persistence entry discovered on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistenceEntry {
+    /// Launchd label, systemd unit, registry value, or scheduled task name.
+    pub name: String,
+    /// Executable or command line.
+    pub program: String,
+    /// Arguments, already split.
+    pub arguments: Vec<String>,
+    /// Where the entry is defined.
+    pub source: String,
+    /// Code-signature state when it could be evaluated.
+    pub signature: SignatureState,
+    /// Unattended remote-access vendor, when detected.
+    pub remote_access: Option<RemoteAccessTool>,
+}
+
+/// Code signature evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureState {
+    Valid,
+    Invalid,
+    Unsigned,
+    Unknown,
+}
+
+impl SignatureState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SignatureState::Valid => "valid",
+            SignatureState::Invalid => "invalid",
+            SignatureState::Unsigned => "unsigned",
+            SignatureState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Unattended remote-access tooling that Family Shield flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAccessTool {
+    AnyDesk,
+    TeamViewer,
+    RustDesk,
+    ScreenConnect,
+    Splashtop,
+    LogMeIn,
+}
+
+impl RemoteAccessTool {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RemoteAccessTool::AnyDesk => "AnyDesk",
+            RemoteAccessTool::TeamViewer => "TeamViewer",
+            RemoteAccessTool::RustDesk => "RustDesk",
+            RemoteAccessTool::ScreenConnect => "ScreenConnect",
+            RemoteAccessTool::Splashtop => "Splashtop",
+            RemoteAccessTool::LogMeIn => "LogMeIn",
+        }
+    }
+
+    pub fn detect(haystack: &str) -> Option<Self> {
+        let lower = haystack.to_ascii_lowercase();
+        const TABLE: &[(&str, RemoteAccessTool)] = &[
+            ("anydesk", RemoteAccessTool::AnyDesk),
+            ("teamviewer", RemoteAccessTool::TeamViewer),
+            ("rustdesk", RemoteAccessTool::RustDesk),
+            ("screenconnect", RemoteAccessTool::ScreenConnect),
+            ("splashtop", RemoteAccessTool::Splashtop),
+            ("logmein", RemoteAccessTool::LogMeIn),
+        ];
+        TABLE
+            .iter()
+            .find(|(needle, _)| lower.contains(needle))
+            .map(|(_, tool)| *tool)
+    }
+}
+
+/// A TCP listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub address: String,
+    pub port: u16,
+    pub process: String,
+}
+
+impl ListeningPort {
+    pub fn all_interfaces(&self) -> bool {
+        matches!(self.address.as_str(), "" | "*" | "0.0.0.0" | "::" | "[::]")
+    }
+}
+
+/// SSH key and configuration hygiene.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshHygiene {
+    /// `~/.ssh` exists.
+    pub ssh_dir_present: bool,
+    /// `~/.ssh` permissions are 0700 or stricter.
+    pub dir_private: bool,
+    /// Private key files with permissions wider than 0600.
+    pub loose_keys: Vec<String>,
+    /// `KexAlgorithms` lines found in `~/.ssh/config`.
+    pub kex_algorithms: Vec<String>,
+    /// Parsed `~/.ssh/config` block count.
+    pub config_blocks: usize,
+}
+
+impl SshHygiene {
+    /// True when a hybrid post-quantum KEX is configured.
+    pub fn has_pq_kex(&self) -> bool {
+        self.kex_algorithms.iter().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("mlkem768x25519-sha256") || lower.contains("sntrup761x25519-sha512")
+        })
+    }
+}
+
+/// Ports that usually expose a local AI or developer server.
+pub const AI_DEV_PORTS: &[u16] = &[11434, 1234, 7860, 8188, 9222, 8000];
+
+/// Paths that indicate staging in a writable temp/cache location.
+const STAGING_MARKERS: &[&str] = &[
+    "/tmp/",
+    "/var/tmp/",
+    "/library/caches/",
+    "\\temp\\",
+    "\\appdata\\local\\temp\\",
+];
+
+/// Build findings for the persistence family.
+pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut unsigned: Vec<String> = Vec::new();
+    let mut staged: Vec<String> = Vec::new();
+    let mut argv_secrets: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let program_lower = entry.program.to_ascii_lowercase();
+
+        if matches!(
+            entry.signature,
+            SignatureState::Unsigned | SignatureState::Invalid
+        ) && (is_risky_source(&entry.source) || is_risky_location(&program_lower))
+        {
+            unsigned.push(format!("{} ({})", entry.name, entry.source));
+        }
+        if is_risky_location(&program_lower) {
+            staged.push(format!("{} → {}", entry.name, entry.program));
+        }
+        if secret_flag(&entry.arguments) {
+            argv_secrets.push(entry.name.clone());
+        }
+    }
+
+    if !unsigned.is_empty() {
+        findings.push(
+            Finding::named(
+                "PERSIST-001",
+                "Unsigned or invalidly signed startup item",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "Something starts automatically when this computer boots, but its publisher could not be verified. This is how adware and infostealers survive a reboot.",
+            )
+            .with_technical_detail(format!(
+                "{} startup item(s) failed signature validation: {}",
+                unsigned.len(),
+                truncate_list(&unsigned, 6)
+            ))
+            .with_remediation(
+                "Remove the startup item unless you recognise the publisher, then re-run the audit.",
+            )
+            .with_compliance_tag("SOC2-CC6.8"),
+        );
+    }
+
+    if !staged.is_empty() {
+        findings.push(
+            Finding::named(
+                "PERSIST-001",
+                "Startup item launches from a temporary or cache directory",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "A program that starts automatically lives in a temporary folder. Legitimate software installs to a stable location; malware often runs from temp directories because they are easy to write to.",
+            )
+            .with_technical_detail(format!(
+                "{} startup item(s) staged in writable locations: {}",
+                staged.len(),
+                truncate_list(&staged, 6)
+            ))
+            .with_remediation(
+                "Delete the startup entry and the staged binary, then scan for additional persistence.",
+            )
+            .with_compliance_tag("SOC2-CC6.8"),
+        );
+    }
+
+    if !argv_secrets.is_empty() {
+        findings.push(
+            Finding::named(
+                "SECRET-002",
+                "Secret passed on a startup command line",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Starter)
+            .with_plain_summary(
+                "A password or token appears in a command that launches at boot. Any process on the machine can read it, and it may be copied into logs.",
+            )
+            .with_technical_detail(format!(
+                "{} startup item(s) expose a credential in argv: {}",
+                argv_secrets.len(),
+                truncate_list(&argv_secrets, 6)
+            ))
+            .with_remediation(
+                "Move the credential into the OS keychain or a protected environment file and rotate it.",
+            )
+            .with_compliance_tag("SOC2-CC6.1"),
+        );
+    }
+
+    findings
+}
+
+/// Build findings for unattended remote-access tooling.
+pub fn remote_access_findings(
+    entries: &[PersistenceEntry],
+    active_services: &[String],
+) -> Vec<Finding> {
+    let mut tools: Vec<(String, String)> = Vec::new();
+
+    for entry in entries {
+        if let Some(tool) = entry
+            .remote_access
+            .or_else(|| RemoteAccessTool::detect(&format!("{} {}", entry.name, entry.program)))
+        {
+            tools.push((tool.as_str().to_owned(), entry.source.clone()));
+        }
+    }
+    for service in active_services {
+        if let Some(tool) = RemoteAccessTool::detect(service) {
+            tools.push((tool.as_str().to_owned(), service.clone()));
+        }
+    }
+
+    tools.sort();
+    tools.dedup();
+
+    if tools.is_empty() {
+        return Vec::new();
+    }
+
+    let names: Vec<String> = tools.iter().map(|(tool, _)| tool.clone()).collect();
+    vec![
+        Finding::named(
+            "PERSIST-002",
+            "Unattended remote-access tool is installed",
+            Severity::High,
+        )
+        .with_min_profile(Profile::Family)
+        .with_plain_summary(
+            "Software that lets someone else control this computer is installed and starts automatically. If you did not set this up, someone may be able to watch your screen or take control without you noticing.",
+        )
+        .with_technical_detail(format!(
+            "detected remote-access tooling: {}",
+            truncate_list(&names, 6)
+        ))
+        .with_remediation(
+            "Remove the remote-access tool, or require a strong password plus MFA and disable unattended access.",
+        )
+        .with_compliance_tag("SOC2-CC6.6"),
+    ]
+}
+
+/// Build findings for browser extension posture.
+///
+/// `extensions` is `(browser, extension_id, name, permissions)`.
+pub fn browser_extension_findings(
+    extensions: &[(String, String, String, Vec<String>)],
+) -> Vec<Finding> {
+    const BROAD: &[&str] = &[
+        "debugger",
+        "nativeMessaging",
+        "proxy",
+        "webRequestBlocking",
+        "<all_urls>",
+        "management",
+    ];
+
+    let mut risky = Vec::new();
+    for (browser, id, name, permissions) in extensions {
+        let broad: Vec<&String> = permissions
+            .iter()
+            .filter(|permission| {
+                BROAD
+                    .iter()
+                    .any(|candidate| permission.eq_ignore_ascii_case(candidate))
+            })
+            .collect();
+        if broad.len() >= 2 || permissions.iter().any(|p| p == "debugger") {
+            risky.push(format!(
+                "{browser}/{name} [{id}] ({})",
+                broad
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+
+    if risky.is_empty() {
+        return Vec::new();
+    }
+
+    vec![
+        Finding::named(
+            "PERSIST-003",
+            "Browser extension requests powerful permissions",
+            Severity::Medium,
+        )
+        .with_min_profile(Profile::Family)
+        .with_plain_summary(
+            "A browser extension can read every page you visit and may be able to change traffic or run privileged browser features. Extensions like this are a common way for session cookies and passwords to be stolen.",
+        )
+        .with_technical_detail(format!(
+            "{} extension(s) with high-impact permission sets: {}",
+            risky.len(),
+            truncate_list(&risky, 5)
+        ))
+        .with_remediation(
+            "Remove extensions you do not recognise, and restrict the rest to specific sites.",
+        )
+        .with_compliance_tag("OWASP-AGENTIC-05"),
+    ]
+}
+
+/// Build findings for local AI/dev servers bound to every interface.
+pub fn local_port_findings(ports: &[ListeningPort]) -> Vec<Finding> {
+    let exposed: Vec<String> = ports
+        .iter()
+        .filter(|port| port.all_interfaces() && AI_DEV_PORTS.contains(&port.port))
+        .map(|port| {
+            format!(
+                "{}:{}{}",
+                port.address,
+                port.port,
+                process_suffix(&port.process)
+            )
+        })
+        .collect();
+    if exposed.is_empty() {
+        return Vec::new();
+    }
+
+    vec![
+        Finding::named(
+            "NET-001",
+            "Local AI or developer server is reachable from the network",
+            Severity::High,
+        )
+        .with_min_profile(Profile::Starter)
+        .with_plain_summary(
+            "A local AI tool is listening on every network interface, so other devices on your Wi-Fi can reach it. Many of these tools have no login by default.",
+        )
+        .with_technical_detail(format!(
+            "{} AI/dev listener(s) bound to all interfaces: {}",
+            exposed.len(),
+            truncate_list(&exposed, 6)
+        ))
+        .with_remediation(
+            "Configure the tool to bind 127.0.0.1, or block the port at the host firewall.",
+        )
+        .with_compliance_tag("SOC2-CC6.6"),
+    ]
+}
+
+/// Build findings for generic services bound to every interface.
+pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
+    let exposed: Vec<String> = ports
+        .iter()
+        .filter(|port| port.all_interfaces() && !AI_DEV_PORTS.contains(&port.port))
+        .map(|port| {
+            format!(
+                "{}:{}{}",
+                port.address,
+                port.port,
+                process_suffix(&port.process)
+            )
+        })
+        .collect();
+    if exposed.is_empty() {
+        return Vec::new();
+    }
+
+    vec![
+        Finding::named(
+            "NET-002",
+            "Service is listening on all network interfaces",
+            Severity::Medium,
+        )
+        .with_min_profile(Profile::Family)
+        .with_plain_summary(
+            "A service on this computer accepts connections from other devices on the network instead of only from this machine.",
+        )
+        .with_technical_detail(format!(
+            "{} listener(s) bound to all interfaces: {}",
+            exposed.len(),
+            truncate_list(&exposed, 8)
+        ))
+        .with_remediation(
+            "Bind the service to 127.0.0.1 or restrict the port at the host firewall.",
+        )
+        .with_compliance_tag("SOC2-CC6.6"),
+    ]
+}
+
+/// Build findings for SSH key permissions and PQ key exchange.
+pub fn ssh_findings(hygiene: &SshHygiene) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    if hygiene.ssh_dir_present && !hygiene.dir_private {
+        findings.push(
+            Finding::named(
+                "PQ-001",
+                "SSH directory permissions are too open",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary("Other accounts on this computer can read or change your SSH keys.")
+            .with_technical_detail("~/.ssh is readable or writable by group/other".to_owned())
+            .with_location("~/.ssh")
+            .with_remediation("Run `chmod 700 ~/.ssh` and `chmod 600 ~/.ssh/id_*`.")
+            .with_compliance_tag("SOC2-CC6.1"),
+        );
+    }
+
+    if !hygiene.loose_keys.is_empty() {
+        findings.push(
+            Finding::named(
+                "PQ-001",
+                "SSH private key permissions are too open",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary("An SSH private key can be read by other accounts.")
+            .with_technical_detail(format!(
+                "{} key(s) with permissions wider than 0600: {}",
+                hygiene.loose_keys.len(),
+                truncate_list(&hygiene.loose_keys, 6)
+            ))
+            .with_remediation("Run `chmod 600` on each listed key.")
+            .with_compliance_tag("SOC2-CC6.1"),
+        );
+    }
+
+    if hygiene.ssh_dir_present && !hygiene.has_pq_kex() {
+        findings.push(
+            Finding::named(
+                "PQ-001",
+                "SSH is not configured for post-quantum key exchange",
+                Severity::Medium,
+            )
+            .with_min_profile(Profile::Pro)
+            .with_plain_summary(
+                "Your SSH connections use classical key exchange, which a future quantum computer could decrypt from recorded traffic.",
+            )
+            .with_technical_detail(format!(
+                "{} config block(s); no mlkem768x25519-sha256 or sntrup761x25519-sha512 KexAlgorithms line",
+                hygiene.config_blocks
+            ))
+            .with_location("~/.ssh/config")
+            .with_remediation(
+                "Add `KexAlgorithms mlkem768x25519-sha256,curve25519-sha256` under the relevant Host blocks.",
+            )
+            .auto_fixable()
+            .with_compliance_tag("NIST-PQC-203"),
+        );
+    }
+
+    findings
+}
+
+/// Build findings for encrypted DNS and hosts-file tampering.
+pub fn dns_integrity_findings(
+    encrypted_dns: Option<bool>,
+    hijacked_hosts: &[String],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    if encrypted_dns == Some(false) {
+        findings.push(
+            Finding::named(
+                "OS-008",
+                "Encrypted DNS (DoH) is not enabled",
+                Severity::Low,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "Your DNS lookups travel unencrypted, so your internet provider or anyone on the network can see which sites you visit.",
+            )
+            .with_technical_detail("system resolver does not advertise DNS-over-HTTPS".to_owned())
+            .with_remediation(
+                "Enable encrypted DNS (DNS-over-HTTPS) in system network settings or your browser.",
+            )
+            .with_compliance_tag("SOC2-CC6.7"),
+        );
+    }
+
+    if !hijacked_hosts.is_empty() {
+        findings.push(
+            Finding::named(
+                "PERSIST-004",
+                "Hosts file redirects public domains",
+                Severity::High,
+            )
+            .with_min_profile(Profile::Family)
+            .with_plain_summary(
+                "A system file is redirecting well-known websites to a local address. This is used to block security updates or intercept logins.",
+            )
+            .with_technical_detail(format!(
+                "{} overridden domain(s): {}",
+                hijacked_hosts.len(),
+                truncate_list(hijacked_hosts, 8)
+            ))
+            .with_remediation("Remove the unexpected entries from the hosts file.")
+            .with_compliance_tag("SOC2-CC6.8"),
+        );
+    }
+
+    findings
+}
+
+fn process_suffix(process: &str) -> String {
+    if process.is_empty() {
+        String::new()
+    } else {
+        format!(" ({process})")
+    }
+}
+
+fn is_risky_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.contains("launchagents")
+        || lower.contains("run")
+        || lower.contains("startup")
+        || lower.contains("scheduled")
+        || lower.contains("autostart")
+        || lower.contains("cron")
+}
+
+fn is_risky_location(program: &str) -> bool {
+    STAGING_MARKERS
+        .iter()
+        .any(|marker| program.contains(marker))
+}
+
+fn secret_flag(arguments: &[String]) -> bool {
+    const KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "token",
+        "api_key",
+        "apikey",
+        "secret",
+        "passphrase",
+        "authorization",
+    ];
+    arguments.iter().any(|argument| {
+        let lower = argument.to_ascii_lowercase();
+        KEYS.iter().any(|key| {
+            lower.starts_with(&format!("--{key}=")) || lower.starts_with(&format!("-{key}="))
+        })
+    })
+}
+
+fn truncate_list(values: &[String], limit: usize) -> String {
+    let mut shown: Vec<String> = values.iter().take(limit).cloned().collect();
+    if values.len() > limit {
+        shown.push(format!("+{} more", values.len() - limit));
+    }
+    shown.join(", ")
+}
+
+/// Parse a launchd `.plist` (XML or binary-as-text) into a persistence entry.
+pub fn parse_launchd_plist(source: &str, contents: &str) -> Option<PersistenceEntry> {
+    let label = plist_value(contents, "Label").unwrap_or_else(|| {
+        Path::new(source)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
+    let program = plist_value(contents, "Program")
+        .or_else(|| first_array_item(contents, "ProgramArguments"))
+        .unwrap_or_default();
+    if program.is_empty() {
+        return None;
+    }
+    let arguments = array_items(contents, "ProgramArguments");
+    let remote_access = RemoteAccessTool::detect(&format!("{label} {program}"));
+
+    Some(PersistenceEntry {
+        name: label,
+        program,
+        arguments,
+        source: source.to_owned(),
+        signature: SignatureState::Unknown,
+        remote_access,
+    })
+}
+
+fn plist_value(contents: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let start = contents.find(&needle)? + needle.len();
+    let rest = &contents[start..];
+    let open = rest.find("<string>")?;
+    let after = &rest[open + "<string>".len()..];
+    let close = after.find("</string>")?;
+    Some(after[..close].trim().to_owned())
+}
+
+fn array_items(contents: &str, key: &str) -> Vec<String> {
+    let needle = format!("<key>{key}</key>");
+    let Some(start) = contents.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &contents[start..];
+    let Some(array_start) = rest.find("<array>") else {
+        return Vec::new();
+    };
+    let Some(array_end) = rest.find("</array>") else {
+        return Vec::new();
+    };
+    let block = &rest[array_start..array_end];
+    block
+        .split("<string>")
+        .skip(1)
+        .filter_map(|chunk| chunk.split("</string>").next())
+        .map(|value| value.trim().to_owned())
+        .collect()
+}
+
+fn first_array_item(contents: &str, key: &str) -> Option<String> {
+    array_items(contents, key).into_iter().next()
+}
+
+/// Parse a systemd unit file into a persistence entry.
+pub fn parse_systemd_unit(source: &str, contents: &str) -> Option<PersistenceEntry> {
+    let mut exec = None;
+    let mut working_directory = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("ExecStart=") {
+            exec = Some(value.trim().to_owned());
+        }
+        if let Some(value) = line.strip_prefix("WorkingDirectory=") {
+            working_directory = Some(value.trim().to_owned());
+        }
+    }
+    let exec = exec?;
+    let (program, arguments) = split_command(&exec);
+    let mut arguments = arguments;
+    if let Some(directory) = working_directory {
+        arguments.push(directory);
+    }
+    let name = Path::new(source)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let remote_access = RemoteAccessTool::detect(&format!("{name} {program}"));
+
+    Some(PersistenceEntry {
+        name,
+        program,
+        arguments,
+        source: source.to_owned(),
+        signature: SignatureState::Unknown,
+        remote_access,
+    })
+}
+
+/// Split a shell-like command line into program and arguments.
+pub fn split_command(command: &str) -> (String, Vec<String>) {
+    let mut parts = command.split_whitespace().map(str::to_owned);
+    let program = parts.next().unwrap_or_default();
+    (program, parts.collect())
+}
+
+/// Parse a freedesktop `.desktop` autostart entry.
+pub fn parse_desktop_entry(source: &str, contents: &str) -> Option<PersistenceEntry> {
+    let mut name = None;
+    let mut exec = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Name=") {
+            name = Some(value.trim().to_owned());
+        }
+        if let Some(value) = line.strip_prefix("Exec=") {
+            exec = Some(value.trim().to_owned());
+        }
+    }
+    let exec = exec?;
+    let (program, arguments) = split_command(&exec);
+    let name = name.unwrap_or_else(|| {
+        Path::new(source)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
+    let remote_access = RemoteAccessTool::detect(&format!("{name} {program}"));
+    Some(PersistenceEntry {
+        name,
+        program,
+        arguments,
+        source: source.to_owned(),
+        signature: SignatureState::Unknown,
+        remote_access,
+    })
+}
+
+/// Parse `~/.ssh/config` for KexAlgorithms lines.
+pub fn parse_ssh_config(contents: &str) -> (Vec<String>, usize) {
+    let mut kex = Vec::new();
+    let mut blocks = 0usize;
+    for line in contents.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("host ") || lower == "host *" {
+            blocks += 1;
+        }
+        if let Some((key, value)) = trimmed.split_once(char::is_whitespace)
+            && key.eq_ignore_ascii_case("kexalgorithms")
+        {
+            kex.push(value.trim().to_owned());
+        }
+    }
+    (kex, blocks)
+}
+
+/// Detect overrides of well-known domains in a hosts file.
+pub fn parse_hosts_overrides(contents: &str) -> Vec<String> {
+    const ALLOWED: &[&str] = &[
+        "localhost",
+        "localhost.localdomain",
+        "localhost4",
+        "localhost6",
+        "broadcasthost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "ip6-allnodes",
+        "ip6-allrouters",
+    ];
+    const LOOPBACK: &[&str] = &["127.0.0.1", "::1", "0.0.0.0"];
+    let mut overrides = Vec::new();
+    for line in contents.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(address) = fields.next() else {
+            continue;
+        };
+        if !LOOPBACK.contains(&address) {
+            continue;
+        }
+        for host in fields {
+            let host = host.to_ascii_lowercase();
+            if host.contains('.') && !ALLOWED.contains(&host.as_str()) {
+                overrides.push(host);
+            }
+        }
+    }
+    overrides.sort();
+    overrides.dedup();
+    overrides
+}
+
+/// Parse a Chromium-family extension `manifest.json` for risky permissions.
+pub fn parse_chromium_extension(
+    browser: &str,
+    extension_id: &str,
+    contents: &str,
+) -> Option<(String, String, String, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(contents).ok()?;
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(extension_id)
+        .to_owned();
+    let mut permissions: Vec<String> = value
+        .get("permissions")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(hosts) = value
+        .get("host_permissions")
+        .and_then(serde_json::Value::as_array)
+    {
+        permissions.extend(
+            hosts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    Some((
+        browser.to_owned(),
+        extension_id.to_owned(),
+        name,
+        permissions,
+    ))
+}
+
+/// Discover launchd persistence entries under a set of directories.
+pub fn discover_launchd(directories: &[PathBuf]) -> Vec<PersistenceEntry> {
+    let mut entries = Vec::new();
+    for directory in directories {
+        let Ok(read_dir) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for path in read_dir.filter_map(Result::ok).map(|entry| entry.path()) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "plist")
+                && let Ok(contents) = std::fs::read_to_string(&path)
+                && let Some(entry) = parse_launchd_plist(&path.display().to_string(), &contents)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    entries
+}
+
+/// Discover systemd unit persistence entries under a set of directories.
+pub fn discover_systemd(directories: &[PathBuf]) -> Vec<PersistenceEntry> {
+    let mut entries = Vec::new();
+    for directory in directories {
+        let Ok(read_dir) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for path in read_dir.filter_map(Result::ok).map(|entry| entry.path()) {
+            let relevant = path
+                .extension()
+                .is_some_and(|extension| extension == "service" || extension == "timer");
+            if relevant
+                && let Ok(contents) = std::fs::read_to_string(&path)
+                && let Some(entry) = parse_systemd_unit(&path.display().to_string(), &contents)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    entries
+}
+
+/// Discover freedesktop autostart entries.
+pub fn discover_autostart(directory: &Path) -> Vec<PersistenceEntry> {
+    let mut entries = Vec::new();
+    let Ok(read_dir) = std::fs::read_dir(directory) else {
+        return entries;
+    };
+    for path in read_dir.filter_map(Result::ok).map(|entry| entry.path()) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "desktop")
+            && let Ok(contents) = std::fs::read_to_string(&path)
+            && let Some(entry) = parse_desktop_entry(&path.display().to_string(), &contents)
+        {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// Inspect `~/.ssh` permissions and configuration.
+pub fn inspect_ssh(home: &Path) -> SshHygiene {
+    let ssh_dir = home.join(".ssh");
+    if !ssh_dir.is_dir() {
+        return SshHygiene::default();
+    }
+
+    let dir_private = mode_is_at_most(&ssh_dir, 0o700);
+    let mut loose_keys = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(&ssh_dir) {
+        for path in read_dir.filter_map(Result::ok).map(|entry| entry.path()) {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let looks_private = name.starts_with("id_") && !name.ends_with(".pub");
+            if looks_private && !mode_is_at_most(&path, 0o600) {
+                loose_keys.push(name);
+            }
+        }
+    }
+    loose_keys.sort();
+
+    let (kex_algorithms, config_blocks) = std::fs::read_to_string(ssh_dir.join("config"))
+        .map(|contents| parse_ssh_config(&contents))
+        .unwrap_or_default();
+
+    SshHygiene {
+        ssh_dir_present: true,
+        dir_private,
+        loose_keys,
+        kex_algorithms,
+        config_blocks,
+    }
+}
+
+#[cfg(unix)]
+fn mode_is_at_most(path: &Path, limit: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o777 <= limit)
+        .unwrap_or(true)
+}
+
+#[cfg(not(unix))]
+fn mode_is_at_most(_path: &Path, _limit: u32) -> bool {
+    true
+}
+
+/// Read hosts overrides from a platform path.
+pub fn hosts_overrides_at(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|contents| parse_hosts_overrides(&contents))
+        .unwrap_or_default()
+}
+
+/// Aggregate the pure Family Shield rule evaluators.
+pub fn shield_findings(
+    persistence: &[PersistenceEntry],
+    active_services: &[String],
+    extensions: &[(String, String, String, Vec<String>)],
+    listeners: &[ListeningPort],
+    ssh: &SshHygiene,
+    encrypted_dns: Option<bool>,
+    hosts_overrides: &[String],
+) -> Vec<Finding> {
+    let mut findings = persistence_findings(persistence);
+    findings.extend(remote_access_findings(persistence, active_services));
+    findings.extend(browser_extension_findings(extensions));
+    findings.extend(local_port_findings(listeners));
+    findings.extend(wildcard_listener_findings(listeners));
+    findings.extend(ssh_findings(ssh));
+    findings.extend(dns_integrity_findings(encrypted_dns, hosts_overrides));
+    findings
+}
+
+/// Severity floor helper used by Family Shield.
+pub fn worst(findings: &[Finding]) -> Option<Severity> {
+    findings.iter().map(|finding| finding.severity).max()
+}
+
+/// Domain helper so callers do not need to import core.
+pub const SHIELD_DOMAIN: Domain = Domain::Persistence;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.updater</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/tmp/.hidden/updater</string>
+        <string>--token=abc123def456</string>
+    </array>
+</dict>
+</plist>"#;
+
+    #[test]
+    fn parses_launchd_plist() {
+        let entry =
+            parse_launchd_plist("/Library/LaunchAgents/com.example.updater.plist", PLIST).unwrap();
+        assert_eq!(entry.name, "com.example.updater");
+        assert_eq!(entry.program, "/tmp/.hidden/updater");
+        assert_eq!(entry.arguments.len(), 2);
+        assert!(entry.remote_access.is_none());
+    }
+
+    #[test]
+    fn flags_temp_staged_and_argv_secret() {
+        let entry = parse_launchd_plist("/Library/LaunchAgents/x.plist", PLIST).unwrap();
+        let findings = persistence_findings(&[entry]);
+        let ids: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(ids.contains(&"PERSIST-001"));
+        assert!(ids.contains(&"SECRET-002"));
+        assert!(findings.iter().any(
+            |f| f.rule_id == "SECRET-002" && f.technical_detail.contains("com.example.updater")
+        ));
+    }
+
+    #[test]
+    fn detects_remote_access_tools() {
+        let entries = vec![
+            PersistenceEntry {
+                name: "AnyDesk Service".to_owned(),
+                program: "/Applications/AnyDesk.app/Contents/MacOS/AnyDesk".to_owned(),
+                arguments: Vec::new(),
+                source: "/Library/LaunchDaemons/com.anydesk.service.plist".to_owned(),
+                signature: SignatureState::Valid,
+                remote_access: Some(RemoteAccessTool::AnyDesk),
+            },
+            PersistenceEntry {
+                name: "rustdesk".to_owned(),
+                program: "/usr/bin/rustdesk".to_owned(),
+                arguments: Vec::new(),
+                source: "/etc/systemd/system/rustdesk.service".to_owned(),
+                signature: SignatureState::Valid,
+                remote_access: Some(RemoteAccessTool::RustDesk),
+            },
+        ];
+        let findings = remote_access_findings(&entries, &[]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "PERSIST-002");
+        assert!(findings[0].technical_detail.contains("AnyDesk"));
+        assert!(findings[0].technical_detail.contains("RustDesk"));
+    }
+
+    #[test]
+    fn detects_overprivileged_extensions() {
+        let extensions = vec![
+            (
+                "Chrome".to_owned(),
+                "abcdef".to_owned(),
+                "Helper".to_owned(),
+                vec!["debugger".to_owned(), "nativeMessaging".to_owned()],
+            ),
+            (
+                "Firefox".to_owned(),
+                "ghijkl".to_owned(),
+                "Reader".to_owned(),
+                vec!["storage".to_owned()],
+            ),
+        ];
+        let findings = browser_extension_findings(&extensions);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].technical_detail.contains("Helper"));
+        assert!(!findings[0].technical_detail.contains("Reader"));
+    }
+
+    #[test]
+    fn ai_ports_on_all_interfaces_are_high() {
+        let ports = vec![
+            ListeningPort {
+                address: "0.0.0.0".to_owned(),
+                port: 11434,
+                process: "ollama".to_owned(),
+            },
+            ListeningPort {
+                address: "127.0.0.1".to_owned(),
+                port: 1234,
+                process: "lmstudio".to_owned(),
+            },
+            ListeningPort {
+                address: "0.0.0.0".to_owned(),
+                port: 8080,
+                process: "node".to_owned(),
+            },
+        ];
+        let ai = local_port_findings(&ports);
+        assert_eq!(ai.len(), 1);
+        assert!(ai[0].technical_detail.contains("11434"));
+        assert!(!ai[0].technical_detail.contains("1234"));
+
+        let wildcard = wildcard_listener_findings(&ports);
+        assert_eq!(wildcard.len(), 1);
+        assert!(wildcard[0].technical_detail.contains("8080"));
+        assert!(!wildcard[0].technical_detail.contains("11434"));
+    }
+
+    #[test]
+    fn ssh_hygiene_flags_permissions_and_missing_pq() {
+        let hygiene = SshHygiene {
+            ssh_dir_present: true,
+            dir_private: false,
+            loose_keys: vec!["id_ed25519".to_owned()],
+            kex_algorithms: Vec::new(),
+            config_blocks: 2,
+        };
+        let findings = ssh_findings(&hygiene);
+        assert_eq!(findings.iter().filter(|f| f.rule_id == "PQ-001").count(), 3);
+        assert!(findings.iter().any(|f| f.auto_fixable));
+    }
+
+    #[test]
+    fn pq_kex_satisfies_ssh_requirement() {
+        let hygiene = SshHygiene {
+            ssh_dir_present: true,
+            dir_private: true,
+            loose_keys: Vec::new(),
+            kex_algorithms: vec!["mlkem768x25519-sha256,curve25519-sha256".to_owned()],
+            config_blocks: 1,
+        };
+        assert!(ssh_findings(&hygiene).is_empty());
+    }
+
+    #[test]
+    fn parses_ssh_config_kex() {
+        let config = "Host *\n  KexAlgorithms mlkem768x25519-sha256\nHost github.com\n  User git\n";
+        let (kex, blocks) = parse_ssh_config(config);
+        assert_eq!(blocks, 2);
+        assert_eq!(kex, vec!["mlkem768x25519-sha256"]);
+    }
+
+    #[test]
+    fn hosts_overrides_ignore_localhost() {
+        let hosts = "127.0.0.1 localhost\n127.0.0.1 updates.example.com\n::1 ip6-localhost\n";
+        assert_eq!(parse_hosts_overrides(hosts), vec!["updates.example.com"]);
+    }
+
+    #[test]
+    fn dns_findings_cover_doh_and_hosts() {
+        let findings = dns_integrity_findings(Some(false), &["evil.example".to_owned()]);
+        let ids: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(ids.contains(&"OS-008"));
+        assert!(ids.contains(&"PERSIST-004"));
+    }
+
+    #[test]
+    fn parses_systemd_and_desktop_entries() {
+        let unit = "[Service]\nExecStart=/usr/bin/node /opt/app/server.js --password=hunter2\nWorkingDirectory=/opt/app\n";
+        let entry = parse_systemd_unit("/etc/systemd/system/app.service", unit).unwrap();
+        assert_eq!(entry.name, "app");
+        assert_eq!(entry.program, "/usr/bin/node");
+        assert!(entry.arguments.iter().any(|a| a.contains("password")));
+
+        let desktop =
+            "[Desktop Entry]\nName=Helper\nExec=/home/user/.local/bin/helper --autostart\n";
+        let entry =
+            parse_desktop_entry("/home/user/.config/autostart/helper.desktop", desktop).unwrap();
+        assert_eq!(entry.name, "Helper");
+        assert_eq!(entry.program, "/home/user/.local/bin/helper");
+    }
+
+    #[test]
+    fn parses_chromium_manifest_permissions() {
+        let manifest =
+            r#"{"name":"Ext","permissions":["debugger"],"host_permissions":["<all_urls>"]}"#;
+        let (browser, id, name, permissions) =
+            parse_chromium_extension("Chrome", "abc", manifest).unwrap();
+        assert_eq!(browser, "Chrome");
+        assert_eq!(id, "abc");
+        assert_eq!(name, "Ext");
+        assert!(permissions.contains(&"debugger".to_owned()));
+        assert!(permissions.contains(&"<all_urls>".to_owned()));
+    }
+
+    #[test]
+    fn remote_access_vendor_detection() {
+        assert_eq!(
+            RemoteAccessTool::detect("com.teamviewer.service"),
+            Some(RemoteAccessTool::TeamViewer)
+        );
+        assert_eq!(RemoteAccessTool::detect("nothing here"), None);
+    }
+}

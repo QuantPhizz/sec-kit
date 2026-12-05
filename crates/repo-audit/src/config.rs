@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use sec_kit_core::{Category, Finding, Severity, is_sensitive_key};
+use sec_kit_core::{Domain, Finding, Profile, Severity, is_sensitive_key};
 use serde_json::Value;
 
 /// Recognised configuration families.
@@ -57,15 +57,15 @@ pub fn check_document(kind: ConfigKind, relative: &Path, text: &str) -> Vec<Find
         Err(error) => {
             findings.push(
                 Finding::new(
-                    "AI-CFG-001",
+                    "MCP-005",
                     "AI configuration file is not valid JSON",
                     Severity::Low,
-                    Category::AiConfig,
+                    Domain::AiAndMcp,
                 )
-                .with_summary(
+                .with_plain_summary(
                     "A malformed configuration may silently disable safety-relevant settings.",
                 )
-                .with_evidence(format!("parse error at {}", error.line()))
+                .with_technical_detail(format!("parse error at {}", error.line()))
                 .with_location(location)
                 .with_remediation("Fix the JSON syntax and re-run the audit."),
             );
@@ -81,7 +81,20 @@ pub fn check_document(kind: ConfigKind, relative: &Path, text: &str) -> Vec<Find
         }
     }
 
+    for finding in &mut findings {
+        finding.min_profile = min_profile_for(&finding.rule_id);
+    }
     findings
+}
+
+/// Minimum profile tier per AI/MCP rule (Spec 02 §6.1).
+pub fn min_profile_for(rule_id: &str) -> Profile {
+    match rule_id {
+        // Pro-only: explicit permission bypass is a deliberate operator decision.
+        "MCP-003" => Profile::Pro,
+        // Everything else in the AI stack is visible from Starter upward.
+        _ => Profile::Starter,
+    }
 }
 
 fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Finding>) {
@@ -115,24 +128,24 @@ fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Findi
             });
             findings.push(
                 Finding::new(
-                    "AI-MCP-001",
+                    "MCP-006",
                     "MCP server launches through a shell",
                     if has_command_flag {
                         Severity::Critical
                     } else {
                         Severity::High
                     },
-                    Category::AiConfig,
+                    Domain::AiAndMcp,
                 )
-                .with_summary(
+                .with_plain_summary(
                     "A shell wrapper turns model-controlled arguments into arbitrary command execution.",
                 )
-                .with_evidence(format!("command: {command_base} (shell)"))
+                .with_technical_detail(format!("command: {command_base} (shell)"))
                 .with_location(location.clone())
                 .with_remediation(
                     "Point `command` directly at the server binary and pass fixed argument values.",
                 )
-                .with_tag("mcp"),
+                .with_compliance_tag("mcp"),
             );
         }
 
@@ -143,18 +156,18 @@ fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Findi
             {
                 findings.push(
                     Finding::new(
-                        "AI-MCP-002",
+                        "MCP-001",
                         "MCP server package is not version-pinned",
                         Severity::High,
-                        Category::SupplyChain,
+                        Domain::CodeSecurity,
                     )
-                    .with_summary(
+                    .with_plain_summary(
                         "An unpinned package runner fetches whatever version is current, so a compromised release executes without review.",
                     )
-                    .with_evidence(format!("unpinned package: {package}"))
+                    .with_technical_detail(format!("unpinned package: {package}"))
                     .with_location(location.clone())
                     .with_remediation("Pin an exact version (for example `@scope/server@1.4.2`) and update deliberately.")
-                    .with_tag("mcp"),
+                    .with_compliance_tag("mcp"),
                 );
             }
         }
@@ -176,19 +189,19 @@ fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Findi
             if !leaked.is_empty() {
                 findings.push(
                     Finding::new(
-                        "AI-MCP-003",
+                        "SECRET-001",
                         "MCP server embeds a literal credential",
                         Severity::Critical,
-                        Category::Secrets,
+                        Domain::SecretsAtRest,
                     )
-                    .with_summary(
+                    .with_plain_summary(
                         "Secrets in configuration are copied into sync backups, screen shares, and model context.",
                     )
                     // Key names only; values never enter evidence.
-                    .with_evidence(format!("literal env values: {}", leaked.iter().cloned().collect::<Vec<_>>().join(", ")))
+                    .with_technical_detail(format!("literal env values: {}", leaked.iter().cloned().collect::<Vec<_>>().join(", ")))
                     .with_location(location.clone())
                     .with_remediation("Move secrets to the OS keychain or an environment reference and rotate the exposed value.")
-                    .with_tag("mcp"),
+                    .with_compliance_tag("mcp"),
                 );
             }
         }
@@ -197,54 +210,54 @@ fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Findi
         if let Some(arg) = broad {
             findings.push(
                 Finding::new(
-                    "AI-MCP-004",
+                    "MCP-004",
                     "MCP server is granted a broad filesystem scope",
                     Severity::Medium,
-                    Category::AiConfig,
+                    Domain::AiAndMcp,
                 )
-                .with_summary("A model-driven server can read or modify unrelated user data.")
-                .with_evidence(format!("broad path argument: {arg}"))
+                .with_plain_summary("A model-driven server can read or modify unrelated user data.")
+                .with_technical_detail(format!("broad path argument: {arg}"))
                 .with_location(location.clone())
                 .with_remediation(
                     "Scope the server to a dedicated project directory and deny paths outside it.",
                 )
-                .with_tag("mcp"),
+                .with_compliance_tag("mcp"),
             );
         }
 
         if !command.is_empty() && is_untrusted_location(command) {
             findings.push(
                 Finding::new(
-                    "AI-MCP-005",
+                    "MCP-007",
                     "MCP server binary lives in a temporary or download directory",
                     Severity::Medium,
-                    Category::SupplyChain,
+                    Domain::CodeSecurity,
                 )
-                .with_summary("Temporary and download locations are writable by other processes and are not integrity-checked.")
-                .with_evidence(format!("command path: {command}"))
+                .with_plain_summary("Temporary and download locations are writable by other processes and are not integrity-checked.")
+                .with_technical_detail(format!("command path: {command}"))
                 .with_location(location.clone())
                 .with_remediation("Install the server to a root-owned or signed location and reference it by absolute path.")
-                .with_tag("mcp"),
+                .with_compliance_tag("mcp"),
             );
         }
 
         if let Some(flag) = args.iter().find(|arg| is_dangerous_flag(arg)) {
             findings.push(
                 Finding::new(
-                    "AI-MCP-006",
+                    "MCP-003",
                     "MCP server is configured with a safety bypass",
                     Severity::High,
-                    Category::AiConfig,
+                    Domain::AiAndMcp,
                 )
-                .with_summary(
+                .with_plain_summary(
                     "The flag disables an approval or sandbox boundary for agent actions.",
                 )
-                .with_evidence(format!("argument: {flag}"))
+                .with_technical_detail(format!("argument: {flag}"))
                 .with_location(location.clone())
                 .with_remediation(
                     "Remove the bypass flag and grant only the specific capability required.",
                 )
-                .with_tag("mcp"),
+                .with_compliance_tag("mcp"),
             );
         }
     }
@@ -280,20 +293,20 @@ fn check_transport_urls(document: &Value, relative: &Path, findings: &mut Vec<Fi
             {
                 findings.push(
                     Finding::new(
-                        "AI-MCP-007",
+                        "MCP-008",
                         "MCP server uses plaintext HTTP transport",
                         Severity::Medium,
-                        Category::Network,
+                        Domain::EdgeAndTls,
                     )
-                    .with_summary(
+                    .with_plain_summary(
                         "Authentication tokens and tool payloads cross the network unencrypted.",
                     )
-                    .with_evidence(format!("url: {url}"))
+                    .with_technical_detail(format!("url: {url}"))
                     .with_location(format!("{} › {name}", relative.display()))
                     .with_remediation(
                         "Use HTTPS with certificate validation, or a local stdio transport.",
                     )
-                    .with_tag("mcp"),
+                    .with_compliance_tag("mcp"),
                 );
             }
         }
@@ -317,18 +330,18 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
     {
         findings.push(
             Finding::new(
-                "AI-CLAUDE-001",
+                "MCP-003",
                 "Claude Code bypasses permission prompts",
                 Severity::Critical,
-                Category::AiConfig,
+                Domain::AiAndMcp,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Tool calls execute without user approval, including destructive shell commands.",
             )
-            .with_evidence("defaultMode=bypassPermissions")
+            .with_technical_detail("defaultMode=bypassPermissions")
             .with_location(location.clone())
             .with_remediation("Use the default mode, or an allowlist of narrow, reviewed commands.")
-            .with_tag("agent-permissions"),
+            .with_compliance_tag("agent-permissions"),
         );
     }
 
@@ -339,20 +352,20 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
     {
         findings.push(
             Finding::new(
-                "AI-CLAUDE-002",
+                "MCP-009",
                 "Claude Code auto-trusts every project MCP server",
                 Severity::Medium,
-                Category::AiConfig,
+                Domain::AiAndMcp,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Opening an untrusted repository immediately grants its MCP servers tool access.",
             )
-            .with_evidence("enableAllProjectMcpServers=true")
+            .with_technical_detail("enableAllProjectMcpServers=true")
             .with_location(location.clone())
             .with_remediation(
                 "Set `enableAllProjectMcpServers` to false and approve servers individually.",
             )
-            .with_tag("agent-permissions"),
+            .with_compliance_tag("agent-permissions"),
         );
     }
 
@@ -368,16 +381,16 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
         if !broad.is_empty() {
             findings.push(
                 Finding::new(
-                    "AI-CLAUDE-003",
+                    "MCP-004",
                     "Claude Code allowlist contains broad tool grants",
                     Severity::High,
-                    Category::AccessControl,
+                    Domain::OsHygiene,
                 )
-                .with_summary("Wildcard grants let the agent run arbitrary shell commands or read any file without prompting.")
-                .with_evidence(format!("permissions: {}", broad.join(", ")))
+                .with_plain_summary("Wildcard grants let the agent run arbitrary shell commands or read any file without prompting.")
+                .with_technical_detail(format!("permissions: {}", broad.join(", ")))
                 .with_location(location.clone())
                 .with_remediation("Replace wildcards with exact commands and paths, or remove them.")
-                .with_tag("agent-permissions"),
+                .with_compliance_tag("agent-permissions"),
             );
         }
     }
@@ -395,16 +408,16 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
         if !risky.is_empty() {
             findings.push(
                 Finding::new(
-                    "AI-CLAUDE-004",
+                    "MCP-002",
                     "Claude Code hooks execute compound shell commands",
                     Severity::Medium,
-                    Category::AiConfig,
+                    Domain::AiAndMcp,
                 )
-                .with_summary("Hooks run automatically; compound commands increase the blast radius of a malicious repository.")
-                .with_evidence(format!("{} hook command(s) contain shell metacharacters", risky.len()))
+                .with_plain_summary("Hooks run automatically; compound commands increase the blast radius of a malicious repository.")
+                .with_technical_detail(format!("{} hook command(s) contain shell metacharacters", risky.len()))
                 .with_location(location.clone())
                 .with_remediation("Use a single absolute-path binary with fixed arguments in hooks.")
-                .with_tag("agent-permissions"),
+                .with_compliance_tag("agent-permissions"),
             );
         }
     }
@@ -425,16 +438,16 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
         if !leaked.is_empty() {
             findings.push(
                 Finding::new(
-                    "AI-CLAUDE-005",
+                    "SECRET-001",
                     "Claude Code settings embed a literal credential",
                     Severity::Critical,
-                    Category::Secrets,
+                    Domain::SecretsAtRest,
                 )
-                .with_summary("Repository-level settings are shared and may be committed, exposing the secret.")
-                .with_evidence(format!("literal env values: {}", leaked.into_iter().cloned().collect::<Vec<_>>().join(", ")))
+                .with_plain_summary("Repository-level settings are shared and may be committed, exposing the secret.")
+                .with_technical_detail(format!("literal env values: {}", leaked.into_iter().cloned().collect::<Vec<_>>().join(", ")))
                 .with_location(location)
                 .with_remediation("Remove the value, rotate it, and reference the OS keychain instead.")
-                .with_tag("agent-permissions"),
+                .with_compliance_tag("agent-permissions"),
             );
         }
     }
@@ -600,16 +613,15 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.id == "AI-MCP-001" && f.severity == Severity::Critical)
+                .any(|f| f.rule_id == "MCP-006" && f.severity == Severity::Critical)
         );
-        assert!(findings.iter().any(|f| f.id == "AI-MCP-002"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-001"));
         assert!(
             !findings
                 .iter()
-                .any(|f| f.id == "AI-MCP-002"
-                    && f.evidence.as_deref().unwrap_or("").contains("1.2.3"))
+                .any(|f| f.rule_id == "MCP-001" && f.technical_detail.as_str().contains("1.2.3"))
         );
-        assert!(findings.iter().any(|f| f.id == "AI-MCP-004"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-004"));
     }
 
     #[test]
@@ -620,9 +632,9 @@ mod tests {
           }
         }"#;
         let findings = check_document(ConfigKind::GenericMcp, Path::new("mcp.json"), document);
-        let finding = findings.iter().find(|f| f.id == "AI-MCP-003").unwrap();
+        let finding = findings.iter().find(|f| f.rule_id == "SECRET-001").unwrap();
         assert!(!format!("{finding:?}").contains("hunter2supersecret"));
-        assert!(finding.evidence.as_deref().unwrap().contains("DB_PASSWORD"));
+        assert!(finding.technical_detail.as_str().contains("DB_PASSWORD"));
     }
 
     #[test]
@@ -637,17 +649,17 @@ mod tests {
             Path::new(".claude/settings.json"),
             document,
         );
-        assert!(findings.iter().any(|f| f.id == "AI-CLAUDE-001"));
-        assert!(findings.iter().any(|f| f.id == "AI-CLAUDE-002"));
-        assert!(findings.iter().any(|f| f.id == "AI-CLAUDE-003"));
-        assert!(findings.iter().any(|f| f.id == "AI-CLAUDE-004"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-003"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-009"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-004"));
+        assert!(findings.iter().any(|f| f.rule_id == "MCP-002"));
     }
 
     #[test]
     fn invalid_json_is_low() {
         let findings = check_document(ConfigKind::ClaudeDesktop, Path::new("x.json"), "{");
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].id, "AI-CFG-001");
+        assert_eq!(findings[0].rule_id, "MCP-005");
     }
 
     #[test]

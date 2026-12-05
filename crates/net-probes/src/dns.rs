@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::svcb::SvcParamKey;
 use hickory_resolver::proto::rr::{RData, RecordType};
-use sec_kit_core::{Category, Finding, Severity};
+use sec_kit_core::{Domain, Finding, Severity};
 
 use crate::ProbeOptions;
 
@@ -104,32 +104,32 @@ pub fn findings(domain: &str, observation: &DnsObservation) -> Vec<Finding> {
     if observation.ds_records.is_empty() {
         findings.push(
             Finding::new(
-                "DNS-DNSSEC-001",
+                "DNS-001",
                 "DNSSEC chain of trust is not published",
                 Severity::High,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary("No DS record was found for the zone, so validating resolvers cannot authenticate DNS answers.")
+            .with_plain_summary("No DS record was found for the zone, so validating resolvers cannot authenticate DNS answers.")
             .with_location(domain)
             .with_remediation("Sign the zone and publish the DS record at the registrar (or enable DNSSEC at the DNS provider).")
-            .with_reference("RFC 4033"),
+            .with_compliance_tag("RFC 4033"),
         );
     }
 
     if observation.caa_records.is_empty() {
         findings.push(
             Finding::new(
-                "DNS-CAA-001",
+                "DNS-002",
                 "No CAA records restrict certificate issuance",
                 Severity::Medium,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary("Any publicly trusted CA may issue certificates for this domain.")
+            .with_plain_summary("Any publicly trusted CA may issue certificates for this domain.")
             .with_location(domain)
             .with_remediation(
                 "Publish CAA records listing only the CAs you use, plus an iodef contact.",
             )
-            .with_reference("RFC 8659"),
+            .with_compliance_tag("RFC 8659"),
         );
     }
 
@@ -142,56 +142,56 @@ pub fn findings(domain: &str, observation: &DnsObservation) -> Vec<Finding> {
     match spf_records.len() {
         0 => findings.push(
             Finding::new(
-                "DNS-SPF-001",
+                "DNS-004",
                 "SPF record is missing",
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("Without SPF, receivers cannot distinguish authorised senders from spoofed ones.")
+            .with_plain_summary("Without SPF, receivers cannot distinguish authorised senders from spoofed ones.")
             .with_location(domain)
             .with_remediation("Publish a single `v=spf1` TXT record ending in `-all` (or `~all` during rollout).")
-            .with_reference("RFC 7208"),
+            .with_compliance_tag("RFC 7208"),
         ),
         1 => {
             let record = spf_records[0].to_ascii_lowercase();
             if record.contains("+all") || record.split_whitespace().any(|token| token == "all") {
                 findings.push(
                     Finding::new(
-                        "DNS-SPF-003",
+                        "DNS-004",
                         "SPF record authorises all senders",
                         Severity::High,
-                        Category::Network,
+                        Domain::EdgeAndTls,
                     )
-                    .with_summary("An `all` mechanism without a qualifier (or `+all`) authorises every host to send mail as this domain.")
+                    .with_plain_summary("An `all` mechanism without a qualifier (or `+all`) authorises every host to send mail as this domain.")
                     .with_location(domain)
-                    .with_evidence(truncate(spf_records[0], 160))
+                    .with_technical_detail(truncate(spf_records[0], 160))
                     .with_remediation("Replace the permissive all mechanism with `-all`."),
                 );
             } else if record.contains("~all") {
                 findings.push(
                     Finding::new(
-                        "DNS-SPF-004",
+                        "DNS-004",
                         "SPF uses softfail",
                         Severity::Low,
-                        Category::Network,
+                        Domain::EdgeAndTls,
                     )
-                    .with_summary("`~all` marks unauthorised mail as suspicious rather than rejecting it.")
+                    .with_plain_summary("`~all` marks unauthorised mail as suspicious rather than rejecting it.")
                     .with_location(domain)
-                    .with_evidence(truncate(spf_records[0], 160))
+                    .with_technical_detail(truncate(spf_records[0], 160))
                     .with_remediation("Move to `-all` once the sender inventory is confirmed."),
                 );
             }
         }
         _ => findings.push(
             Finding::new(
-                "DNS-SPF-002",
+                "DNS-004",
                 "Multiple SPF records exist",
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("Multiple SPF records produce a permanent error in receivers and break enforcement.")
+            .with_plain_summary("Multiple SPF records produce a permanent error in receivers and break enforcement.")
             .with_location(domain)
-            .with_evidence(format!("{} SPF records found", spf_records.len()))
+            .with_technical_detail(format!("{} SPF records found", spf_records.len()))
             .with_remediation("Merge the mechanisms into a single SPF record."),
         ),
     }
@@ -199,43 +199,45 @@ pub fn findings(domain: &str, observation: &DnsObservation) -> Vec<Finding> {
     match observation.dmarc_records.len() {
         0 => findings.push(
             Finding::new(
-                "DNS-DMARC-001",
+                "DNS-003",
                 "DMARC record is missing",
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("Without DMARC, spoofed mail has no policy or reporting path.")
+            .with_plain_summary("Without DMARC, spoofed mail has no policy or reporting path.")
             .with_location(domain)
             .with_remediation(
                 "Publish `_dmarc` TXT with p=quarantine or p=reject, plus rua/ruf reporting.",
             )
-            .with_reference("RFC 7489"),
+            .with_compliance_tag("RFC 7489"),
         ),
         _ => {
             let record = observation.dmarc_records[0].to_ascii_lowercase();
             if record.contains("p=none") {
                 findings.push(
                     Finding::new(
-                        "DNS-DMARC-002",
+                        "DNS-003",
                         "DMARC policy is monitor-only",
                         Severity::Medium,
-                        Category::Network,
+                        Domain::EdgeAndTls,
                     )
-                    .with_summary("`p=none` collects reports but does not block spoofed mail.")
+                    .with_plain_summary(
+                        "`p=none` collects reports but does not block spoofed mail.",
+                    )
                     .with_location(domain)
-                    .with_evidence(truncate(&observation.dmarc_records[0], 160))
+                    .with_technical_detail(truncate(&observation.dmarc_records[0], 160))
                     .with_remediation("Advance the policy to `p=quarantine`, then `p=reject`."),
                 );
             }
             if !record.contains("rua=") {
                 findings.push(
                     Finding::new(
-                        "DNS-DMARC-003",
+                        "DNS-003",
                         "DMARC has no aggregate reporting address",
                         Severity::Low,
-                        Category::Network,
+                        Domain::EdgeAndTls,
                     )
-                    .with_summary(
+                    .with_plain_summary(
                         "Without `rua`, authentication failures are invisible to the domain owner.",
                     )
                     .with_location(domain)
@@ -248,15 +250,15 @@ pub fn findings(domain: &str, observation: &DnsObservation) -> Vec<Finding> {
     if !observation.ech_present {
         findings.push(
             Finding::new(
-                "DNS-ECH-001",
+                "PQ-004",
                 "Encrypted Client Hello is not advertised",
                 Severity::Low,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("The HTTPS/SVCB record does not carry an ECH config, so SNI remains visible on the wire.")
+            .with_plain_summary("The HTTPS/SVCB record does not carry an ECH config, so SNI remains visible on the wire.")
             .with_location(domain)
             .with_remediation("Publish an HTTPS RR with an `ech` parameter once the edge supports ECH.")
-            .with_reference("RFC 9460"),
+            .with_compliance_tag("RFC 9460"),
         );
     }
 
@@ -299,12 +301,15 @@ mod tests {
     #[test]
     fn missing_controls_are_reported() {
         let findings = findings("example.com", &DnsObservation::default());
-        let ids: Vec<&str> = findings.iter().map(|finding| finding.id.as_str()).collect();
-        assert!(ids.contains(&"DNS-DNSSEC-001"));
-        assert!(ids.contains(&"DNS-CAA-001"));
-        assert!(ids.contains(&"DNS-SPF-001"));
-        assert!(ids.contains(&"DNS-DMARC-001"));
-        assert!(ids.contains(&"DNS-ECH-001"));
+        let ids: Vec<&str> = findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"DNS-001"));
+        assert!(ids.contains(&"DNS-002"));
+        assert!(ids.contains(&"DNS-004"));
+        assert!(ids.contains(&"DNS-003"));
+        assert!(ids.contains(&"PQ-004"));
     }
 
     #[test]
@@ -314,7 +319,7 @@ mod tests {
             ..hardened()
         };
         let findings = findings("example.com", &observation);
-        assert!(findings.iter().any(|f| f.id == "DNS-SPF-003"));
+        assert!(findings.iter().any(|f| f.rule_id == "DNS-004"));
     }
 
     #[test]
@@ -324,8 +329,8 @@ mod tests {
             ..hardened()
         };
         let findings = findings("example.com", &observation);
-        assert!(findings.iter().any(|f| f.id == "DNS-DMARC-002"));
-        assert!(findings.iter().any(|f| f.id == "DNS-DMARC-003"));
+        assert!(findings.iter().any(|f| f.rule_id == "DNS-003"));
+        assert!(findings.iter().any(|f| f.rule_id == "DNS-003"));
     }
 
     #[test]

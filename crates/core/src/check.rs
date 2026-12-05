@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::finding::{Finding, Severity};
+use crate::finding::{Domain, Finding, Severity};
 use crate::profile::Profile;
 
 /// Inputs available to every check.
@@ -65,7 +65,7 @@ impl CheckOutcome {
 /// by the MCP server rather than implementing this trait.
 pub trait AuditCheck: Send + Sync {
     fn id(&self) -> &'static str;
-    fn category(&self) -> crate::finding::Category;
+    fn domain(&self) -> Domain;
     fn title(&self) -> &'static str;
     /// Lowest profile tier at which this check runs.
     fn min_profile(&self) -> Profile {
@@ -126,15 +126,14 @@ pub fn run_checks(checks: &[Box<dyn AuditCheck>], ctx: &CheckContext<'_>) -> Aud
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finding::Category;
 
     struct AlwaysFinding;
     impl AuditCheck for AlwaysFinding {
         fn id(&self) -> &'static str {
             "TEST-001"
         }
-        fn category(&self) -> Category {
-            Category::OsHardening
+        fn domain(&self) -> Domain {
+            Domain::OsHygiene
         }
         fn title(&self) -> &'static str {
             "test"
@@ -144,7 +143,7 @@ mod tests {
                 "TEST-001",
                 "test",
                 Severity::Low,
-                Category::OsHardening,
+                Domain::OsHygiene,
             ))
         }
     }

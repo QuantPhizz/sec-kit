@@ -1,19 +1,45 @@
 //! Standard-configuration host posture adapters.
 //!
-//! Platform modules contain both the command invocation and pure parser
-//! functions. Parsers are public so Linux/Windows fixtures are exercised on
-//! every development machine and CI runner.
+//! Platform modules implement [`OsAdapter`]; the pure parsers in [`host`] are
+//! exercised on every OS so Linux/Windows fixtures run in CI on macOS.
 
+pub mod audit;
 pub mod command;
+pub mod host;
 pub mod linux;
 pub mod macos;
 pub mod windows;
 
 use sec_kit_core::{AuditRun, Profile};
 
-/// Host posture provider for one operating system family.
+pub use audit::HostAuditSuite;
+pub use host::{
+    AI_DEV_PORTS, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry,
+    RemoteAccessTool, SshHygiene,
+};
+
+/// Host posture provider for one operating system family (Spec 02 §5).
 pub trait OsAdapter: Send + Sync {
     fn platform(&self) -> &'static str;
+    fn disk_encryption(&self) -> DiskEncryptionStatus;
+    fn firewall_status(&self) -> Option<FirewallStatus>;
+    fn list_persistence(&self) -> Vec<PersistenceEntry>;
+    fn list_listening_ports(&self) -> Vec<ListeningPort>;
+    fn inspect_ssh_hygiene(&self) -> SshHygiene;
+    /// Active unattended remote-access services, when the platform exposes them.
+    fn active_remote_access_services(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Browser extensions as `(browser, id, name, permissions)`.
+    fn list_browser_extensions(&self) -> Vec<(String, String, String, Vec<String>)> {
+        Vec::new()
+    }
+    /// `Some(true)` when encrypted DNS is enabled, `Some(false)` when disabled,
+    /// `None` when the platform does not expose it.
+    fn encrypted_dns(&self) -> Option<bool> {
+        None
+    }
+    /// Full read-only audit for a profile tier.
     fn audit(&self, profile: Profile) -> AuditRun;
 }
 
@@ -43,6 +69,26 @@ pub struct UnsupportedAdapter;
 impl OsAdapter for UnsupportedAdapter {
     fn platform(&self) -> &'static str {
         "unsupported"
+    }
+
+    fn disk_encryption(&self) -> DiskEncryptionStatus {
+        DiskEncryptionStatus::Unknown("unsupported platform".to_owned())
+    }
+
+    fn firewall_status(&self) -> Option<FirewallStatus> {
+        None
+    }
+
+    fn list_persistence(&self) -> Vec<PersistenceEntry> {
+        Vec::new()
+    }
+
+    fn list_listening_ports(&self) -> Vec<ListeningPort> {
+        Vec::new()
+    }
+
+    fn inspect_ssh_hygiene(&self) -> SshHygiene {
+        SshHygiene::default()
     }
 
     fn audit(&self, _profile: Profile) -> AuditRun {

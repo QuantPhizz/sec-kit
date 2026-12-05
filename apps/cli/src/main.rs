@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use sec_kit_core::{AuditRun, Profile, ScanReport, Severity};
+use sec_kit_core::{AuditRun, Profile, ScanConfig, ScanReport, Severity};
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
-use sec_kit_repo_audit::{RepoAuditOptions, audit_repo};
+use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,7 +23,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run host, repository, and domain audits.
+    /// Run host, repository, AI-stack, and domain audits.
     Scan(ScanArgs),
     /// List the read-only checks this build can run.
     Checks,
@@ -36,38 +36,27 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct ScanArgs {
-    /// What to audit.
-    #[arg(long, value_enum, default_value = "host")]
-    target: ScanTarget,
-    /// Repository path for `--target repo` (defaults to the current directory).
-    #[arg(long)]
-    path: Option<PathBuf>,
-    /// Hostname for `--target domain` or `--target all`.
-    #[arg(long)]
-    domain: Option<String>,
     /// Capability tier: family, starter, pro, agency.
+    #[arg(long, default_value = "starter")]
+    profile: String,
+    /// Repository directory to audit. Repeat for several repositories.
     #[arg(long)]
-    profile: Option<String>,
+    path: Vec<PathBuf>,
+    /// Hostname to probe. Repeat for several domains.
+    #[arg(long)]
+    domain: Vec<String>,
+    /// Skip all network probes.
+    #[arg(long)]
+    offline: bool,
     /// Output format.
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
     /// Write the report to a file instead of stdout.
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Exit with status 2 when a finding at or above this severity exists.
-    #[arg(long)]
-    fail_on: Option<String>,
-    /// Suppress the human-readable summary (JSON still prints).
+    /// Suppress human-readable status lines.
     #[arg(long)]
     quiet: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ScanTarget {
-    Host,
-    Repo,
-    Domain,
-    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -86,74 +75,92 @@ enum McpAction {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
-        Ok(code) => code,
+        // 0 = no High/Critical findings.
+        Ok(false) => ExitCode::SUCCESS,
+        // 1 = High or Critical findings present (CI gate).
+        Ok(true) => ExitCode::from(1),
+        // 2 = runtime/CLI error.
         Err(error) => {
             eprintln!("error: {error:#}");
-            ExitCode::from(1)
+            ExitCode::from(2)
         }
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode> {
+async fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Scan(args) => scan(args).await,
         Command::Checks => {
             print_checks();
-            Ok(ExitCode::SUCCESS)
+            Ok(false)
         }
         Command::Mcp { action } => match action {
             McpAction::Serve => {
                 sec_kit_mcp_server::serve_stdio().await?;
-                Ok(ExitCode::SUCCESS)
+                Ok(false)
             }
         },
     }
 }
 
-async fn scan(args: ScanArgs) -> Result<ExitCode> {
+async fn scan(args: ScanArgs) -> Result<bool> {
     let started = Instant::now();
-    let profile = resolve_profile(&args)?;
-    let fail_on = args
-        .fail_on
-        .as_deref()
-        .map(str::parse::<Severity>)
-        .transpose()
+    let profile = args
+        .profile
+        .parse::<Profile>()
         .map_err(|error| anyhow::anyhow!(error))?;
 
-    let mut report = ScanReport::new(profile, String::new());
-    let mut targets = Vec::new();
+    let config = ScanConfig {
+        profile,
+        target_paths: args.path.clone(),
+        target_domains: args.domain.clone(),
+        offline_only: args.offline,
+    };
 
-    if matches!(args.target, ScanTarget::Host | ScanTarget::All) {
+    let mut report = ScanReport::new(profile, String::new());
+    let mut targets: Vec<String> = Vec::new();
+    let host_only = config.target_paths.is_empty() && config.target_domains.is_empty();
+
+    if host_only {
         let adapter = current_host_adapter();
         let platform = adapter.platform();
-        let run = adapter.audit(profile);
-        merge(&mut report, run);
+        merge(&mut report, adapter.audit(profile));
         targets.push(format!("host:{platform}"));
     }
 
-    if matches!(args.target, ScanTarget::Repo | ScanTarget::All) {
-        let path = args
-            .path
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let run = audit_repo(&path, profile, &RepoAuditOptions::default());
-        merge(&mut report, run);
-        targets.push(format!("repo:{}", path.display()));
+    for path in &config.target_paths {
+        if !path.is_dir() {
+            anyhow::bail!("--path is not a directory: {}", path.display());
+        }
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", path.display()))?;
+        merge(
+            &mut report,
+            audit_repo(&root, profile, &RepoAuditOptions::default()),
+        );
+        let ai_findings = ai_stack::scan_ai_configs(std::slice::from_ref(&root), profile);
+        report.checks_run += 1;
+        report.findings.extend(ai_findings);
+        targets.push(format!("repo:{}", root.display()));
     }
 
-    if matches!(args.target, ScanTarget::Domain | ScanTarget::All) {
-        let domain = args
-            .domain
-            .as_deref()
-            .context("--domain is required for domain scans")?;
-        let run = audit_domain(domain, profile, &ProbeOptions::default()).await;
-        merge(&mut report, run);
-        targets.push(format!("domain:{domain}"));
+    if !config.target_domains.is_empty() {
+        if config.offline_only {
+            anyhow::bail!("--offline cannot be combined with --domain");
+        }
+        if !profile.allows_network_probes() {
+            anyhow::bail!("network probes require the starter profile or higher");
+        }
+        for domain in &config.target_domains {
+            merge(
+                &mut report,
+                audit_domain(domain, profile, &ProbeOptions::default()).await,
+            );
+            targets.push(format!("domain:{domain}"));
+        }
     }
 
-    if targets.is_empty() {
-        bail!("no scan target selected");
-    }
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report.sort();
@@ -175,25 +182,7 @@ async fn scan(args: ScanArgs) -> Result<ExitCode> {
         None => println!("{rendered}"),
     }
 
-    if let Some(threshold) = fail_on
-        && report.has_at_or_above(threshold)
-    {
-        return Ok(ExitCode::from(2));
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn resolve_profile(args: &ScanArgs) -> Result<Profile> {
-    if let Some(value) = &args.profile {
-        return value
-            .parse::<Profile>()
-            .map_err(|error| anyhow::anyhow!(error));
-    }
-    let default = match args.target {
-        ScanTarget::Host => Profile::Family,
-        ScanTarget::Repo | ScanTarget::Domain | ScanTarget::All => Profile::Starter,
-    };
-    Ok(default)
+    Ok(report.has_at_or_above(Severity::High))
 }
 
 fn merge(report: &mut ScanReport, run: AuditRun) {
@@ -226,20 +215,23 @@ fn render_text(report: &ScanReport) -> String {
         out.push_str(&format!(
             "\n[{:<8}] {}  {}\n",
             finding.severity.as_str().to_uppercase(),
-            finding.id,
+            finding.rule_id,
             finding.title
         ));
         if let Some(location) = &finding.location {
             out.push_str(&format!("  at: {location}\n"));
         }
-        if !finding.summary.is_empty() {
-            out.push_str(&format!("  {}\n", finding.summary));
+        if !finding.plain_summary.is_empty() {
+            out.push_str(&format!("  {}\n", finding.plain_summary));
         }
-        if let Some(evidence) = &finding.evidence {
-            out.push_str(&format!("  evidence: {evidence}\n"));
+        if !finding.technical_detail.is_empty() {
+            out.push_str(&format!("  evidence: {}\n", finding.technical_detail));
         }
-        if let Some(remediation) = &finding.remediation {
-            out.push_str(&format!("  fix: {remediation}\n"));
+        if !finding.remediation.is_empty() {
+            out.push_str(&format!("  fix: {}\n", finding.remediation));
+        }
+        if finding.auto_fixable {
+            out.push_str("  fixable: yes\n");
         }
     }
 
@@ -254,38 +246,37 @@ fn render_text(report: &ScanReport) -> String {
 }
 
 fn print_checks() {
-    println!("Read-only check catalog");
+    println!("Read-only check catalog (Spec 01 §4 taxonomy)");
     println!();
-    println!("Host (macOS/Linux/Windows):");
-    println!("  OS-*-FILEVAULT/LUKS/BITLOCKER  disk encryption");
-    println!("  OS-*-SIP/UAC/BOOT             platform integrity");
-    println!("  OS-*-FW                        host firewall and stealth mode");
-    println!("  OS-*-UPDATES                   automatic security updates");
-    println!("  OS-*-SSH/RDP/VNC               remote access services");
-    println!("  OS-*-LISTEN                    services bound to all interfaces");
-    println!("  OS-*-HOSTS/PERM                tampering and permissions");
-    println!();
-    println!("Network:");
-    println!("  PQ-TLS-001..006                PQ key exchange, TLS floor, certificate expiry");
-    println!("  WEB-HSTS/CSP/XCTO/FRAME        browser hardening headers");
-    println!("  WEB-HTTP/REFERRER/PERMISSIONS  transport and policy headers");
-    println!("  DNS-DNSSEC/CAA/SPF/DMARC/ECH   DNS and email authentication");
-    println!();
-    println!("Repository:");
-    for rule in sec_kit_repo_audit::rules::RULES {
-        println!(
-            "  {:<12} {:<10} {}",
-            rule.id,
-            rule.severity.as_str(),
-            rule.title
-        );
-    }
-    println!("  AUTH-001     critical   literal credential is hardcoded");
-    println!("  AI-CFG-001   low        malformed AI configuration");
     println!(
-        "  AI-MCP-001..007           MCP server execution, pinning, secrets, scope, transport"
+        "OS-       os hygiene          OS-001 disk encryption, OS-002 firewall, OS-003/004 integrity,"
     );
     println!(
-        "  AI-CLAUDE-001..005        Claude Code permission bypass, wildcards, hooks, secrets"
+        "                             OS-005 updates, OS-006 login, OS-007 remote access, OS-008 DoH"
     );
+    println!(
+        "PERSIST-  persistence         PERSIST-001 unsigned/temp startup, PERSIST-002 remote-access tool,"
+    );
+    println!(
+        "                             PERSIST-003 browser extension, PERSIST-004 hosts override"
+    );
+    println!(
+        "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener"
+    );
+    println!("SECRET-   secrets at rest     SECRET-001 plaintext key, SECRET-002 argv secret");
+    println!(
+        "PQ-       crypto & PQ         PQ-001 SSH KEX/ACLs, PQ-002 TLS hybrid, PQ-003 downgrade,"
+    );
+    println!(
+        "                             PQ-004 ECH, PQ-005/006 certificate expiry, PQ-007..010 weak crypto"
+    );
+    println!(
+        "EDGE-     edge & TLS          EDGE-001 HSTS, EDGE-002 CSP, EDGE-003 baseline headers, EDGE-004 redirect"
+    );
+    println!(
+        "DNS-      DNS security        DNS-001 DNSSEC, DNS-002 CAA, DNS-003 DMARC, DNS-004 SPF"
+    );
+    println!("MCP-      AI & MCP safety     MCP-001..009");
+    println!("CODE-     static code         CODE-001..010");
+    println!("FINOPS-   cost leaks          FINOPS-001..004");
 }

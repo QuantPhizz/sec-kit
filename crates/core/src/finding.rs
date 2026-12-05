@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::profile::Profile;
 use crate::redact::scrub;
 
 /// Ordered severity. Ordering is meaningful: `Critical` is the maximum.
@@ -77,133 +78,150 @@ impl FromStr for Severity {
     }
 }
 
-/// Finding taxonomy, kept stable for report crosswalks and filtering.
+/// Finding domain per Spec 01 §4 taxonomy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Category {
-    Cryptography,
-    Network,
-    OsHardening,
-    AiConfig,
-    Secrets,
-    AccessControl,
-    SupplyChain,
-    Sandbox,
-    FinOps,
+pub enum Domain {
+    OsHygiene,
+    Persistence,
+    SecretsAtRest,
+    CryptoAndPq,
+    EdgeAndTls,
+    AiAndMcp,
+    CodeSecurity,
+    FinOpsEfficiency,
 }
 
-impl Category {
-    pub const ALL: [Category; 9] = [
-        Category::Cryptography,
-        Category::Network,
-        Category::OsHardening,
-        Category::AiConfig,
-        Category::Secrets,
-        Category::AccessControl,
-        Category::SupplyChain,
-        Category::Sandbox,
-        Category::FinOps,
+impl Domain {
+    pub const ALL: [Domain; 8] = [
+        Domain::OsHygiene,
+        Domain::Persistence,
+        Domain::SecretsAtRest,
+        Domain::CryptoAndPq,
+        Domain::EdgeAndTls,
+        Domain::AiAndMcp,
+        Domain::CodeSecurity,
+        Domain::FinOpsEfficiency,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Category::Cryptography => "cryptography",
-            Category::Network => "network",
-            Category::OsHardening => "os-hardening",
-            Category::AiConfig => "ai-config",
-            Category::Secrets => "secrets",
-            Category::AccessControl => "access-control",
-            Category::SupplyChain => "supply-chain",
-            Category::Sandbox => "sandbox",
-            Category::FinOps => "finops",
+            Domain::OsHygiene => "os-hygiene",
+            Domain::Persistence => "persistence",
+            Domain::SecretsAtRest => "secrets-at-rest",
+            Domain::CryptoAndPq => "crypto-and-pq",
+            Domain::EdgeAndTls => "edge-and-tls",
+            Domain::AiAndMcp => "ai-and-mcp",
+            Domain::CodeSecurity => "code-security",
+            Domain::FinOpsEfficiency => "finops-efficiency",
         }
     }
 
+    /// Derive the domain from a `rule_id` prefix.
+    pub fn from_rule_id(rule_id: &str) -> Option<Self> {
+        let prefix = rule_id.split('-').next()?;
+        Some(match prefix {
+            "OS" | "NET" => Domain::OsHygiene,
+            "PERSIST" => Domain::Persistence,
+            "SECRET" => Domain::SecretsAtRest,
+            "PQ" => Domain::CryptoAndPq,
+            "EDGE" | "DNS" => Domain::EdgeAndTls,
+            "MCP" | "AI" => Domain::AiAndMcp,
+            "CODE" => Domain::CodeSecurity,
+            "FINOPS" => Domain::FinOpsEfficiency,
+            _ => return None,
+        })
+    }
+
     pub fn from_str_opt(value: &str) -> Option<Self> {
-        Category::ALL
+        Domain::ALL
             .into_iter()
-            .find(|category| category.as_str().eq_ignore_ascii_case(value.trim()))
+            .find(|domain| domain.as_str().eq_ignore_ascii_case(value.trim()))
     }
 }
 
-impl fmt::Display for Category {
+impl fmt::Display for Domain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// A single audit result. Free-text fields are untrusted until [`Finding::sanitized`]
-/// has been applied; no serialization path may bypass that call.
+/// A single audit result.
+///
+/// Free-text fields are untrusted until [`Finding::sanitized`] has been applied;
+/// no serialization path may bypass that call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// Stable rule identifier, e.g. `PQ-TLS-001`.
-    pub id: String,
-    pub title: String,
+    /// Deterministic namespace ID (`OS-001`, `PQ-002`, `MCP-001`, ...).
+    pub rule_id: String,
+    /// Minimum tier required to surface this finding.
+    pub min_profile: Profile,
     pub severity: Severity,
-    pub category: Category,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remediation: Option<String>,
-    /// Host, file path, or configuration key this finding applies to.
+    pub domain: Domain,
+    pub title: String,
+    /// Non-technical explanation of risk (Family Shield / AI Starter).
+    pub plain_summary: String,
+    /// Scrubbed technical evidence (Pro CLI / MCP / Agency).
+    #[serde(default)]
+    pub technical_detail: String,
+    /// Scrubbed file path, domain, or service identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Actionable fix guidance.
+    #[serde(default)]
+    pub remediation: String,
+    /// True when `crates/remediate` can generate a safe patch.
+    #[serde(default)]
+    pub auto_fixable: bool,
+    /// Crosswalk tags (`OWASP-AGENTIC-*`, `NIST-PQC-203`, `SOC2-CC6.*`, `FINOPS-*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub references: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    /// True when the sanitizer changed at least one field.
-    #[serde(default, skip_serializing_if = "is_false")]
+    pub compliance_tags: Vec<String>,
+    /// Sanitizer telemetry; never serialized.
+    #[serde(skip)]
     pub redacted: bool,
-    /// Number of redactions applied, useful for audit telemetry.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Number of redactions applied; never serialized.
+    #[serde(skip)]
     pub redactions: u32,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn is_zero(value: &u32) -> bool {
-    *value == 0
 }
 
 impl Finding {
     pub fn new(
-        id: impl Into<String>,
+        rule_id: impl Into<String>,
         title: impl Into<String>,
         severity: Severity,
-        category: Category,
+        domain: Domain,
     ) -> Self {
         Self {
-            id: id.into(),
-            title: title.into(),
+            rule_id: rule_id.into(),
+            min_profile: Profile::Family,
             severity,
-            category,
-            summary: String::new(),
-            evidence: None,
-            remediation: None,
+            domain,
+            title: title.into(),
+            plain_summary: String::new(),
+            technical_detail: String::new(),
             location: None,
-            references: Vec::new(),
-            tags: Vec::new(),
+            remediation: String::new(),
+            auto_fixable: false,
+            compliance_tags: Vec::new(),
             redacted: false,
             redactions: 0,
         }
     }
 
-    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
-        self.summary = summary.into();
+    /// Build a finding whose domain is derived from the rule ID prefix.
+    pub fn named(rule_id: impl Into<String>, title: impl Into<String>, severity: Severity) -> Self {
+        let rule_id = rule_id.into();
+        let domain = Domain::from_rule_id(&rule_id).unwrap_or(Domain::OsHygiene);
+        Self::new(rule_id, title, severity, domain)
+    }
+
+    pub fn with_plain_summary(mut self, plain_summary: impl Into<String>) -> Self {
+        self.plain_summary = plain_summary.into();
         self
     }
 
-    pub fn with_evidence(mut self, evidence: impl Into<String>) -> Self {
-        self.evidence = Some(evidence.into());
-        self
-    }
-
-    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
-        self.remediation = Some(remediation.into());
+    pub fn with_technical_detail(mut self, technical_detail: impl Into<String>) -> Self {
+        self.technical_detail = technical_detail.into();
         self
     }
 
@@ -212,13 +230,32 @@ impl Finding {
         self
     }
 
-    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
-        self.tags.push(tag.into());
+    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
+        self.remediation = remediation.into();
         self
     }
 
-    pub fn with_reference(mut self, reference: impl Into<String>) -> Self {
-        self.references.push(reference.into());
+    pub fn with_min_profile(mut self, min_profile: Profile) -> Self {
+        self.min_profile = min_profile;
+        self
+    }
+
+    pub fn auto_fixable(mut self) -> Self {
+        self.auto_fixable = true;
+        self
+    }
+
+    pub fn with_compliance_tag(mut self, tag: impl Into<String>) -> Self {
+        self.compliance_tags.push(tag.into());
+        self
+    }
+
+    pub fn with_compliance_tags(
+        mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.compliance_tags
+            .extend(tags.into_iter().map(Into::into));
         self
     }
 
@@ -228,35 +265,27 @@ impl Finding {
         let mut redactions = 0u32;
 
         let title = scrub(&self.title);
-        redactions += redactions_of(&title);
+        redactions += count_of(&title);
         clean.title = title.text;
 
-        let summary = scrub(&self.summary);
-        redactions += redactions_of(&summary);
-        clean.summary = summary.text;
+        let plain_summary = scrub(&self.plain_summary);
+        redactions += count_of(&plain_summary);
+        clean.plain_summary = plain_summary.text;
 
-        if let Some(evidence) = &self.evidence {
-            let scrubbed = scrub(evidence);
-            redactions += redactions_of(&scrubbed);
-            clean.evidence = Some(scrubbed.text);
-        }
-        if let Some(remediation) = &self.remediation {
-            let scrubbed = scrub(remediation);
-            redactions += redactions_of(&scrubbed);
-            clean.remediation = Some(scrubbed.text);
-        }
+        let technical_detail = scrub(&self.technical_detail);
+        redactions += count_of(&technical_detail);
+        clean.technical_detail = technical_detail.text;
+
         if let Some(location) = &self.location {
             let scrubbed = scrub(location);
-            redactions += redactions_of(&scrubbed);
+            redactions += count_of(&scrubbed);
             clean.location = Some(scrubbed.text);
         }
 
-        clean.references = self
-            .references
-            .iter()
-            .map(|reference| scrub(reference).text)
-            .collect();
-        clean.tags = self.tags.clone();
+        let remediation = scrub(&self.remediation);
+        redactions += count_of(&remediation);
+        clean.remediation = remediation.text;
+
         clean.redactions = self.redactions.saturating_add(redactions);
         clean.redacted = self.redacted || redactions > 0;
         clean
@@ -267,7 +296,7 @@ impl Finding {
     }
 }
 
-fn redactions_of(redaction: &crate::redact::Redaction) -> u32 {
+fn count_of(redaction: &crate::redact::Redaction) -> u32 {
     u32::try_from(redaction.redactions).unwrap_or(u32::MAX)
 }
 
@@ -276,35 +305,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitizer_scrubs_evidence_and_marks_finding() {
-        let finding = Finding::new(
-            "SECRET-001",
-            "Hardcoded credential",
-            Severity::High,
-            Category::Secrets,
-        )
-        .with_evidence("api_key = sk-proj-abcdefghijklmnopqrstuvwxyz123456")
-        .with_location("/Users/alice/app/.env");
+    fn sanitizer_scrubs_detail_and_location() {
+        let finding = Finding::named("SECRET-001", "Hardcoded credential", Severity::High)
+            .with_technical_detail("api_key = sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+            .with_location("/Users/alice/app/.env");
 
         let clean = finding.sanitized();
         assert!(clean.redacted);
-        assert!(clean.redactions >= 1);
-        assert!(!clean.evidence.unwrap().contains("sk-proj-"));
+        assert!(!clean.technical_detail.contains("sk-proj-"));
         assert!(!clean.location.unwrap().contains("alice"));
     }
 
     #[test]
     fn sanitizer_is_noop_for_clean_findings() {
-        let finding = Finding::new(
-            "WEB-HSTS-001",
-            "HSTS missing",
-            Severity::Medium,
-            Category::Network,
-        )
-        .with_summary("Strict-Transport-Security header was not returned.");
+        let finding = Finding::named("EDGE-001", "HSTS missing", Severity::Medium)
+            .with_plain_summary("Strict-Transport-Security was not returned.");
         let clean = finding.sanitized();
         assert!(!clean.redacted);
         assert_eq!(clean.redactions, 0);
+    }
+
+    #[test]
+    fn domain_is_derived_from_rule_prefix() {
+        assert_eq!(Domain::from_rule_id("OS-001"), Some(Domain::OsHygiene));
+        assert_eq!(
+            Domain::from_rule_id("PERSIST-002"),
+            Some(Domain::Persistence)
+        );
+        assert_eq!(
+            Domain::from_rule_id("SECRET-001"),
+            Some(Domain::SecretsAtRest)
+        );
+        assert_eq!(Domain::from_rule_id("PQ-002"), Some(Domain::CryptoAndPq));
+        assert_eq!(Domain::from_rule_id("EDGE-003"), Some(Domain::EdgeAndTls));
+        assert_eq!(Domain::from_rule_id("DNS-001"), Some(Domain::EdgeAndTls));
+        assert_eq!(Domain::from_rule_id("MCP-001"), Some(Domain::AiAndMcp));
+        assert_eq!(Domain::from_rule_id("CODE-001"), Some(Domain::CodeSecurity));
+        assert_eq!(
+            Domain::from_rule_id("FINOPS-001"),
+            Some(Domain::FinOpsEfficiency)
+        );
+        assert_eq!(Domain::from_rule_id("NET-001"), Some(Domain::OsHygiene));
+        assert_eq!(Domain::from_rule_id("UNKNOWN-1"), None);
     }
 
     #[test]
@@ -326,9 +368,37 @@ mod tests {
     }
 
     #[test]
-    fn category_round_trips() {
-        for category in Category::ALL {
-            assert_eq!(Category::from_str_opt(category.as_str()), Some(category));
+    fn domain_round_trips() {
+        for domain in Domain::ALL {
+            assert_eq!(Domain::from_str_opt(domain.as_str()), Some(domain));
         }
+    }
+
+    #[test]
+    fn schema_matches_spec_fields() {
+        let finding = Finding::named("OS-001", "Disk encryption disabled", Severity::Critical)
+            .with_plain_summary("Your disk is not encrypted.")
+            .with_technical_detail("fdesetup: FileVault is Off")
+            .with_location("startup disk")
+            .with_remediation("Enable FileVault.")
+            .auto_fixable()
+            .with_compliance_tag("SOC2-CC6.1");
+        let value = serde_json::to_value(&finding).unwrap();
+        for field in [
+            "rule_id",
+            "min_profile",
+            "severity",
+            "domain",
+            "title",
+            "plain_summary",
+            "technical_detail",
+            "location",
+            "remediation",
+            "auto_fixable",
+            "compliance_tags",
+        ] {
+            assert!(value.get(field).is_some(), "missing spec field {field}");
+        }
+        assert!(value.get("redacted").is_none());
     }
 }

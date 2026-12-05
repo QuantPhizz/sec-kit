@@ -60,6 +60,11 @@ const SENSITIVE_KEYS: &[&str] = &[
     "aws_secret_access_key",
 ];
 
+/// Spec 02 §3.3 name for the central redaction boundary.
+pub fn scrub_sensitive(input: &str) -> Redaction {
+    scrub(input)
+}
+
 /// Scrub credentials, private keys, emails, home-directory usernames and IPs.
 pub fn scrub(input: &str) -> Redaction {
     if input.is_empty() {

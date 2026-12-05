@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
-use sec_kit_core::{Category, Finding, Severity};
+use sec_kit_core::{Domain, Finding, Severity};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -173,58 +173,58 @@ pub fn findings(observation: &TlsObservation) -> Vec<Finding> {
     if !observation.tls13_supported {
         findings.push(
             Finding::new(
-                "PQ-TLS-004",
+                "PQ-002",
                 "TLS 1.3 is not supported",
                 Severity::High,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary(
+            .with_plain_summary(
                 "The endpoint could not negotiate TLS 1.3, so hybrid post-quantum key exchange is unavailable.",
             )
-            .with_evidence(format!(
+            .with_technical_detail(format!(
                 "negotiated={} cipher={}",
                 observation.version.as_deref().unwrap_or("unknown"),
                 observation.cipher.as_deref().unwrap_or("unknown")
             ))
             .with_remediation("Enable TLS 1.3 on the listener and keep TLS 1.2 only for legacy clients with a planned retirement date.")
-            .with_tag("pq-readiness")
-            .with_reference("NIST IR 8547"),
+            .with_compliance_tag("pq-readiness")
+            .with_compliance_tag("NIST IR 8547"),
         );
     } else if !observation.post_quantum {
         findings.push(
             Finding::new(
-                "PQ-TLS-001",
+                "PQ-002",
                 "No post-quantum hybrid key exchange negotiated",
                 Severity::High,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary(
+            .with_plain_summary(
                 "The endpoint negotiated a classical key exchange. Recorded traffic can be decrypted by a future cryptographically relevant quantum computer (harvest-now, decrypt-later).",
             )
-            .with_evidence(format!("negotiated key exchange: {negotiated}"))
+            .with_technical_detail(format!("negotiated key exchange: {negotiated}"))
             .with_remediation(
                 "Enable the X25519MLKEM768 hybrid group on the TLS terminator and upgrade clients to a PQ-capable stack.",
             )
-            .with_tag("pq-readiness")
-            .with_reference("NIST IR 8547")
-            .with_reference("RFC 9370"),
+            .with_compliance_tag("pq-readiness")
+            .with_compliance_tag("NIST IR 8547")
+            .with_compliance_tag("RFC 9370"),
         );
     }
 
     if observation.tls12_accepted && observation.tls13_supported {
         findings.push(
             Finding::new(
-                "PQ-TLS-002",
+                "PQ-003",
                 "TLS 1.2 is still accepted",
                 Severity::Medium,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary(
+            .with_plain_summary(
                 "The endpoint accepts TLS 1.2, widening downgrade exposure and preventing PQ-only policy enforcement.",
             )
-            .with_evidence("a TLS 1.2-only handshake succeeded")
+            .with_technical_detail("a TLS 1.2-only handshake succeeded")
             .with_remediation("Disable TLS 1.2 after confirming client inventory, or enforce TLS 1.3 at the edge.")
-            .with_tag("protocol-floor"),
+            .with_compliance_tag("protocol-floor"),
         );
     }
 
@@ -232,13 +232,13 @@ pub fn findings(observation: &TlsObservation) -> Vec<Finding> {
         if days < 0 {
             findings.push(
                 Finding::new(
-                    "PQ-TLS-005",
+                    "PQ-005",
                     "TLS certificate has expired",
                     Severity::Critical,
-                    Category::Cryptography,
+                    Domain::CryptoAndPq,
                 )
-                .with_summary("The leaf certificate is past its notAfter timestamp.")
-                .with_evidence(format!("expired {} day(s) ago", days.abs()))
+                .with_plain_summary("The leaf certificate is past its notAfter timestamp.")
+                .with_technical_detail(format!("expired {} day(s) ago", days.abs()))
                 .with_remediation(
                     "Renew and deploy the certificate, then verify automated renewal.",
                 ),
@@ -246,13 +246,13 @@ pub fn findings(observation: &TlsObservation) -> Vec<Finding> {
         } else if days < 21 {
             findings.push(
                 Finding::new(
-                    "PQ-TLS-006",
+                    "PQ-006",
                     "TLS certificate expires soon",
                     Severity::Medium,
-                    Category::Cryptography,
+                    Domain::CryptoAndPq,
                 )
-                .with_summary("The leaf certificate expires within 21 days.")
-                .with_evidence(format!("{days} day(s) remaining"))
+                .with_plain_summary("The leaf certificate expires within 21 days.")
+                .with_technical_detail(format!("{days} day(s) remaining"))
                 .with_remediation(
                     "Confirm automated renewal and deploy the replacement certificate.",
                 ),
@@ -279,7 +279,7 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.id == "PQ-TLS-001" && f.severity == Severity::High)
+                .any(|f| f.rule_id == "PQ-002" && f.severity == Severity::High)
         );
     }
 
@@ -304,7 +304,7 @@ mod tests {
             ..TlsObservation::default()
         };
         let findings = findings(&observation);
-        assert!(findings.iter().any(|f| f.id == "PQ-TLS-002"));
-        assert!(findings.iter().any(|f| f.id == "PQ-TLS-006"));
+        assert!(findings.iter().any(|f| f.rule_id == "PQ-003"));
+        assert!(findings.iter().any(|f| f.rule_id == "PQ-006"));
     }
 }

@@ -5,10 +5,15 @@
 
 use std::collections::BTreeMap;
 
-use sec_kit_core::{AuditRun, Category, Finding, Profile, Severity};
+use sec_kit_core::{AuditRun, Domain, Finding, Profile, Severity};
 
 use crate::OsAdapter;
+use crate::audit;
 use crate::command::{self, CommandOutput};
+use crate::host::{
+    self, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry, SignatureState,
+    SshHygiene,
+};
 
 const FDESETUP: &str = "/usr/bin/fdesetup";
 const CSRUTIL: &str = "/usr/bin/csrutil";
@@ -18,6 +23,8 @@ const DEFAULTS: &str = "/usr/bin/defaults";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const LSOF: &str = "/usr/sbin/lsof";
 const SW_VERS: &str = "/usr/bin/sw_vers";
+const CODESIGN: &str = "/usr/bin/codesign";
+const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 
 /// Oldest macOS major release treated as supported by this baseline.
 const MIN_SUPPORTED_MACOS_MAJOR: u32 = 13;
@@ -29,12 +36,140 @@ impl OsAdapter for MacOsAdapter {
         "macos"
     }
 
+    fn disk_encryption(&self) -> DiskEncryptionStatus {
+        let output = command::run(FDESETUP, &["status"]);
+        match parse_filevault(&output.combined()) {
+            Some(true) => DiskEncryptionStatus::Encrypted {
+                mechanism: "FileVault".to_owned(),
+            },
+            Some(false) => DiskEncryptionStatus::Unencrypted,
+            None => DiskEncryptionStatus::Unknown("fdesetup status unavailable".to_owned()),
+        }
+    }
+
+    fn firewall_status(&self) -> Option<FirewallStatus> {
+        let global = command::run(SOCKETFILTERFW, &["--getglobalstate"]);
+        let enabled = parse_firewall_global(&global.combined())?;
+        Some(FirewallStatus {
+            enabled,
+            stealth: parse_stealth_mode(
+                &command::run(SOCKETFILTERFW, &["--getstealthmode"]).combined(),
+            ),
+            block_all: parse_block_all(
+                &command::run(SOCKETFILTERFW, &["--getblockall"]).combined(),
+            ),
+            frontend: "socketfilterfw".to_owned(),
+        })
+    }
+
+    fn list_persistence(&self) -> Vec<PersistenceEntry> {
+        let mut directories = vec![
+            std::path::PathBuf::from("/Library/LaunchDaemons"),
+            std::path::PathBuf::from("/Library/LaunchAgents"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            directories.push(std::path::Path::new(&home).join("Library/LaunchAgents"));
+        }
+        let mut entries = host::discover_launchd(&directories);
+        for entry in &mut entries {
+            entry.signature = signature_of(&entry.program);
+        }
+        entries
+    }
+
+    fn list_listening_ports(&self) -> Vec<ListeningPort> {
+        let output = command::run(LSOF, &["-nP", "-iTCP", "-sTCP:LISTEN"]);
+        audit::listeners_from_lsof(&output.stdout)
+    }
+
+    fn inspect_ssh_hygiene(&self) -> SshHygiene {
+        match std::env::var_os("HOME") {
+            Some(home) => host::inspect_ssh(std::path::Path::new(&home)),
+            None => SshHygiene::default(),
+        }
+    }
+
+    fn active_remote_access_services(&self) -> Vec<String> {
+        let mut active = Vec::new();
+        for (label, unit) in [
+            ("AnyDesk", "com.anydesk.anydesk"),
+            ("TeamViewer", "com.teamviewer.teamviewer_service"),
+            ("RustDesk", "com.carriez.rustdesk"),
+            ("ScreenConnect", "connectwisecontrol"),
+        ] {
+            let output = command::run(LAUNCHCTL, &["print", unit]);
+            if output.success {
+                active.push(format!("{label} ({unit})"));
+            }
+        }
+        active
+    }
+
+    fn encrypted_dns(&self) -> Option<bool> {
+        // macOS exposes DoH per network service; enumerate configured services.
+        let output = command::run(NETWORKSETUP, &["-listallnetworkservices"]);
+        if !output.success {
+            return None;
+        }
+        let mut any = false;
+        let mut saw_service = false;
+        for service in output
+            .stdout
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("An asterisk"))
+        {
+            saw_service = true;
+            let doh = command::run(NETWORKSETUP, &["-getdnsservers", service]);
+            if doh.combined().to_ascii_lowercase().contains("https://") {
+                any = true;
+            }
+        }
+        saw_service.then_some(any)
+    }
+
     fn audit(&self, _profile: Profile) -> AuditRun {
-        audit_host()
+        audit_host(self)
     }
 }
 
-pub fn audit_host() -> AuditRun {
+/// Evaluate a code signature with `codesign --verify`.
+///
+/// Nested helpers inside an `.app` bundle are covered by the bundle's signature,
+/// so a direct verification failure falls back to the enclosing bundle.
+fn signature_of(program: &str) -> SignatureState {
+    let path = std::path::Path::new(program);
+    if program.is_empty() || !path.is_file() {
+        return SignatureState::Unknown;
+    }
+    if verifies(program) {
+        return SignatureState::Valid;
+    }
+    if let Some(bundle) = enclosing_bundle(path)
+        && verifies(&bundle)
+    {
+        return SignatureState::Valid;
+    }
+    SignatureState::Unsigned
+}
+
+fn verifies(target: &str) -> bool {
+    command::run(CODESIGN, &["--verify", target]).success
+}
+
+/// Walk up to the nearest `.app` bundle containing `path`.
+fn enclosing_bundle(path: &std::path::Path) -> Option<String> {
+    path.ancestors()
+        .find(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|extension| extension == "app")
+        })
+        .map(|bundle| bundle.display().to_string())
+}
+
+pub fn audit_host(adapter: &MacOsAdapter) -> AuditRun {
     let mut run = AuditRun::new();
     check_filevault(&mut run);
     check_sip(&mut run);
@@ -47,6 +182,21 @@ pub fn audit_host() -> AuditRun {
     check_screen_sharing(&mut run);
     check_listeners(&mut run);
     check_os_version(&mut run);
+
+    // Family Shield: persistence, remote access, extensions, ports, SSH, DNS.
+    let persistence = adapter.list_persistence();
+    let listeners = adapter.list_listening_ports();
+    let ssh = adapter.inspect_ssh_hygiene();
+    run.findings.extend(host::shield_findings(
+        &persistence,
+        &adapter.active_remote_access_services(),
+        &adapter.list_browser_extensions(),
+        &listeners,
+        &ssh,
+        adapter.encrypted_dns(),
+        &host::hosts_overrides_at(std::path::Path::new("/etc/hosts")),
+    ));
+    run.checks_run += 1;
     run
 }
 
@@ -60,16 +210,16 @@ fn check_filevault(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-MAC-FILEVAULT-001",
+            "OS-001",
             "FileVault disk encryption is disabled",
             Severity::Critical,
-            Category::Cryptography,
+            Domain::CryptoAndPq,
         )
-        .with_summary("The startup disk is not encrypted, so physical access exposes all local data.")
-        .with_evidence("fdesetup status reports FileVault is Off")
+        .with_plain_summary("The startup disk is not encrypted, so physical access exposes all local data.")
+        .with_technical_detail("fdesetup status reports FileVault is Off")
         .with_remediation("Enable FileVault in System Settings > Privacy & Security > FileVault and escrow the recovery key.")
         .with_location("startup disk")
-        .with_tag("at-rest"),
+        .with_compliance_tag("at-rest"),
     );
 }
 
@@ -83,15 +233,15 @@ fn check_sip(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-MAC-SIP-001",
+            "OS-003",
             "System Integrity Protection is disabled",
             Severity::High,
-            Category::OsHardening,
+            Domain::OsHygiene,
         )
-        .with_summary("SIP protects system binaries and configuration from modification by privileged processes.")
-        .with_evidence("csrutil status reports disabled")
+        .with_plain_summary("SIP protects system binaries and configuration from modification by privileged processes.")
+        .with_technical_detail("csrutil status reports disabled")
         .with_remediation("Boot into Recovery, run `csrutil enable`, and reboot.")
-        .with_tag("platform-integrity"),
+        .with_compliance_tag("platform-integrity"),
     );
 }
 
@@ -100,15 +250,15 @@ fn check_firewall(run: &mut AuditRun) {
     if let Some(false) = from_output(run, &global, parse_firewall_global) {
         run.findings.push(
             Finding::new(
-                "OS-MAC-FW-001",
+                "OS-002",
                 "Application firewall is disabled",
                 Severity::High,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("Inbound connections are not filtered by the application firewall.")
-            .with_evidence("socketfilterfw reports the firewall is disabled")
+            .with_plain_summary("Inbound connections are not filtered by the application firewall.")
+            .with_technical_detail("socketfilterfw reports the firewall is disabled")
             .with_remediation("Enable the firewall in System Settings > Network > Firewall.")
-            .with_tag("ingress"),
+            .with_compliance_tag("ingress"),
         );
     }
 
@@ -118,14 +268,14 @@ fn check_firewall(run: &mut AuditRun) {
     {
         run.findings.push(
             Finding::new(
-                "OS-MAC-FW-002",
+                "OS-002",
                 "Firewall stealth mode is disabled",
                 Severity::Low,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary("The host answers probe traffic instead of silently dropping it.")
+            .with_plain_summary("The host answers probe traffic instead of silently dropping it.")
             .with_remediation("Enable stealth mode in the firewall options.")
-            .with_tag("ingress"),
+            .with_compliance_tag("ingress"),
         );
     }
 
@@ -135,18 +285,18 @@ fn check_firewall(run: &mut AuditRun) {
     {
         run.findings.push(
             Finding::new(
-                "OS-MAC-FW-003",
+                "OS-002",
                 "Firewall does not block all non-essential inbound traffic",
                 Severity::Low,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Block-all mode is off, so signed Apple services may accept inbound connections.",
             )
             .with_remediation(
                 "Enable block-all mode unless a specific inbound service is required.",
             )
-            .with_tag("ingress"),
+            .with_compliance_tag("ingress"),
         );
     }
 }
@@ -161,15 +311,17 @@ fn check_gatekeeper(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-MAC-GATEKEEPER-001",
+            "OS-004",
             "Gatekeeper assessments are disabled",
             Severity::Medium,
-            Category::OsHardening,
+            Domain::OsHygiene,
         )
-        .with_summary("Unsigned or unnotarised applications can launch without an assessment.")
-        .with_evidence("spctl --status reports assessments disabled")
+        .with_plain_summary(
+            "Unsigned or unnotarised applications can launch without an assessment.",
+        )
+        .with_technical_detail("spctl --status reports assessments disabled")
         .with_remediation("Re-enable Gatekeeper with `spctl --master-enable` (requires admin).")
-        .with_tag("platform-integrity"),
+        .with_compliance_tag("platform-integrity"),
     );
 }
 
@@ -188,44 +340,44 @@ fn check_automatic_updates(run: &mut AuditRun) {
     if parse_defaults_bool(&text, "AutomaticCheckEnabled") == Some(false) {
         run.findings.push(
             Finding::new(
-                "OS-MAC-UPDATES-001",
+                "OS-005",
                 "Automatic update checks are disabled",
                 Severity::Medium,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary("The host does not check for security updates automatically.")
+            .with_plain_summary("The host does not check for security updates automatically.")
             .with_remediation(
                 "Enable automatic update checks in System Settings > General > Software Update.",
             )
-            .with_tag("patching"),
+            .with_compliance_tag("patching"),
         );
     }
     if parse_defaults_bool(&text, "CriticalUpdateInstall") == Some(false) {
         run.findings.push(
             Finding::new(
-                "OS-MAC-UPDATES-002",
+                "OS-005",
                 "Critical security updates are not installed automatically",
                 Severity::High,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Critical fixes wait for manual installation, extending exposure windows.",
             )
             .with_remediation("Enable automatic security responses and critical updates.")
-            .with_tag("patching"),
+            .with_compliance_tag("patching"),
         );
     }
     if parse_defaults_bool(&text, "AutomaticDownload") == Some(false) {
         run.findings.push(
             Finding::new(
-                "OS-MAC-UPDATES-003",
+                "OS-005",
                 "Automatic update downloads are disabled",
                 Severity::Low,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary("Updates are not pre-staged, delaying installation.")
+            .with_plain_summary("Updates are not pre-staged, delaying installation.")
             .with_remediation("Enable automatic downloads for updates.")
-            .with_tag("patching"),
+            .with_compliance_tag("patching"),
         );
     }
 }
@@ -251,15 +403,15 @@ fn check_auto_login(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-MAC-LOGIN-001",
+            "OS-006",
             "Automatic login is enabled",
             Severity::High,
-            Category::AccessControl,
+            Domain::OsHygiene,
         )
-        .with_summary("The host signs a user in without a password after boot, defeating disk encryption pre-boot protection.")
-        .with_evidence("autoLoginUser is configured")
+        .with_plain_summary("The host signs a user in without a password after boot, defeating disk encryption pre-boot protection.")
+        .with_technical_detail("autoLoginUser is configured")
         .with_remediation("Disable automatic login in System Settings > Users & Groups.")
-        .with_tag("authentication"),
+        .with_compliance_tag("authentication"),
     );
 }
 
@@ -280,14 +432,14 @@ fn check_guest_account(run: &mut AuditRun) {
     if parse_scalar_bool(output.stdout.trim()) == Some(true) {
         run.findings.push(
             Finding::new(
-                "OS-MAC-GUEST-001",
+                "OS-006",
                 "Guest account is enabled",
                 Severity::Medium,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("A passwordless guest session is available at the login window.")
+            .with_plain_summary("A passwordless guest session is available at the login window.")
             .with_remediation("Disable the guest account in System Settings > Users & Groups.")
-            .with_tag("authentication"),
+            .with_compliance_tag("authentication"),
         );
     }
 }
@@ -302,15 +454,15 @@ fn check_remote_login(run: &mut AuditRun) {
     if output.success {
         run.findings.push(
             Finding::new(
-                "OS-MAC-SSH-001",
+                "OS-007",
                 "Remote Login (SSH) is enabled",
                 Severity::High,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("The SSH daemon is loaded and accepts remote sessions.")
-            .with_evidence("launchd service com.openssh.sshd is active")
+            .with_plain_summary("The SSH daemon is loaded and accepts remote sessions.")
+            .with_technical_detail("launchd service com.openssh.sshd is active")
             .with_remediation("Disable Remote Login in System Settings > General > Sharing.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
 }
@@ -325,15 +477,15 @@ fn check_screen_sharing(run: &mut AuditRun) {
     if output.success {
         run.findings.push(
             Finding::new(
-                "OS-MAC-VNC-001",
+                "OS-007",
                 "Screen Sharing is enabled",
                 Severity::Medium,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("A remote screen-sharing service is listening on this host.")
-            .with_evidence("launchd service com.apple.screensharing is active")
+            .with_plain_summary("A remote screen-sharing service is listening on this host.")
+            .with_technical_detail("launchd service com.apple.screensharing is active")
             .with_remediation("Disable Screen Sharing in System Settings > General > Sharing.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
 }
@@ -360,21 +512,21 @@ fn check_listeners(run: &mut AuditRun) {
         };
         run.findings.push(
             Finding::new(
-                "OS-MAC-LISTEN-001",
+                "NET-002",
                 "Service is listening on all network interfaces",
                 severity,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary(
+            .with_plain_summary(
                 "A local service accepts connections from adjacent networks, not just loopback.",
             )
-            .with_evidence(format!(
+            .with_technical_detail(format!(
                 "{} listening on *:{}",
                 listener.process, listener.port
             ))
             .with_location(format!("0.0.0.0:{}", listener.port)) // sec-kit:ignore
             .with_remediation("Bind the service to 127.0.0.1 or restrict it with the firewall.")
-            .with_tag("exposure"),
+            .with_compliance_tag("exposure"),
         );
     }
 }
@@ -387,17 +539,17 @@ fn check_os_version(run: &mut AuditRun) {
     if major < MIN_SUPPORTED_MACOS_MAJOR {
         run.findings.push(
             Finding::new(
-                "OS-MAC-EOL-001",
+                "OS-009",
                 "macOS release is outside the supported baseline",
                 Severity::High,
-                Category::OsHardening,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "The host runs a macOS major release that no longer receives security updates.",
             )
-            .with_evidence(format!("macOS {major}.{minor}.{patch}"))
+            .with_technical_detail(format!("macOS {major}.{minor}.{patch}"))
             .with_remediation("Upgrade to a supported macOS release.")
-            .with_tag("patching"),
+            .with_compliance_tag("patching"),
         );
     }
 }

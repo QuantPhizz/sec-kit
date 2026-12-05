@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use sec_kit_core::{AuditRun, Category, Finding, Profile, Severity};
+use sec_kit_core::{AuditRun, Domain, Finding, Profile, Severity};
 use serde_json::Value;
 
 use crate::OsAdapter;
 use crate::command;
+use crate::host::{
+    self, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry, SshHygiene,
+};
 
 const UFW_CANDIDATES: &[&str] = &["/usr/sbin/ufw", "/usr/bin/ufw"];
 const FIREWALLD_CANDIDATES: &[&str] = &["/usr/bin/firewall-cmd", "/usr/sbin/firewall-cmd"];
@@ -31,12 +34,182 @@ impl OsAdapter for LinuxAdapter {
         "linux"
     }
 
+    fn disk_encryption(&self) -> DiskEncryptionStatus {
+        let Some(lsblk) = first_existing(LSBLK_CANDIDATES) else {
+            return DiskEncryptionStatus::Unknown("lsblk unavailable".to_owned());
+        };
+        let output = command::run(lsblk, &["-J", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT"]);
+        if !output.success {
+            return DiskEncryptionStatus::Unknown("lsblk failed".to_owned());
+        }
+        if parse_lsblk_has_crypt(&output.stdout) {
+            DiskEncryptionStatus::Encrypted {
+                mechanism: "LUKS/dm-crypt".to_owned(),
+            }
+        } else {
+            DiskEncryptionStatus::Unencrypted
+        }
+    }
+
+    fn firewall_status(&self) -> Option<FirewallStatus> {
+        if let Some(ufw) = first_existing(UFW_CANDIDATES)
+            && let Some(enabled) = parse_ufw_status(&command::run(ufw, &["status"]).combined())
+        {
+            return Some(FirewallStatus {
+                enabled,
+                stealth: None,
+                block_all: None,
+                frontend: "ufw".to_owned(),
+            });
+        }
+        if let Some(firewalld) = first_existing(FIREWALLD_CANDIDATES) {
+            let enabled = command::run(firewalld, &["--state"])
+                .combined()
+                .trim()
+                .eq_ignore_ascii_case("running");
+            return Some(FirewallStatus {
+                enabled,
+                stealth: None,
+                block_all: None,
+                frontend: "firewalld".to_owned(),
+            });
+        }
+        if let Some(nft) = first_existing(NFT_CANDIDATES) {
+            let output = command::run(nft, &["list", "ruleset"]);
+            if output.success {
+                return Some(FirewallStatus {
+                    enabled: !parse_nft_ruleset(&output.stdout),
+                    stealth: None,
+                    block_all: None,
+                    frontend: "nftables".to_owned(),
+                });
+            }
+        }
+        None
+    }
+
+    fn list_persistence(&self) -> Vec<PersistenceEntry> {
+        let mut directories = vec![
+            std::path::PathBuf::from("/etc/systemd/system"),
+            std::path::PathBuf::from("/usr/lib/systemd/system"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            directories.push(std::path::Path::new(&home).join(".config/systemd/user"));
+        }
+        let mut entries = host::discover_systemd(&directories);
+        if let Some(home) = std::env::var_os("HOME") {
+            entries.extend(host::discover_autostart(
+                &std::path::Path::new(&home).join(".config/autostart"),
+            ));
+        }
+        entries.extend(discover_cron());
+        entries
+    }
+
+    fn list_listening_ports(&self) -> Vec<ListeningPort> {
+        let mut ports = Vec::new();
+        for (path, ipv6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+            if let Some(text) = command::read_text(path, 4_194_304) {
+                ports.extend(parse_proc_net_tcp(&text, ipv6).into_iter().map(|listener| {
+                    ListeningPort {
+                        address: listener.address,
+                        port: listener.port,
+                        process: String::new(),
+                    }
+                }));
+            }
+        }
+        ports
+    }
+
+    fn inspect_ssh_hygiene(&self) -> SshHygiene {
+        match std::env::var_os("HOME") {
+            Some(home) => host::inspect_ssh(std::path::Path::new(&home)),
+            None => SshHygiene::default(),
+        }
+    }
+
+    fn active_remote_access_services(&self) -> Vec<String> {
+        let Some(systemctl) = first_existing(SYSTEMCTL_CANDIDATES) else {
+            return Vec::new();
+        };
+        ["rustdesk", "teamviewer", "anydesk"]
+            .into_iter()
+            .filter(|unit| {
+                let output = command::run(systemctl, &["is-active", unit]);
+                output.success && output.combined().trim() == "active"
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn encrypted_dns(&self) -> Option<bool> {
+        let resolved = command::read_text("/etc/systemd/resolved.conf", 65_536).unwrap_or_default();
+        let drop_in = std::fs::read_dir("/etc/systemd/resolved.conf.d")
+            .ok()
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let combined = format!("{resolved}\n{drop_in}").to_ascii_lowercase();
+        if combined.contains("dns_over_tls=false") || combined.contains("#dns") {
+            // Explicitly disabled or entirely commented out.
+            return Some(false);
+        }
+        Some(combined.contains("dns_over_tls=true") || combined.contains("dns="))
+    }
+
     fn audit(&self, _profile: Profile) -> AuditRun {
-        audit_host()
+        audit_host(self)
     }
 }
 
-pub fn audit_host() -> AuditRun {
+/// Cron, at, and profile.d persistence outside systemd.
+fn discover_cron() -> Vec<PersistenceEntry> {
+    let mut entries = Vec::new();
+    let mut paths = vec![std::path::PathBuf::from("/etc/crontab")];
+    for directory in ["/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily"] {
+        if let Ok(read_dir) = std::fs::read_dir(directory) {
+            paths.extend(read_dir.filter_map(Result::ok).map(|entry| entry.path()));
+        }
+    }
+    for path in paths {
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in contents.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let looks_like_job = fields.len() >= 6
+                && fields[0]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '*' || c == '/' || c == ',' || c == '-');
+            if !looks_like_job {
+                continue;
+            }
+            let command = fields[5..].join(" ");
+            let (program, arguments) = host::split_command(&command);
+            entries.push(PersistenceEntry {
+                name: format!("{}:{}", path.display(), fields[0..5].join(" ")),
+                program,
+                arguments,
+                source: path.display().to_string(),
+                signature: crate::host::SignatureState::Unknown,
+                remote_access: crate::host::RemoteAccessTool::detect(&command),
+            });
+        }
+    }
+    entries
+}
+
+pub fn audit_host(adapter: &LinuxAdapter) -> AuditRun {
     let mut run = AuditRun::new();
     check_firewall(&mut run);
     check_disk_encryption(&mut run);
@@ -47,6 +220,17 @@ pub fn audit_host() -> AuditRun {
     check_hosts_hijack(&mut run);
     check_automatic_updates(&mut run);
     check_authorized_keys_permissions(&mut run);
+
+    run.findings.extend(host::shield_findings(
+        &adapter.list_persistence(),
+        &adapter.active_remote_access_services(),
+        &adapter.list_browser_extensions(),
+        &adapter.list_listening_ports(),
+        &adapter.inspect_ssh_hygiene(),
+        adapter.encrypted_dns(),
+        &host::hosts_overrides_at(std::path::Path::new("/etc/hosts")),
+    ));
+    run.checks_run += 1;
     run
 }
 
@@ -104,17 +288,17 @@ fn check_firewall(run: &mut AuditRun) {
 
 fn firewall_finding(evidence: &str, tool: &str) -> Finding {
     Finding::new(
-        "OS-LINUX-FW-001",
+        "OS-002",
         "Host firewall is inactive",
         Severity::High,
-        Category::Network,
+        Domain::EdgeAndTls,
     )
-    .with_summary("Inbound traffic is unfiltered by the host firewall.")
-    .with_evidence(format!("{tool}: {evidence}"))
+    .with_plain_summary("Inbound traffic is unfiltered by the host firewall.")
+    .with_technical_detail(format!("{tool}: {evidence}"))
     .with_remediation(
         "Enable ufw or firewalld with a default-deny inbound policy and explicit allow rules.",
     )
-    .with_tag("ingress")
+    .with_compliance_tag("ingress")
 }
 
 fn check_disk_encryption(run: &mut AuditRun) {
@@ -133,15 +317,15 @@ fn check_disk_encryption(run: &mut AuditRun) {
     if !parse_lsblk_has_crypt(&output.stdout) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-LUKS-001",
+                "OS-001",
                 "No LUKS/dm-crypt volume detected",
                 Severity::Critical,
-                Category::Cryptography,
+                Domain::CryptoAndPq,
             )
-            .with_summary("The host does not appear to encrypt block devices at rest.")
-            .with_evidence("lsblk reported no device with type crypt")
+            .with_plain_summary("The host does not appear to encrypt block devices at rest.")
+            .with_technical_detail("lsblk reported no device with type crypt")
             .with_remediation("Enable LUKS full-disk encryption on the root volume, or document an equivalent encrypted-volume control.")
-            .with_tag("at-rest"),
+            .with_compliance_tag("at-rest"),
         );
     }
 }
@@ -172,63 +356,65 @@ fn check_ssh_config(run: &mut AuditRun) {
     if config.permit_root_login == Some(true) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-SSH-001",
+                "OS-007",
                 "SSH allows direct root login",
                 Severity::High,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Root can authenticate over SSH, removing the accountability of a named account.",
             )
-            .with_evidence("sshd_config: PermitRootLogin yes")
+            .with_technical_detail("sshd_config: PermitRootLogin yes")
             .with_remediation(
                 "Set `PermitRootLogin no` (or `prohibit-password` with key-only access).",
             )
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
     if config.password_authentication == Some(true) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-SSH-002",
+                "OS-007",
                 "SSH password authentication is enabled",
                 Severity::Medium,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("Password logins are exposed to online guessing and credential stuffing.")
-            .with_evidence("sshd_config: PasswordAuthentication yes")
+            .with_plain_summary("Password logins are exposed to online guessing and credential stuffing.")
+            .with_technical_detail("sshd_config: PasswordAuthentication yes")
             .with_remediation("Set `PasswordAuthentication no` and require SSH keys or hardware-backed credentials.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
     if config.permit_empty_passwords == Some(true) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-SSH-003",
+                "OS-007",
                 "SSH permits empty passwords",
                 Severity::Critical,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary(
+            .with_plain_summary(
                 "Accounts with empty passwords can authenticate remotely without any secret.",
             )
-            .with_evidence("sshd_config: PermitEmptyPasswords yes")
+            .with_technical_detail("sshd_config: PermitEmptyPasswords yes")
             .with_remediation("Set `PermitEmptyPasswords no` and lock passwordless accounts.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
     if config.x11_forwarding == Some(true) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-SSH-004",
+                "OS-007",
                 "SSH X11 forwarding is enabled",
                 Severity::Low,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("X11 forwarding exposes the local display server to remote clients.")
-            .with_evidence("sshd_config: X11Forwarding yes")
+            .with_plain_summary(
+                "X11 forwarding exposes the local display server to remote clients.",
+            )
+            .with_technical_detail("sshd_config: X11Forwarding yes")
             .with_remediation("Set `X11Forwarding no` unless explicitly required.")
-            .with_tag("remote-access"),
+            .with_compliance_tag("remote-access"),
         );
     }
 }
@@ -255,19 +441,19 @@ fn check_enabled_services(run: &mut AuditRun) {
             run.checks_run += 1;
             run.findings.push(
                 Finding::new(
-                    "OS-LINUX-SVC-001",
+                    "PERSIST-002",
                     format!("{label} is enabled at boot"),
                     severity,
-                    Category::AccessControl,
+                    Domain::OsHygiene,
                 )
-                .with_summary(
+                .with_plain_summary(
                     "A network service starts automatically and expands the attack surface.",
                 )
-                .with_evidence(format!("systemctl is-enabled {unit}"))
+                .with_technical_detail(format!("systemctl is-enabled {unit}"))
                 .with_remediation(format!(
                     "Run `systemctl disable --now {unit}` if the service is not required."
                 ))
-                .with_tag("remote-access"),
+                .with_compliance_tag("remote-access"),
             );
         }
     }
@@ -301,20 +487,20 @@ fn check_listeners(run: &mut AuditRun) {
         };
         run.findings.push(
             Finding::new(
-                "OS-LINUX-LISTEN-001",
+                "NET-002",
                 "Service is listening on all network interfaces",
                 severity,
-                Category::Network,
+                Domain::EdgeAndTls,
             )
-            .with_summary(
+            .with_plain_summary(
                 "A local service accepts connections from adjacent networks, not just loopback.",
             )
-            .with_evidence(format!("{} listening on port {port}", listener.address))
+            .with_technical_detail(format!("{} listening on port {port}", listener.address))
             .with_location(format!("{}:{port}", listener.address))
             .with_remediation(
                 "Bind the service to 127.0.0.1 or restrict the port with the host firewall.",
             )
-            .with_tag("exposure"),
+            .with_compliance_tag("exposure"),
         );
     }
 }
@@ -328,15 +514,15 @@ fn check_world_writable_etc(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-LINUX-PERM-001",
+            "OS-010",
             "World-writable files exist under /etc",
             Severity::High,
-            Category::OsHardening,
+            Domain::OsHygiene,
         )
-        .with_summary("Any local user can modify system configuration, enabling privilege escalation or persistence.")
-        .with_evidence(offenders.join(", "))
+        .with_plain_summary("Any local user can modify system configuration, enabling privilege escalation or persistence.")
+        .with_technical_detail(offenders.join(", "))
         .with_remediation("Remove world-write permission (`chmod o-w`) and correct ownership.")
-        .with_tag("permissions"),
+        .with_compliance_tag("permissions"),
     );
 }
 
@@ -383,15 +569,15 @@ fn check_hosts_hijack(run: &mut AuditRun) {
     }
     run.findings.push(
         Finding::new(
-            "OS-LINUX-HOSTS-001",
+            "PERSIST-004",
             "Hosts file redirects public domains to loopback",
             Severity::High,
-            Category::Network,
+            Domain::EdgeAndTls,
         )
-        .with_summary("Name resolution is being overridden locally, which can intercept or block security updates and authentication.")
-        .with_evidence(hijacked.join(", "))
+        .with_plain_summary("Name resolution is being overridden locally, which can intercept or block security updates and authentication.")
+        .with_technical_detail(hijacked.join(", "))
         .with_remediation("Remove unexpected /etc/hosts entries and verify DNS configuration.")
-        .with_tag("tampering"),
+        .with_compliance_tag("tampering"),
     );
 }
 
@@ -409,15 +595,17 @@ fn check_automatic_updates(run: &mut AuditRun) {
         if !enabled {
             run.findings.push(
                 Finding::new(
-                    "OS-LINUX-UPDATES-001",
+                    "OS-005",
                     "Unattended security upgrades are not configured",
                     Severity::Medium,
-                    Category::OsHardening,
+                    Domain::OsHygiene,
                 )
-                .with_summary("Security patches require manual action, extending exposure windows.")
-                .with_evidence("20auto-upgrades does not enable Unattended-Upgrade")
+                .with_plain_summary(
+                    "Security patches require manual action, extending exposure windows.",
+                )
+                .with_technical_detail("20auto-upgrades does not enable Unattended-Upgrade")
                 .with_remediation("Install and enable unattended-upgrades with security origins.")
-                .with_tag("patching"),
+                .with_compliance_tag("patching"),
             );
         }
         return;
@@ -429,15 +617,15 @@ fn check_automatic_updates(run: &mut AuditRun) {
         if !(output.success && parse_systemctl_is_enabled(&output.combined())) {
             run.findings.push(
                 Finding::new(
-                    "OS-LINUX-UPDATES-002",
+                    "OS-005",
                     "Automatic update timer is not enabled",
                     Severity::Medium,
-                    Category::OsHardening,
+                    Domain::OsHygiene,
                 )
-                .with_summary("The host does not apply updates on a schedule.")
-                .with_evidence("dnf-automatic.timer is not enabled")
+                .with_plain_summary("The host does not apply updates on a schedule.")
+                .with_technical_detail("dnf-automatic.timer is not enabled")
                 .with_remediation("Enable dnf-automatic.timer or an equivalent patch automation.")
-                .with_tag("patching"),
+                .with_compliance_tag("patching"),
             );
         }
         return;
@@ -460,15 +648,15 @@ fn check_authorized_keys_permissions(run: &mut AuditRun) {
     if permissions_too_open(&metadata) {
         run.findings.push(
             Finding::new(
-                "OS-LINUX-SSH-005",
+                "PQ-001",
                 "authorized_keys is group- or world-writable",
                 Severity::High,
-                Category::AccessControl,
+                Domain::OsHygiene,
             )
-            .with_summary("Another local account could add a key and obtain SSH access.")
-            .with_evidence("~/.ssh/authorized_keys has permissions wider than 0600")
+            .with_plain_summary("Another local account could add a key and obtain SSH access.")
+            .with_technical_detail("~/.ssh/authorized_keys has permissions wider than 0600")
             .with_remediation("Run `chmod 600 ~/.ssh/authorized_keys` and `chmod 700 ~/.ssh`.")
-            .with_tag("permissions"),
+            .with_compliance_tag("permissions"),
         );
     }
 }

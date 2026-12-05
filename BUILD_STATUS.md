@@ -3,7 +3,7 @@
 > **Agent instruction:** Update checkboxes (`[x]`) and add brief verification notes as you complete each item. Do not move to the next milestone until all verification gates for the current milestone pass.
 
 ## Phase 0 — Preflight & Spec Verification
-- [ ] All 5 specification files placed in `docs/specs/` (`01` through `05`) — **BLOCKER: absent from handoff; only `docs/specs/README.md` exists. M1 built to `AGENT_HANDOFF.md` invariants and the checklist below.**
+- [x] All 5 specification files placed in `docs/specs/` (`01` through `05`) — present and reviewed; M1 reconciled against Specs 01–03.
 - [x] Toolchain verified via `./scripts/preflight.sh` (`git`, `rustc >= 1.88`, `cargo`, `cmake`; `node` for M3) — rustc/cargo 1.97.0, cmake present, node present.
 - [x] Existing workspace state audited — handoff shipped docs only (no source); M1 implemented clean, no prior crates to preserve.
 
@@ -70,5 +70,15 @@
 
 ## Blockers / Escalation Log
 *(Agent: record any unresolved blocker here before stopping.)*
-- **Specs 01–05 missing.** `docs/specs/` contains only `README.md`; the handoff package shipped no specification files. Milestone 1 was reconciled against `AGENT_HANDOFF.md` §4 security invariants and the checklist above. Spec-derived details (exact CLI flag matrix, rule-ID catalog, `.mcpb` field names) may need adjustment once Specs 01–03 land.
-- **Handoff contained no source tree.** All M1 crates were implemented from scratch; there was no prior code to preserve.
+- **Resolved:** Specs 01–05 landed at commit `894336e`; M1 reconciled and Blocker 1 cleared.
+- **Resolved:** Handoff shipped no source tree; all M1 crates were implemented from scratch and now match Specs 01–03.
+
+## Milestone 1 Reconciliation (Specs 01–03)
+- `Finding` now carries the full Spec 02 §3.2 schema: `rule_id`, `min_profile`, `severity`, `domain`, `title`, `plain_summary`, `technical_detail`, `location`, `remediation`, `auto_fixable`, `compliance_tags`.
+- `Domain` variants match Spec 02 §3.2 (`OsHygiene`, `Persistence`, `SecretsAtRest`, `CryptoAndPq`, `EdgeAndTls`, `AiAndMcp`, `CodeSecurity`, `FinOpsEfficiency`) and derive from the rule prefix.
+- Rule IDs migrated to the Spec 01 §4 taxonomy (`OS-`, `PERSIST-`, `NET-`, `SECRET-`, `PQ-`, `EDGE-`, `DNS-`, `MCP-`, `CODE-`, `FINOPS-`).
+- `OsAdapter` exposes the Spec 02 §5 surface: `disk_encryption`, `firewall_status`, `list_persistence`, `list_listening_ports`, `inspect_ssh_hygiene`, plus `HostAuditSuite`.
+- Family Shield checks added: launchd/systemd/registry/scheduled-task persistence, unsigned and temp-staged startup binaries, `argv` secret exposure, AnyDesk/TeamViewer/RustDesk/ScreenConnect detection, browser extension permission audit, DoH state, hosts-file overrides, SSH ACLs and PQ KEX.
+- MCP surface is exactly the Spec 03 §2 five tools: `audit_host`, `probe_edge`, `audit_ai_stack`, `scan_repo`, `preview_patch`; stdout stays pure JSON-RPC and `scan_repo` on a missing path returns JSON-RPC `-32602`.
+- `packs/mcpb/manifest.json` matches Spec 03 §4.1 byte-for-byte in structure.
+- Gates after reconciliation: fmt clean, clippy `-D warnings` clean, **116 tests passing**.
