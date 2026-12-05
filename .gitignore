@@ -1,0 +1,32 @@
+# Rust / Cargo
+/target
+**/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Tauri / Frontend
+node_modules/
+dist/
+apps/desktop-tauri/dist/
+apps/desktop-tauri/src-tauri/target/
+apps/desktop-tauri/src-tauri/gen/
+
+# Secrets, certs, signing keys, and local test artifacts
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+.sec-kit-snapshots/
+*.sarif
+*.pdf
+!docs/**/*.pdf
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*.log

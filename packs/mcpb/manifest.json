@@ -1,0 +1,36 @@
+{
+  "manifest_version": "0.3",
+  "name": "sec-kit",
+  "display_name": "sec-kit Security Audit",
+  "version": "0.1.0",
+  "description": "Read-only security audit for host hardening, post-quantum TLS readiness, AI/MCP configuration safety, and repository secrets. No writes, no remediation.",
+  "long_description": "sec-kit exposes three read-only tools: host_audit, repo_audit, and audit_domain. All evidence is redacted before it leaves the process. The server never applies changes, writes files, or executes remediation.",
+  "author": {
+    "name": "sec-kit contributors",
+    "url": "https://github.com/sec-kit/sec-kit"
+  },
+  "homepage": "https://github.com/sec-kit/sec-kit",
+  "license": "Apache-2.0",
+  "keywords": ["security", "audit", "post-quantum", "mcp", "hardening"],
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/sec-kit",
+    "mcp_config": {
+      "command": "${__dirname}/bin/sec-kit",
+      "args": ["mcp", "serve"],
+      "env": {}
+    }
+  },
+  "user_config": {
+    "default_profile": {
+      "type": "string",
+      "title": "Default profile",
+      "description": "Capability tier used when a tool call omits a profile.",
+      "default": "starter",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "linux", "win32"]
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "sec-kit-net-probes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PQ TLS, HTTPS header, and DNS posture probes for sec-kit"
+
+[dependencies]
+sec-kit-core.workspace = true
+anyhow.workspace = true
+hickory-resolver.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/net-probes", "crates/os-adapters", "crates/repo-audit", "crates/mcp-server", "apps/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["sec-kit contributors"]
+repository = "https://github.com/sec-kit/sec-kit"
+description = "Clean-room cybersecurity hardening, PQ readiness, AI/MCP safety, and FinOps audit toolkit"
+
+[workspace.dependencies]
+sec-kit-core = { path = "crates/core" }
+sec-kit-net-probes = { path = "crates/net-probes" }
+sec-kit-os-adapters = { path = "crates/os-adapters" }
+sec-kit-repo-audit = { path = "crates/repo-audit" }
+sec-kit-mcp-server = { path = "crates/mcp-server" }
+
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+hickory-resolver = "0.26"
+ignore = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "charset", "http2"] }
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "time", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+walkdir = "2.5"
+webpki-roots = "1.0"
+x509-parser = "0.18"
+aws-lc-rs = { version = "1.19", features = ["prefer-post-quantum"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

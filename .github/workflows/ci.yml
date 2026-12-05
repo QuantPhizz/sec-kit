@@ -1,0 +1,99 @@
+name: sec-kit Cross-OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-check-and-test:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo workspace exists
+        id: workspace_check
+        shell: bash
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml yet; skipping Rust workspace checks until Milestone 1 is committed."
+          fi
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux' && steps.workspace_check.outputs.exists == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Rust toolchain (stable >= 1.88)
+        if: steps.workspace_check.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        if: steps.workspace_check.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check (Linux)
+        if: runner.os == 'Linux' && steps.workspace_check.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        if: steps.workspace_check.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        if: steps.workspace_check.outputs.exists == 'true'
+        run: cargo test --workspace
+
+      - name: Validate packs/mcpb/manifest.json (if present)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if [ -f "packs/mcpb/manifest.json" ]; then
+            python3 -m json.tool packs/mcpb/manifest.json >/dev/null
+            echo "packs/mcpb/manifest.json is valid JSON."
+          fi
+
+  tauri-hardening-audit:
+    name: Tauri v2 Config Hardening Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Tauri v2 security invariants (when M3 is present)
+        shell: bash
+        run: |
+          CONF="apps/desktop-tauri/src-tauri/tauri.conf.json"
+          if [ ! -f "$CONF" ]; then
+            echo "Milestone 3 Tauri config not present yet; skipping."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, sys
+          with open("apps/desktop-tauri/src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          app = cfg.get("app", {})
+          if app.get("withGlobalTauri") is not False:
+              sys.exit("FAIL: app.withGlobalTauri MUST be explicitly false")
+          csp = app.get("security", {}).get("csp")
+          if not csp or "unsafe-inline" in str(csp):
+              sys.exit(f"FAIL: strict CSP required without unsafe-inline (got: {csp!r})")
+          print("OK: Tauri v2 config enforces withGlobalTauri=false and strict CSP.")
+          PY

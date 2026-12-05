@@ -1,0 +1,14 @@
+[package]
+name = "sec-kit-repo-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AI/MCP configuration, secret, crypto, auth, and sandbox repository audit for sec-kit"
+
+[dependencies]
+sec-kit-core.workspace = true
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
