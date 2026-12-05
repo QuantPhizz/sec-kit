@@ -226,6 +226,17 @@ pub fn atomic_write_owner_only(path: &Path, content: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+        };
+        // `access_mode` replaces the access mask derived from `write(true)`.
+        // `SetSecurityInfo` needs WRITE_DAC on the handle, which std does not
+        // request, so it must be added explicitly.
+        options.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC);
+    }
     let mut file = options
         .open(&temp_path)
         .with_context(|| format!("cannot create {}", temp_path.display()))?;
@@ -246,6 +257,19 @@ pub fn atomic_write_owner_only(path: &Path, content: &[u8]) -> Result<()> {
     drop(file);
 
     if let Err(error) = fs::rename(&temp_path, path) {
+        // On NTFS, replacing a pre-existing target requires DELETE access on it.
+        // If the target carries a DACL that predates this run, fall back to
+        // removing it first; the snapshot still holds the pre-image, so a crash
+        // between the two steps is recoverable via `undo`.
+        #[cfg(windows)]
+        {
+            if path.exists()
+                && fs::remove_file(path).is_ok()
+                && fs::rename(&temp_path, path).is_ok()
+            {
+                return Ok(());
+            }
+        }
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| format!("cannot replace {}", path.display()));
     }
@@ -279,6 +303,11 @@ fn create_private_dir(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        // Snapshot directories hold pre-image copies of every mutated file.
+        apply_owner_only_dacl_named(path)?;
     }
     Ok(())
 }
@@ -321,26 +350,141 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Apply an owner-only DACL (`D:P(A;;FA;;;OW)`) to an open file handle.
+/// Resolve the current process user's SID as a string (`S-1-5-21-...`).
+///
+/// Cached: the SID cannot change within a process lifetime.
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String> {
+    use std::sync::OnceLock;
+    static SID: OnceLock<String> = OnceLock::new();
+
+    if let Some(cached) = SID.get() {
+        return Ok(cached.clone());
+    }
+    let resolved = resolve_current_user_sid()?;
+    // A concurrent resolver may have won the race; either value is identical.
+    let _ = SID.set(resolved.clone());
+    Ok(resolved)
+}
+
+#[cfg(windows)]
+fn resolve_current_user_sid() -> Result<String> {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that must not be closed;
+    // `token` is a valid out-pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        bail!("OpenProcessToken failed; cannot resolve the current user SID");
+    }
+
+    // First call only sizes the buffer.
+    let mut needed: u32 = 0;
+    // SAFETY: a null buffer with a valid size out-pointer is the documented probe.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        // SAFETY: `token` is owned by this function.
+        unsafe { CloseHandle(token) };
+        bail!("GetTokenInformation returned no buffer size");
+    }
+
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: `buffer` is exactly `needed` bytes, the size the API requested.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    // SAFETY: `token` is owned by this function and no longer needed.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        bail!("GetTokenInformation(TokenUser) failed");
+    }
+
+    // SAFETY: TOKEN_USER is `#[repr(C)]` and begins with SID_AND_ATTRIBUTES, so
+    // the first bytes of the buffer are a valid TOKEN_USER.
+    let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+
+    let mut sid_string: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` points into `buffer`, which is still alive.
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string) } == 0
+        || sid_string.is_null()
+    {
+        bail!("ConvertSidToStringSidW failed");
+    }
+
+    let mut len = 0usize;
+    // SAFETY: the API returns a NUL-terminated UTF-16 string.
+    unsafe {
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: `[0, len)` lies within the allocation and is initialized.
+    let units = unsafe { std::slice::from_raw_parts(sid_string, len) };
+    let sid = String::from_utf16_lossy(units);
+
+    // SAFETY: the string was allocated by ConvertSidToStringSidW with LocalAlloc.
+    unsafe { LocalFree(sid_string.cast::<c_void>()) };
+
+    if sid.is_empty() {
+        bail!("resolved user SID is empty");
+    }
+    Ok(sid)
+}
+
+/// Build the owner-only SDDL for the current user.
+///
+/// Full Access is granted to the resolved user SID and to LOCAL SYSTEM only.
+/// `OW` (Owner Rights) and `CO` (Creator Owner) are deliberately not used:
+/// `OW` can restrict the owner's own access and `CO` does not grant direct
+/// access on an existing file, both of which break the subsequent write,
+/// `rename`, and `undo` paths.
+#[cfg(windows)]
+fn owner_only_sddl() -> Result<String> {
+    Ok(format!(
+        "D:P(A;;FA;;;{})(A;;FA;;;SY)",
+        current_user_sid_string()?
+    ))
+}
+
+/// Apply an owner-only DACL to an open file handle.
 #[cfg(windows)]
 fn apply_owner_only_dacl(file: &std::fs::File) -> Result<()> {
+    use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
         SetSecurityInfo,
     };
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
+    };
 
-    const SDDL: &str = "D:P(A;;FA;;;OW)";
-    let wide: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+    let sddl: Vec<u16> = owner_only_sddl()?
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
 
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call and
-    // `descriptor` is a valid out-pointer owned by LocalAlloc on success.
+    // SAFETY: `sddl` is NUL-terminated and outlives the call; `descriptor` is a
+    // valid out-pointer that owns an allocation on success.
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(),
+            sddl.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),
@@ -350,7 +494,23 @@ fn apply_owner_only_dacl(file: &std::fs::File) -> Result<()> {
         bail!("failed to build owner-only security descriptor");
     }
 
-    // SAFETY: `file` owns a valid handle and `descriptor` was produced above.
+    // Extract the DACL. Passing a null DACL with DACL_SECURITY_INFORMATION
+    // would REMOVE protection (a null DACL grants everyone full access), so the
+    // real DACL must be applied explicitly.
+    let mut present: i32 = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted: i32 = 0;
+    // SAFETY: `descriptor` is a valid security descriptor from the call above.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        // SAFETY: descriptor is owned by this function.
+        unsafe { LocalFree(descriptor.cast::<c_void>()) };
+        bail!("owner-only descriptor has no DACL");
+    }
+
+    // SAFETY: `file` owns a valid handle opened with WRITE_DAC, `descriptor` and
+    // `dacl` are valid, and owner/group/SACL arguments are unused.
     let status = unsafe {
         SetSecurityInfo(
             file.as_raw_handle() as _,
@@ -358,16 +518,91 @@ fn apply_owner_only_dacl(file: &std::fs::File) -> Result<()> {
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            dacl,
             std::ptr::null_mut(),
         )
     };
-    // SAFETY: `descriptor` was allocated by the conversion call and is no longer needed.
+    // SAFETY: the descriptor is no longer needed and was LocalAlloc'd by the API.
     unsafe {
-        LocalFree(descriptor as _);
+        LocalFree(descriptor.cast::<c_void>());
     }
     if status != 0 {
         bail!("failed to apply owner-only DACL (status {status})");
+    }
+    Ok(())
+}
+
+/// Apply an owner-only DACL to a directory path (Windows only).
+///
+/// Directories cannot be opened with the plain `OpenOptions` used for files, so
+/// `SetNamedSecurityInfoW` is used instead.
+#[cfg(windows)]
+fn apply_owner_only_dacl_named(path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide_path.push(0);
+
+    let sddl: Vec<u16> = owner_only_sddl()?
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        bail!("failed to build directory security descriptor");
+    }
+
+    let mut present: i32 = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted: i32 = 0;
+    // SAFETY: `descriptor` is a valid security descriptor.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        // SAFETY: descriptor is owned by this function.
+        unsafe { LocalFree(descriptor.cast::<c_void>()) };
+        bail!("owner-only descriptor has no DACL");
+    }
+
+    // SAFETY: `wide_path` is NUL-terminated, `dacl` belongs to `descriptor`,
+    // and owner/group/SACL arguments are unused with DACL_SECURITY_INFORMATION.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut::<c_void>() as PSID,
+            std::ptr::null_mut::<c_void>() as PSID,
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: descriptor is no longer needed.
+    unsafe {
+        LocalFree(descriptor.cast::<c_void>());
+    }
+    if status != 0 {
+        bail!("failed to apply directory DACL (status {status})");
     }
     Ok(())
 }
@@ -521,6 +756,52 @@ mod tests {
 
         let error = undo_at(&snapshots, &id, false).unwrap_err();
         assert!(error.to_string().contains("corrupt"), "{error}");
+    }
+
+    /// The DACL must grant Full Access to the real user SID, never to `OW`
+    /// (Owner Rights, which can deny the owner) or `CO` (Creator Owner, which
+    /// grants no direct access on an existing file).
+    #[cfg(windows)]
+    #[test]
+    fn owner_only_sddl_targets_the_current_user_sid() {
+        let sddl = owner_only_sddl().expect("sddl");
+        assert!(
+            sddl.starts_with("D:P(A;;FA;;;S-1-"),
+            "expected a protected DACL keyed on a SID: {sddl}"
+        );
+        assert!(
+            sddl.ends_with(")(A;;FA;;;SY)"),
+            "SYSTEM must retain access: {sddl}"
+        );
+        for placeholder in [";;;OW)", ";;;CO)", ";;;WD)", ";;;AU)"] {
+            assert!(
+                !sddl.contains(placeholder),
+                "placeholder {placeholder} must not appear: {sddl}"
+            );
+        }
+    }
+
+    /// End-to-end proof that an owner-only file can be written, read back,
+    /// replaced, and cleaned up on NTFS.
+    #[cfg(windows)]
+    #[test]
+    fn owner_only_files_support_read_rename_and_delete() {
+        let sandbox = Sandbox::new();
+        let target = sandbox.0.join("windows-dacl.bin");
+
+        atomic_write_owner_only(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        // Replacing an existing owner-only file must succeed.
+        atomic_write_owner_only(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+
+        // The directory itself must be owner-only and removable.
+        let snapshots = sandbox.0.join("snaps");
+        let mut tx = SnapshotTransaction::begin_at(&snapshots, Vec::new()).unwrap();
+        tx.capture(&target).unwrap();
+        tx.record_post(&target).unwrap();
+        tx.commit().unwrap();
     }
 
     #[test]

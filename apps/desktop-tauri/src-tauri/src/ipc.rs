@@ -592,6 +592,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[test]
     fn run_scan_returns_a_sanitized_report() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let workspace = temp_workspace("scan");
         std::fs::write(
             workspace.join(".env"),
@@ -946,6 +947,7 @@ mod tests {
 
     #[test]
     fn family_scan_does_not_audit_the_ai_stack() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let request = RunScanRequest {
             profile: Profile::Family,
             repo_path: None,
@@ -963,6 +965,7 @@ mod tests {
 
     #[test]
     fn run_scan_rejects_a_missing_directory() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let request = RunScanRequest {
             profile: Profile::Starter,
             repo_path: Some("/definitely/not/here".to_owned()),
@@ -974,6 +977,7 @@ mod tests {
 
     #[test]
     fn run_scan_blocks_domains_for_family() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let request = RunScanRequest {
             profile: Profile::Family,
             repo_path: None,

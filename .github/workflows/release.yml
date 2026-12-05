@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace -j 2
+        run: cargo test --workspace -j 2 --no-fail-fast
       - name: Tauri hardening audit
         run: python3 scripts/tauri_hardening_audit.py
 

@@ -59,7 +59,7 @@ jobs:
 
       - name: Run workspace tests
         if: steps.workspace_check.outputs.exists == 'true'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Validate packs/mcpb/manifest.json (if present)
         if: runner.os == 'Linux'
