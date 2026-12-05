@@ -1,0 +1,32 @@
+[package]
+name = "sec-kit-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hardened Tauri v2 desktop app for sec-kit (zero sidecar runtime)"
+
+[lib]
+name = "sec_kit_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sec-kit-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+sec-kit-core.workspace = true
+sec-kit-net-probes.workspace = true
+sec-kit-os-adapters.workspace = true
+sec-kit-remediate.workspace = true
+sec-kit-report.workspace = true
+sec-kit-repo-audit.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true

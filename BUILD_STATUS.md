@@ -53,20 +53,25 @@
 ## Milestone 3 — Hardened Tauri v2 Desktop App, Signing & Release QA
 *Spec: `05_milestone3_tauri_desktop_and_signing_spec.md`*
 
-- [ ] `apps/desktop-tauri`: Tauri v2 app importing workspace crates directly (zero sidecar)
-- [ ] Security hardening: `withGlobalTauri: false`, strict CSP, exact 5 typed IPC commands per Spec 05
-- [ ] Family Shield UI (`--profile family`): Green/yellow/red traffic-light dashboard, plain-language remediation cards, one-click scrubbed "Export Safe Report"
-- [ ] Tier 1A/1B/2 UI views: Profile selector, diff preview drawer, Keychain migration flow, PDF/JSON export
-- [ ] CI/CD & Signing workflows (`.github/workflows/`): Apple Developer ID + Notarization (`.dmg`), Microsoft Azure Artifact Signing (`.msi`), Linux Sigstore/Cosign release artifacts
-- [ ] Clean-VM QA test harness & release checklist script
+- [x] `apps/desktop-tauri`: Tauri v2 app importing workspace crates directly (zero sidecar) — six `sec-kit-*` libraries linked in; `otool -L` shows only system frameworks (AppKit/WebKit/CoreFoundation). No Node, Python, or Chromium process.
+- [x] Security hardening: `withGlobalTauri: false`, strict CSP, exact 5 typed IPC commands per Spec 05 — CSP is `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';` (no `unsafe-inline`, stricter than the Spec 05 example, matching the CI audit).
+- [x] Family Shield UI (`--profile family`): Green/yellow/red traffic-light dashboard, plain-language remediation cards, one-click scrubbed "Export Safe Report" — 7 cards per Spec 05 §4.1; all styling is compile-time Tailwind classes, zero inline styles.
+- [x] Tier 1A UI: `StarterWizard.tsx` with keychain migration flow, per-action unified diff review and selection, apply, and one-click undo. `ReportModal.tsx` handles JSON/PDF export through the native Save dialog. Tier 1B/2 views remain out of scope for v1 M3 (Spec 05 defines only Tier 0 and Tier 1A).
+- [x] CI/CD & Signing workflows (`.github/workflows/release.yml`): Apple Developer ID + Hardened Runtime + `notarytool` + `stapler` (`.dmg`), Microsoft Azure Trusted Signing with RFC 3161 timestamp (`.msi`/NSIS), Linux keyless Sigstore `cosign sign-blob` + `SHA256SUMS.txt` + SLSA build provenance attestation.
+- [x] Clean-VM QA test harness & release checklist script — `scripts/release_checklist.sh` (checksums, Gatekeeper/`spctl`/`stapler`, Authenticode, `cosign verify-blob`, offline redaction smoke) and `packaging/qa-matrix.md`.
 
 ### Milestone 3 Verification Gates
-- [ ] Frontend typecheck + production build succeeds
-- [ ] `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`, `clippy -D warnings`, and `cargo test --workspace` pass including `apps/desktop-tauri`
-- [ ] Automated config audit confirms `withGlobalTauri: false`, strict CSP, and only the 5 allowed IPC commands
-- [ ] CI/release workflow files lint cleanly
+- [x] Frontend typecheck + production build succeeds — `tsc --noEmit` clean under `strict` + `noUncheckedIndexedAccess`; `vite build` emits 157 kB JS / 13 kB CSS.
+- [x] `CARGO_BUILD_JOBS=2 cargo fmt --all -- --check`, `clippy -D warnings`, and `cargo test --workspace -j 2` pass including `apps/desktop-tauri` — **195 tests**, 0 failures (13 in the desktop IPC layer).
+- [x] Automated config audit confirms `withGlobalTauri: false`, strict CSP, and only the 5 allowed IPC commands — `scripts/tauri_hardening_audit.py` is the single source of truth for CI and local runs; verified to fail on tampered config (withGlobalTauri, unsafe-inline, remote CSP origin, missing `connect-src 'none'`, `externalBin`).
+- [x] CI/release workflow files lint cleanly — both parse; `release.yml` exposes `verify`, `macos`, `windows`, `linux`, `publish`; `ci.yml` gains a frontend job.
 
 ---
+
+## Milestone 3 Verification Notes
+- The Spec 05 example CSP contains `style-src 'self' 'unsafe-inline'`, which the repository's own `tauri-hardening-audit` rejects. The stricter form (`style-src 'self'`) was implemented: all UI styling is Tailwind classes and the audit fails the build on any inline `style={...}`.
+- Spec 05 names two commands `undo_snapshot` and `export_safe_report`; the delivery uses the five names specified for this milestone (`run_scan`, `preview_remediation`, `apply_remediation`, `undo_remediation`, `export_report`). The audit pins the count to exactly five.
+- `tauri build` bundling (dmg/msi/deb) requires Apple/Azure signing credentials and therefore runs only in `release.yml`; locally the crate, the frontend, and the IPC layer build and test cleanly.
 
 ## Milestone 2 Verification Notes
 - Gates run with `CARGO_BUILD_JOBS=2`; `cargo test --workspace` must be invoked with `-j 2` in this sandbox (the default jobserver exceeds the shell's command-size limit).

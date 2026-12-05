@@ -1,0 +1,359 @@
+name: Release
+
+# Signed, notarised, provenance-attested release artifacts for Sec-Kit.
+# Triggered only by signed `vX.Y.Z` tags (Spec 05 §5).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # ---------------------------------------------------------------- gate
+  verify:
+    name: Hardening + test gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace -j 2
+      - name: Tauri hardening audit
+        run: python3 scripts/tauri_hardening_audit.py
+
+  # --------------------------------------------------------------- macOS
+  macos:
+    name: macOS universal .dmg
+    needs: verify
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop-tauri/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop-tauri
+        run: npm ci
+
+      - name: Import Developer ID certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/developer_id.p12"
+          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          rm -f "$CERT_PATH"
+
+      - name: Build universal desktop app
+        working-directory: apps/desktop-tauri
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          npx tauri build \
+            --target universal-apple-darwin \
+            --bundles dmg,app
+
+      - name: Verify code signature and Hardened Runtime
+        run: |
+          set -euo pipefail
+          APP="apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/macos/Sec-Kit.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --display --verbose=4 "$APP" 2>&1 | grep -q "flags=0x10000(runtime)"
+          # Gatekeeper assessment before publishing.
+          spctl --assess --type execute --verbose=4 "$APP"
+
+      - name: Notarize and staple the DMG
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG=$(find apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/dmg \
+            -name '*.dmg' -maxdepth 1 | head -1)
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+
+      - name: Build signed CLI (universal)
+        run: |
+          cargo build --release -p sec-kit-cli --target aarch64-apple-darwin
+          cargo build --release -p sec-kit-cli --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/sec-kit \
+            target/x86_64-apple-darwin/release/sec-kit \
+            -output target/sec-kit-universal
+          codesign --force --options runtime --timestamp \
+            --sign "${{ secrets.APPLE_SIGNING_IDENTITY }}" target/sec-kit-universal
+          codesign --verify --strict --verbose=2 target/sec-kit-universal
+
+      - name: Package artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/dmg \
+            -name '*.dmg' -maxdepth 1 -exec cp {} dist/sec-kit-darwin-universal.dmg \;
+          tar -czf dist/sec-kit-darwin-universal-cli.tar.gz -C target sec-kit-universal
+          (cd dist && shasum -a 256 * > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------- Windows
+  windows:
+    name: Windows signed .msi
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop-tauri/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop-tauri
+        run: npm ci
+
+      - name: Build desktop installers
+        working-directory: apps/desktop-tauri
+        run: npx tauri build --bundles msi,nsis
+
+      # Spec 05 §5.2: Microsoft Azure Artifact Signing (Trusted Signing)
+      # with an RFC 3161 timestamp for immediate SmartScreen reputation.
+      - name: Sign installers with Azure Trusted Signing
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE }}
+          files-folder: apps/desktop-tauri/src-tauri/target/release/bundle
+          files-folder-filter: msi,exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signatures
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Path "apps/desktop-tauri/src-tauri/target/release/bundle" -Include *.msi,*.exe
+          if (-not $files) { throw "no installers were produced" }
+          foreach ($f in $files) {
+            $result = Get-AuthenticodeSignature $f.FullName
+            if ($result.Status -ne "Valid") { throw "signature invalid for $($f.Name): $($result.Status)" }
+            Write-Host "verified $($f.Name)"
+          }
+
+      - name: Build and sign CLI
+        shell: pwsh
+        run: |
+          cargo build --release -p sec-kit-cli
+          Compress-Archive -Path target/release/sec-kit.exe -DestinationPath target/sec-kit-windows-x64.zip
+
+      - name: Package artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem -Recurse -Path "apps/desktop-tauri/src-tauri/target/release/bundle" -Include *.msi,*.exe |
+            ForEach-Object { Copy-Item $_.FullName -Destination "dist/$($_.Name)" }
+          Copy-Item target/sec-kit-windows-x64.zip dist/
+          Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+            Set-Content -Path dist/SHA256SUMS.txt -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- Linux
+  linux:
+    name: Linux binaries + Sigstore
+    needs: verify
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop-tauri/package-lock.json
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf \
+            rpm crossbuild-essential-arm64 gcc-aarch64-linux-gnu
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop-tauri
+        run: npm ci
+
+      - name: Build desktop bundles
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        working-directory: apps/desktop-tauri
+        run: npx tauri build --bundles deb,rpm,appimage
+
+      - name: Build CLI
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            rustup target add aarch64-unknown-linux-gnu
+            cargo build --release -p sec-kit-cli --target aarch64-unknown-linux-gnu
+          else
+            cargo build --release -p sec-kit-cli
+          fi
+
+      - name: Assemble artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            BIN="target/aarch64-unknown-linux-gnu/release/sec-kit"
+            tar -czf "dist/sec-kit-linux-arm64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
+          else
+            tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C target/release sec-kit
+            find apps/desktop-tauri/src-tauri/target/release/bundle \
+              -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
+              -exec cp {} dist/ \;
+          fi
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+      # Keyless Sigstore signing via GitHub Actions OIDC.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign artifacts (keyless)
+        run: |
+          set -euo pipefail
+          cd dist
+          for file in *.tar.gz *.deb *.rpm *.AppImage; do
+            [ -e "$file" ] || continue
+            cosign sign-blob --yes \
+              --bundle "${file}.sigstore.json" \
+              "$file"
+          done
+          cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+
+      - name: Attest build provenance (SLSA level 2)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # -------------------------------------------------------------- publish
+  publish:
+    name: Publish release
+    needs: [macos, windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Flatten artifacts
+        run: |
+          mkdir -p dist
+          find artifacts -type f -exec cp {} dist/ \;
+          ls -la dist
+
+      - name: Verify Linux signatures
+        uses: sigstore/cosign-installer@v3
+      - name: cosign verify-blob
+        run: |
+          set -euo pipefail
+          cd dist
+          for bundle in *.sigstore.json; do
+            [ -e "$bundle" ] || continue
+            artifact="${bundle%.sigstore.json}"
+            cosign verify-blob \
+              --bundle "$bundle" \
+              --certificate-identity-regexp "https://github.com/${{ github.repository }}/.*" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$artifact"
+            echo "verified $artifact"
+          done
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*

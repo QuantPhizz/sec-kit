@@ -1,0 +1,79 @@
+import { useCallback, useState } from "react";
+import type { Profile, ScanReport } from "./ipc";
+import { runScan, toUiError } from "./ipc";
+import FamilyDashboard from "./views/FamilyDashboard";
+import StarterWizard from "./views/StarterWizard";
+import ReportModal from "./views/ReportModal";
+
+type Tab = "family" | "starter";
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>("family");
+  const [report, setReport] = useState<ScanReport | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const scan = useCallback(async () => {
+    setScanning(true);
+    setError(null);
+    try {
+      const profile: Profile = tab === "family" ? "family" : "starter";
+      const result = await runScan({ profile, domains: [] });
+      setReport(result);
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setScanning(false);
+    }
+  }, [tab]);
+
+  const tabClass = (value: Tab): string =>
+    value === tab
+      ? "rounded-lg bg-shield-accent px-4 py-2 text-sm font-semibold text-white"
+      : "rounded-lg px-4 py-2 text-sm font-semibold text-shield-muted hover:text-shield-text";
+
+  return (
+    <div className="mx-auto flex h-full max-w-5xl flex-col gap-6 p-6">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-widest text-shield-accent">
+            Sec-Kit
+          </p>
+          <h1 className="text-2xl font-bold">Security Shield</h1>
+        </div>
+        <nav aria-label="Sections" className="flex gap-1 rounded-xl border border-shield-line p-1">
+          <button type="button" className={tabClass("family")} onClick={() => setTab("family")}>
+            Family Shield
+          </button>
+          <button type="button" className={tabClass("starter")} onClick={() => setTab("starter")}>
+            AI Starter Kit
+          </button>
+        </nav>
+      </header>
+
+      <main className="flex-1 overflow-y-auto pb-8">
+        {tab === "family" ? (
+          <FamilyDashboard
+            report={report}
+            scanning={scanning}
+            error={error}
+            onScan={scan}
+            onExport={() => setExporting(true)}
+          />
+        ) : (
+          <StarterWizard report={report} />
+        )}
+      </main>
+
+      <footer className="border-t border-shield-line pt-3 text-xs text-shield-muted">
+        Read-only by default. This app never connects to the internet from the window, never reads
+        arbitrary files, and keeps a rollback snapshot for every change.
+      </footer>
+
+      {exporting && report !== null && (
+        <ReportModal report={report} onClose={() => setExporting(false)} />
+      )}
+    </div>
+  );
+}

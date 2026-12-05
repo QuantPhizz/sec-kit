@@ -77,23 +77,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check Tauri v2 security invariants (when M3 is present)
+      - name: Check Tauri v2 security invariants
         shell: bash
         run: |
-          CONF="apps/desktop-tauri/src-tauri/tauri.conf.json"
-          if [ ! -f "$CONF" ]; then
+          if [ ! -f "apps/desktop-tauri/src-tauri/tauri.conf.json" ]; then
             echo "Milestone 3 Tauri config not present yet; skipping."
             exit 0
           fi
-          python3 - <<'PY'
-          import json, sys
-          with open("apps/desktop-tauri/src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
-              cfg = json.load(f)
-          app = cfg.get("app", {})
-          if app.get("withGlobalTauri") is not False:
-              sys.exit("FAIL: app.withGlobalTauri MUST be explicitly false")
-          csp = app.get("security", {}).get("csp")
-          if not csp or "unsafe-inline" in str(csp):
-              sys.exit(f"FAIL: strict CSP required without unsafe-inline (got: {csp!r})")
-          print("OK: Tauri v2 config enforces withGlobalTauri=false and strict CSP.")
-          PY
+          # Single source of truth: the same script runs locally and in CI.
+          python3 scripts/tauri_hardening_audit.py
+
+  frontend:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for frontend
+        id: frontend_check
+        shell: bash
+        run: |
+          if [ -f "apps/desktop-tauri/package.json" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.frontend_check.outputs.exists == 'true'
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop-tauri/package-lock.json
+
+      - name: Install dependencies
+        if: steps.frontend_check.outputs.exists == 'true'
+        working-directory: apps/desktop-tauri
+        run: npm ci
+
+      - name: Typecheck and build
+        if: steps.frontend_check.outputs.exists == 'true'
+        working-directory: apps/desktop-tauri
+        run: npm run build
+
+      - name: Confirm no inline styles or network APIs in bundle source
+        if: steps.frontend_check.outputs.exists == 'true'
+        run: python3 scripts/tauri_hardening_audit.py

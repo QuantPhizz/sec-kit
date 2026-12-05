@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* All visual styling lives in compile-time classes. No inline styles are used
+   anywhere in the app, so the CSP can keep `style-src 'self'` with no
+   `unsafe-inline` exemption. */
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-shield-bg text-shield-text antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04";
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-shield-accent ring-offset-2 ring-offset-shield-bg;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-shield-line bg-shield-panel p-5;
+  }
+
+  .badge {
+    @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center rounded-lg px-4 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply btn bg-shield-accent text-white hover:bg-blue-700;
+  }
+
+  .btn-quiet {
+    @apply btn border border-shield-line bg-transparent text-shield-text hover:bg-shield-line;
+  }
+
+  .btn-danger {
+    @apply btn bg-shield-bad text-white hover:bg-red-700;
+  }
+}

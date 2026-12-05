@@ -1,0 +1,218 @@
+import { useState } from "react";
+import type { PlannedAction, ScanReport, SnapshotManifest } from "../ipc";
+import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
+
+/** Tier 1A — AI Starter Kit: keychain migration and MCP diff review. */
+
+interface Props {
+  report: ScanReport | null;
+}
+
+const MCP_RULES = [
+  "MCP-001",
+  "MCP-002",
+  "MCP-003",
+  "MCP-004",
+  "MCP-006",
+  "MCP-007",
+  "MCP-009",
+];
+const SECRET_RULES = ["SECRET-001", "SECRET-002"];
+
+function isAiRule(ruleId: string): boolean {
+  return MCP_RULES.includes(ruleId) || SECRET_RULES.includes(ruleId);
+}
+
+export default function StarterWizard({ report }: Props) {
+  const [actions, setActions] = useState<PlannedAction[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [manifest, setManifest] = useState<SnapshotManifest | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const aiFindings = (report?.findings ?? []).filter((finding) => isAiRule(finding.rule_id));
+
+  async function plan(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const planned = await previewRemediation({
+        profile: "starter",
+        findingIds: aiFindings.map((finding) => finding.rule_id),
+      });
+      setActions(planned);
+      setSelected(planned.map((action) => action.action_id));
+      if (planned.length === 0) {
+        setNotice("Nothing to change — your AI configuration already looks clean.");
+      }
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function apply(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await applyRemediation({
+        actionIds: selected,
+        userConfirmed: true,
+      });
+      setManifest(result);
+      setActions([]);
+      setNotice(
+        `Applied ${result.actions_applied.length} change(s). You can undo this at any time.`,
+      );
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function undo(): Promise<void> {
+    if (manifest === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await undoRemediation({ snapshotId: manifest.snapshot_id, force: false });
+      setNotice(`Restored ${result.restored.length} file(s).`);
+      setManifest(null);
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(actionId: string): void {
+    setSelected((current) =>
+      current.includes(actionId)
+        ? current.filter((id) => id !== actionId)
+        : [...current, actionId],
+    );
+  }
+
+  return (
+    <section className="space-y-6">
+      <div className="card">
+        <h2 className="text-xl font-bold">AI Hygiene &amp; Secrets</h2>
+        <p className="mt-2 text-sm text-shield-muted">
+          Plaintext API keys are moved into your operating system's keychain, and MCP servers are
+          pinned to exact versions. Nothing is written until you confirm, and every change can be
+          undone.
+        </p>
+        <div className="mt-4 flex flex-wrap gap-3">
+          <button type="button" className="btn-primary" onClick={plan} disabled={busy}>
+            {busy ? "Working…" : "Preview changes"}
+          </button>
+          <button
+            type="button"
+            className="btn-quiet"
+            onClick={apply}
+            disabled={busy || selected.length === 0}
+          >
+            Apply {selected.length > 0 ? `(${selected.length})` : ""}
+          </button>
+          <button
+            type="button"
+            className="btn-quiet"
+            onClick={undo}
+            disabled={busy || manifest === null}
+          >
+            Undo last change
+          </button>
+        </div>
+        {notice !== null && (
+          <p className="mt-4 rounded-lg border border-shield-line bg-shield-bg p-3 text-sm">
+            {notice}
+          </p>
+        )}
+        {error !== null && (
+          <p className="mt-4 rounded-lg border border-shield-bad bg-red-950/40 p-3 text-sm text-red-200">
+            {error}
+          </p>
+        )}
+      </div>
+
+      <div className="card">
+        <h3 className="text-base font-semibold">Detected issues</h3>
+        {aiFindings.length === 0 ? (
+          <p className="mt-2 text-sm text-shield-muted">
+            No AI-stack issues were found in this scan.
+          </p>
+        ) : (
+          <ul className="mt-3 space-y-3">
+            {aiFindings.map((finding) => (
+              <li key={`${finding.rule_id}-${finding.location ?? "x"}`} className="rounded-lg border border-shield-line p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-sm font-semibold">{finding.title}</span>
+                  <span className="badge bg-shield-line text-shield-text">{finding.rule_id}</span>
+                </div>
+                <p className="mt-1 text-sm text-shield-muted">{finding.plain_summary}</p>
+                {finding.technical_detail !== "" && (
+                  <p className="mt-1 font-mono text-xs text-shield-muted">
+                    {finding.technical_detail}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {actions.length > 0 && (
+        <div className="card">
+          <h3 className="text-base font-semibold">Review the exact changes</h3>
+          <p className="mt-1 text-sm text-shield-muted">
+            Secrets are already redacted below. Uncheck anything you do not want to change.
+          </p>
+          <ul className="mt-4 space-y-4">
+            {actions.map((action) => (
+              <li key={action.action_id} className="rounded-lg border border-shield-line">
+                <label className="flex items-start gap-3 p-3">
+                  <input
+                    type="checkbox"
+                    className="mt-1 h-4 w-4 accent-blue-600"
+                    checked={selected.includes(action.action_id)}
+                    onChange={() => toggle(action.action_id)}
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold">{action.description}</span>
+                    <span className="block font-mono text-xs text-shield-muted">
+                      {action.target_path ?? "(in-memory)"}
+                    </span>
+                  </span>
+                </label>
+                <pre className="max-h-64 overflow-auto rounded-b-lg bg-shield-bg p-3 font-mono text-xs leading-relaxed">
+                  {action.unified_diff}
+                </pre>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {manifest !== null && (
+        <div className="card border-l-4 border-shield-good">
+          <h3 className="text-base font-semibold">Rollback available</h3>
+          <p className="mt-1 text-sm text-shield-muted">
+            Snapshot <span className="font-mono text-shield-text">{manifest.snapshot_id}</span>{" "}
+            holds the original bytes of {manifest.entries.length} file(s).
+          </p>
+          <ul className="mt-3 space-y-1">
+            {manifest.entries.map((entry) => (
+              <li key={entry.target_path} className="font-mono text-xs text-shield-muted">
+                {entry.target_path}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
