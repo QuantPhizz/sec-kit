@@ -1,7 +1,10 @@
 name: Release
 
 # Signed, notarised, provenance-attested release artifacts for Sec-Kit.
-# Triggered only by signed `vX.Y.Z` tags (Spec 05 §5).
+# Stable `vX.Y.Z` tags strictly require Apple Developer ID + notarization and
+# Azure Trusted Signing. Pre-release tags (`vX.Y.Z-*`) and `workflow_dispatch`
+# runs (with `dry_run` or `allow_unsigned`) may produce clearly marked unsigned
+# artifacts when signing secrets are unset (Spec 05 §5).
 
 on:
   push:
@@ -13,6 +16,10 @@ on:
         description: "Build and verify without publishing"
         type: boolean
         default: true
+      allow_unsigned:
+        description: "Allow unsigned macOS/Windows builds when signing secrets are unset (ignored on stable vX.Y.Z tags)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,8 +36,50 @@ jobs:
   verify:
     name: Hardening + test gate
     runs-on: ubuntu-latest
+    outputs:
+      is_stable_tag: ${{ steps.release_policy.outputs.is_stable_tag }}
+      is_prerelease: ${{ steps.release_policy.outputs.is_prerelease }}
+      allow_unsigned: ${{ steps.release_policy.outputs.allow_unsigned }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Determine release signing policy
+        id: release_policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          set -euo pipefail
+          is_stable_tag="false"
+          is_prerelease="false"
+          allow_unsigned="false"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-.+$ ]]; then
+              is_prerelease="true"
+              allow_unsigned="true"
+            else
+              # Stable vX.Y.Z tags (and any non-prerelease tag) strictly require signing.
+              is_stable_tag="true"
+              allow_unsigned="false"
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_DRY_RUN" = "true" ] || [ "$INPUT_ALLOW_UNSIGNED" = "true" ]; then
+              allow_unsigned="true"
+            fi
+          fi
+
+          {
+            echo "is_stable_tag=$is_stable_tag"
+            echo "is_prerelease=$is_prerelease"
+            echo "allow_unsigned=$allow_unsigned"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release policy: ref_type=$REF_TYPE ref=$REF_NAME is_stable_tag=$is_stable_tag is_prerelease=$is_prerelease allow_unsigned=$allow_unsigned"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -54,6 +103,8 @@ jobs:
     name: macOS universal .dmg
     needs: verify
     runs-on: macos-14
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -66,11 +117,53 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop-tauri/package-lock.json
 
+      - name: Resolve Cargo target directory
+        run: |
+          set -euo pipefail
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          echo "CARGO_WORKSPACE_TARGET_DIR=$TARGET_DIR" >> "$GITHUB_ENV"
+          echo "Resolved workspace target directory: $TARGET_DIR"
+
+      - name: Determine macOS signing mode
+        id: signing
+        env:
+          ALLOW_UNSIGNED: ${{ needs.verify.outputs.allow_unsigned }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
+                     APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              missing+=("$var")
+            fi
+          done
+
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "macOS signing mode: signed (Developer ID + notarization)"
+          elif [ "$ALLOW_UNSIGNED" = "true" ]; then
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Unsigned macOS pre-release/dry-run build; missing secrets: ${missing[*]}"
+          else
+            echo "::error::Stable macOS release requires all Apple signing/notarization secrets; missing: ${missing[*]}"
+            exit 1
+          fi
+
       - name: Install frontend dependencies
         working-directory: apps/desktop-tauri
         run: npm ci
 
       - name: Import Developer ID certificate
+        if: steps.signing.outputs.mode == 'signed'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -90,36 +183,51 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN"
           rm -f "$CERT_PATH"
 
-      - name: Build universal desktop app
+      - name: Build signed universal desktop app
+        if: steps.signing.outputs.mode == 'signed'
         working-directory: apps/desktop-tauri
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          npx tauri build \
+          npx --yes @tauri-apps/cli@2 build \
             --target universal-apple-darwin \
             --bundles dmg,app
 
+      - name: Build unsigned universal desktop app (pre-release / dry-run)
+        if: steps.signing.outputs.mode == 'unsigned'
+        working-directory: apps/desktop-tauri
+        run: |
+          npx --yes @tauri-apps/cli@2 build \
+            --target universal-apple-darwin \
+            --bundles dmg,app \
+            --no-sign \
+            --config '{"bundle":{"macOS":{"signingIdentity":null}}}'
+
       - name: Verify code signature and Hardened Runtime
+        if: steps.signing.outputs.mode == 'signed'
         run: |
           set -euo pipefail
-          APP="apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/macos/Sec-Kit.app"
+          APP="$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/macos/Sec-Kit.app"
+          test -d "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign --display --verbose=4 "$APP" 2>&1 | grep -q "flags=0x10000(runtime)"
           # Gatekeeper assessment before publishing.
           spctl --assess --type execute --verbose=4 "$APP"
 
       - name: Notarize and staple the DMG
+        if: steps.signing.outputs.mode == 'signed'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          DMG=$(find apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/dmg \
-            -name '*.dmg' -maxdepth 1 | head -1)
+          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg" \
+            -maxdepth 1 -name '*.dmg' | head -1)"
+          if [ -z "$DMG" ]; then
+            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg"
+            exit 1
+          fi
           xcrun notarytool submit "$DMG" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_PASSWORD" \
@@ -129,26 +237,49 @@ jobs:
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
 
-      - name: Build signed CLI (universal)
+      - name: Build CLI (universal)
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
+          set -euo pipefail
           cargo build --release -p sec-kit-cli --target aarch64-apple-darwin
           cargo build --release -p sec-kit-cli --target x86_64-apple-darwin
           lipo -create \
-            target/aarch64-apple-darwin/release/sec-kit \
-            target/x86_64-apple-darwin/release/sec-kit \
-            -output target/sec-kit-universal
-          codesign --force --options runtime --timestamp \
-            --sign "${{ secrets.APPLE_SIGNING_IDENTITY }}" target/sec-kit-universal
-          codesign --verify --strict --verbose=2 target/sec-kit-universal
+            "$CARGO_WORKSPACE_TARGET_DIR/aarch64-apple-darwin/release/sec-kit" \
+            "$CARGO_WORKSPACE_TARGET_DIR/x86_64-apple-darwin/release/sec-kit" \
+            -output "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+          if [ "$SIGNING_MODE" = "signed" ]; then
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+            codesign --verify --strict --verbose=2 "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+          else
+            echo "::warning::Skipping Developer ID codesign on universal CLI (unsigned build)"
+          fi
 
       - name: Package artifacts
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
+          rm -rf dist
           mkdir -p dist
-          find apps/desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/dmg \
-            -name '*.dmg' -maxdepth 1 -exec cp {} dist/sec-kit-darwin-universal.dmg \;
-          tar -czf dist/sec-kit-darwin-universal-cli.tar.gz -C target sec-kit-universal
-          (cd dist && shasum -a 256 * > SHA256SUMS.txt)
+          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg" \
+            -maxdepth 1 -name '*.dmg' | head -1)"
+          if [ -z "$DMG" ]; then
+            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg"
+            exit 1
+          fi
+          SUFFIX=""
+          if [ "$SIGNING_MODE" != "signed" ]; then
+            SUFFIX="-unsigned"
+          fi
+          cp "$DMG" "dist/sec-kit-darwin-universal${SUFFIX}.dmg"
+          tar -czf "dist/sec-kit-darwin-universal-cli${SUFFIX}.tar.gz" \
+            -C "$CARGO_WORKSPACE_TARGET_DIR" sec-kit-universal
+          (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos.txt")
+          mv "$RUNNER_TEMP/SHA256SUMS-macos.txt" dist/SHA256SUMS-macos.txt
+          ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -161,6 +292,8 @@ jobs:
     name: Windows signed .msi
     needs: verify
     runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -171,17 +304,99 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop-tauri/package-lock.json
 
+      - name: Resolve Cargo target directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+          if (-not $targetDir) { throw "failed to resolve Cargo target_directory" }
+          "CARGO_WORKSPACE_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved workspace target directory: $targetDir"
+
+      - name: Determine Windows signing mode
+        id: signing
+        shell: pwsh
+        env:
+          ALLOW_UNSIGNED: ${{ needs.verify.outputs.allow_unsigned }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @(
+            "AZURE_TENANT_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_CLIENT_SECRET",
+            "AZURE_CODE_SIGNING_ENDPOINT",
+            "AZURE_CODE_SIGNING_ACCOUNT",
+            "AZURE_CERT_PROFILE"
+          )
+          $missing = @()
+          foreach ($name in $required) {
+            if ([string]::IsNullOrEmpty((Get-Item "Env:$name" -ErrorAction SilentlyContinue).Value)) {
+              $missing += $name
+            }
+          }
+
+          if ($missing.Count -eq 0) {
+            "mode=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "Windows signing mode: signed (Azure Trusted Signing)"
+          } elseif ($env:ALLOW_UNSIGNED -eq "true") {
+            "mode=unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host "::warning::Unsigned Windows pre-release/dry-run build; missing secrets: $($missing -join ', ')"
+          } else {
+            Write-Host "::error::Stable Windows release requires all Azure Trusted Signing secrets; missing: $($missing -join ', ')"
+            exit 1
+          }
+
       - name: Install frontend dependencies
         working-directory: apps/desktop-tauri
         run: npm ci
 
       - name: Build desktop installers
         working-directory: apps/desktop-tauri
-        run: npx tauri build --bundles msi,nsis
+        run: npx --yes @tauri-apps/cli@2 build --bundles msi,nsis
+
+      - name: Build CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p sec-kit-cli
+
+      - name: Stage installers and CLI for signing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path sign-stage) { Remove-Item -Recurse -Force sign-stage }
+          New-Item -ItemType Directory -Force -Path sign-stage | Out-Null
+
+          $bundleDir = Join-Path $env:CARGO_WORKSPACE_TARGET_DIR "release/bundle"
+          $installers = Get-ChildItem -Recurse -Path $bundleDir -File |
+            Where-Object { $_.Extension -in ".msi", ".exe" }
+          if (-not $installers) {
+            throw "No Windows installers (.msi/.exe) found under $bundleDir"
+          }
+          foreach ($item in $installers) {
+            Copy-Item $item.FullName -Destination (Join-Path "sign-stage" $item.Name)
+          }
+
+          $cliPath = Join-Path $env:CARGO_WORKSPACE_TARGET_DIR "release/sec-kit.exe"
+          if (-not (Test-Path $cliPath)) {
+            throw "CLI binary not found at $cliPath"
+          }
+          Copy-Item $cliPath -Destination "sign-stage/sec-kit.exe"
+          Get-ChildItem sign-stage | Format-Table Name, Length
 
       # Spec 05 §5.2: Microsoft Azure Artifact Signing (Trusted Signing)
       # with an RFC 3161 timestamp for immediate SmartScreen reputation.
-      - name: Sign installers with Azure Trusted Signing
+      # Signs desktop .msi/.exe installers AND sec-kit.exe before zipping.
+      - name: Sign installers and CLI with Azure Trusted Signing
+        if: steps.signing.outputs.mode == 'signed'
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -190,39 +405,65 @@ jobs:
           endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
           trusted-signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE }}
-          files-folder: apps/desktop-tauri/src-tauri/target/release/bundle
+          files-folder: sign-stage
           files-folder-filter: msi,exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
       - name: Verify signatures
+        if: steps.signing.outputs.mode == 'signed'
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Recurse -Path "apps/desktop-tauri/src-tauri/target/release/bundle" -Include *.msi,*.exe
-          if (-not $files) { throw "no installers were produced" }
+          $ErrorActionPreference = "Stop"
+          $files = Get-ChildItem -Path "sign-stage" -File |
+            Where-Object { $_.Extension -in ".msi", ".exe" }
+          if (-not $files) { throw "no staged Windows binaries to verify" }
           foreach ($f in $files) {
             $result = Get-AuthenticodeSignature $f.FullName
-            if ($result.Status -ne "Valid") { throw "signature invalid for $($f.Name): $($result.Status)" }
+            if ($result.Status -ne "Valid") {
+              throw "signature invalid for $($f.Name): $($result.Status)"
+            }
             Write-Host "verified $($f.Name)"
           }
 
-      - name: Build and sign CLI
-        shell: pwsh
-        run: |
-          cargo build --release -p sec-kit-cli
-          Compress-Archive -Path target/release/sec-kit.exe -DestinationPath target/sec-kit-windows-x64.zip
-
       - name: Package artifacts
         shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Get-ChildItem -Recurse -Path "apps/desktop-tauri/src-tauri/target/release/bundle" -Include *.msi,*.exe |
-            ForEach-Object { Copy-Item $_.FullName -Destination "dist/$($_.Name)" }
-          Copy-Item target/sec-kit-windows-x64.zip dist/
-          Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
-            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
-            Set-Content -Path dist/SHA256SUMS.txt -Encoding utf8
+
+          $suffix = if ($env:SIGNING_MODE -eq "signed") { "" } else { "-unsigned" }
+
+          Get-ChildItem -Path "sign-stage" -File |
+            Where-Object { $_.Name -ne "sec-kit.exe" } |
+            ForEach-Object {
+              $destName = if ($suffix -ne "") {
+                "$($_.BaseName)$suffix$($_.Extension)"
+              } else {
+                $_.Name
+              }
+              Copy-Item $_.FullName -Destination (Join-Path "dist" $destName)
+            }
+
+          $zipName = "sec-kit-windows-x64$suffix.zip"
+          Compress-Archive -Path "sign-stage/sec-kit.exe" -DestinationPath (Join-Path "dist" $zipName)
+
+          $lines = Get-ChildItem dist -File |
+            Sort-Object Name |
+            ForEach-Object {
+              "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+            }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path dist) "SHA256SUMS-windows.txt"),
+            (($lines -join "`n") + "`n"),
+            $utf8NoBom
+          )
+          Get-ChildItem dist | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
@@ -237,12 +478,19 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch_label: x64
+          - target: aarch64-unknown-linux-gnu
+            arch_label: arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
           node-version: 20
           cache: npm
@@ -253,21 +501,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf \
-            rpm crossbuild-essential-arm64 gcc-aarch64-linux-gnu
+            rpm cmake crossbuild-essential-arm64 gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Resolve Cargo target directory
+        run: |
+          set -euo pipefail
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          echo "CARGO_WORKSPACE_TARGET_DIR=$TARGET_DIR" >> "$GITHUB_ENV"
+          echo "Resolved workspace target directory: $TARGET_DIR"
 
       - name: Install frontend dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         working-directory: apps/desktop-tauri
         run: npm ci
 
       - name: Build desktop bundles
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         working-directory: apps/desktop-tauri
-        run: npx tauri build --bundles deb,rpm,appimage
+        run: npx --yes @tauri-apps/cli@2 build --bundles deb,rpm,appimage
 
       - name: Build CLI
         run: |
+          set -euo pipefail
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            rustup target add aarch64-unknown-linux-gnu
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
             cargo build --release -p sec-kit-cli --target aarch64-unknown-linux-gnu
           else
             cargo build --release -p sec-kit-cli
@@ -276,17 +536,30 @@ jobs:
       - name: Assemble artifacts
         run: |
           set -euo pipefail
+          rm -rf dist
           mkdir -p dist
+          SUMFILE="SHA256SUMS-linux-${{ matrix.arch_label }}.txt"
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            BIN="target/aarch64-unknown-linux-gnu/release/sec-kit"
+            BIN="$CARGO_WORKSPACE_TARGET_DIR/aarch64-unknown-linux-gnu/release/sec-kit"
+            test -f "$BIN"
             tar -czf "dist/sec-kit-linux-arm64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
           else
-            tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C target/release sec-kit
-            find apps/desktop-tauri/src-tauri/target/release/bundle \
-              -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
-              -exec cp {} dist/ \;
+            BIN="$CARGO_WORKSPACE_TARGET_DIR/release/sec-kit"
+            test -f "$BIN"
+            tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
+            BUNDLE_DIR="$CARGO_WORKSPACE_TARGET_DIR/release/bundle"
+            FOUND="$(find "$BUNDLE_DIR" -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \))"
+            if [ -z "$FOUND" ]; then
+              echo "::error::No Linux desktop bundles (.deb/.rpm/.AppImage) found under $BUNDLE_DIR"
+              exit 1
+            fi
+            while IFS= read -r bundle; do
+              cp "$bundle" dist/
+            done <<< "$FOUND"
           fi
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          (cd dist && LC_ALL=C sha256sum * > "$RUNNER_TEMP/$SUMFILE")
+          mv "$RUNNER_TEMP/$SUMFILE" "dist/$SUMFILE"
+          ls -la dist
 
       # Keyless Sigstore signing via GitHub Actions OIDC.
       - name: Install cosign
@@ -295,6 +568,7 @@ jobs:
       - name: Sign artifacts (keyless)
         run: |
           set -euo pipefail
+          SUMFILE="SHA256SUMS-linux-${{ matrix.arch_label }}.txt"
           cd dist
           for file in *.tar.gz *.deb *.rpm *.AppImage; do
             [ -e "$file" ] || continue
@@ -302,7 +576,7 @@ jobs:
               --bundle "${file}.sigstore.json" \
               "$file"
           done
-          cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+          cosign sign-blob --yes --bundle "${SUMFILE}.sigstore.json" "$SUMFILE"
 
       - name: Attest build provenance (SLSA level 2)
         uses: actions/attest-build-provenance@v2
@@ -318,27 +592,62 @@ jobs:
   # -------------------------------------------------------------- publish
   publish:
     name: Publish release
-    needs: [macos, windows, linux]
+    needs: [verify, macos, windows, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Enforce stable-release signing gate
+        env:
+          IS_STABLE_TAG: ${{ needs.verify.outputs.is_stable_tag }}
+          MACOS_SIGNED: ${{ needs.macos.outputs.signed }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_STABLE_TAG" = "true" ] && { [ "$MACOS_SIGNED" != "true" ] || [ "$WINDOWS_SIGNED" != "true" ]; }; then
+            echo "::error::Refusing to publish unsigned artifacts on stable tag ${GITHUB_REF_NAME} (macos_signed=$MACOS_SIGNED windows_signed=$WINDOWS_SIGNED)"
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Flatten artifacts
+      - name: Flatten artifacts and include User Guide
         run: |
+          set -euo pipefail
+          rm -rf dist
           mkdir -p dist
-          find artifacts -type f -exec cp {} dist/ \;
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [ -e "dist/$base" ]; then
+              echo "::error::Artifact filename collision detected: $base"
+              exit 1
+            fi
+            cp "$file" "dist/$base"
+          done < <(find artifacts -type f -print0)
+
+          cp docs/USER_GUIDE.md dist/USER_GUIDE.md
           ls -la dist
 
-      - name: Verify Linux signatures
-        uses: sigstore/cosign-installer@v3
-      - name: cosign verify-blob
+      - name: Verify per-platform checksums
         run: |
           set -euo pipefail
           cd dist
+          for sumfile in SHA256SUMS-*.txt; do
+            [ -e "$sumfile" ] || continue
+            sha256sum -c "$sumfile"
+          done
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Verify Linux signatures
+        run: |
+          set -euo pipefail
+          cd dist
+          verified=0
           for bundle in *.sigstore.json; do
             [ -e "$bundle" ] || continue
             artifact="${bundle%.sigstore.json}"
@@ -348,12 +657,75 @@ jobs:
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
               "$artifact"
             echo "verified $artifact"
+            verified=$((verified + 1))
           done
+          if [ "$verified" -eq 0 ]; then
+            echo "::error::No Sigstore bundles found to verify"
+            exit 1
+          fi
+
+      - name: Generate and sign combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C find . -maxdepth 1 -type f \
+            ! -name 'SHA256SUMS*.txt' \
+            ! -name '*.sigstore.json' \
+            -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+          cosign verify-blob \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            --certificate-identity-regexp "https://github.com/${{ github.repository }}/.*" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            SHA256SUMS.txt
+
+      - name: Generate release notes
+        env:
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          MACOS_SIGNED: ${{ needs.macos.outputs.signed }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            if [ "$MACOS_SIGNED" != "true" ] || [ "$WINDOWS_SIGNED" != "true" ]; then
+              echo "> [!WARNING]"
+              echo "> **Unsigned Pre-Release Build (${TAG})**"
+              echo "> One or more desktop installers in this pre-release were built **without** commercial code-signing certificates:"
+              echo "> - macOS (.dmg / CLI): $([ "$MACOS_SIGNED" = "true" ] && echo "Signed & notarized" || echo "**UNSIGNED** (not notarized; Gatekeeper will prompt)")"
+              echo "> - Windows (.msi / .exe / CLI): $([ "$WINDOWS_SIGNED" = "true" ] && echo "Signed via Azure Trusted Signing" || echo "**UNSIGNED** (SmartScreen will prompt)")"
+              echo "> - Linux (CLI / .deb / .rpm / .AppImage): Keyless Sigstore signed + SLSA provenance attested"
+              echo ">"
+              echo "> Stable \`vX.Y.Z\` releases strictly enforce Apple Developer ID notarization and Azure Trusted Signing."
+              echo ""
+            fi
+            echo "### Getting Started"
+            echo "- Read the plain-English **[User Guide](https://github.com/${REPO}/blob/${TAG}/docs/USER_GUIDE.md)** (also attached below as \`USER_GUIDE.md\`)."
+            echo ""
+            echo "### Verifying Downloads"
+            echo '```bash'
+            echo "# Verify combined checksums (all platforms + USER_GUIDE.md)"
+            echo "sha256sum -c --ignore-missing SHA256SUMS.txt"
+            echo ""
+            echo "# Verify Sigstore signature on SHA256SUMS.txt (or any Linux artifact)"
+            echo "cosign verify-blob \\"
+            echo "  --bundle SHA256SUMS.txt.sigstore.json \\"
+            echo "  --certificate-identity-regexp \"https://github.com/${REPO}/.*\" \\"
+            echo "  --certificate-oidc-issuer \"https://token.actions.githubusercontent.com\" \\"
+            echo "  SHA256SUMS.txt"
+            echo '```'
+          } > release-notes.md
+          cat release-notes.md
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             dist/*
