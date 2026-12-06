@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod snapshot;
+pub mod solutions;
 
 use std::path::{Path, PathBuf};
 
@@ -48,7 +49,7 @@ pub trait Remediator: Send + Sync {
 /// Spec 04 §3.1: `unified_diff` is always redacted before display. The patch is
 /// recomputed from the live file at apply time, so redaction never affects what
 /// is written.
-fn safe_diff(diff: UnifiedDiff) -> String {
+pub(crate) fn safe_diff(diff: UnifiedDiff) -> String {
     sec_kit_core::scrub(&diff.text).text
 }
 
@@ -672,7 +673,7 @@ pub fn resolve_env_contents(
     Ok(resolved)
 }
 
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let text = path.display().to_string();
     if let Some(home) = std::env::var_os("HOME")
         && let Some(rest) = text.strip_prefix(&home.to_string_lossy().into_owned())
@@ -684,15 +685,25 @@ fn display_path(path: &Path) -> String {
 
 /// Default remediator set for a profile.
 pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remediator>> {
-    vec![
+    let mut list: Vec<Box<dyn Remediator>> = vec![
         Box::new(KeychainMigrator::new(
             workspace.join(".env"),
             &OsKeychain,
             workspace.display().to_string(),
         )),
+        Box::new(solutions::LocalAiBindLockRemediator::new(
+            workspace.join(".env"),
+        )),
+        Box::new(solutions::StartupQuarantineRemediator::new(home)),
         Box::new(SshPqHardener::new(home)),
         Box::new(GitSshSignHardener::new(home)),
-    ]
+    ];
+    for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
+        list.push(Box::new(solutions::McpRootHardener::new(
+            mcp_cfg, workspace,
+        )));
+    }
+    list
 }
 
 /// Plan every applicable action for a finding set.

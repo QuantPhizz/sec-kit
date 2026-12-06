@@ -1,0 +1,231 @@
+//! Local redacted posture history store (Spec 06 Wave 5B).
+//!
+//! Stores sanitized scan reports under the user's state directory (capped at
+//! 25 per profile) so the desktop HUD and CLI can compute posture trend
+//! sparklines, Fixed/New drift deltas, and Before -> After Proof PDFs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use sec_kit_core::{Profile, ScanReport};
+use serde::{Deserialize, Serialize};
+
+use crate::pdf::grade_for;
+
+const MAX_ENTRIES_PER_PROFILE: usize = 25;
+
+/// Lightweight summary point for the desktop trend sparkline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryPoint {
+    pub id: String,
+    pub generated_at: String,
+    pub profile: Profile,
+    pub target: String,
+    pub grade: String,
+    pub total: usize,
+    pub critical: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub info: usize,
+}
+
+impl HistoryPoint {
+    pub fn from_report(id: String, report: &ScanReport) -> Self {
+        let counts = report.counts();
+        Self {
+            id,
+            generated_at: report.generated_at.to_rfc3339(),
+            profile: report.profile,
+            target: report.target.clone(),
+            grade: grade_for(&counts).to_owned(),
+            total: counts.total(),
+            critical: counts.critical,
+            high: counts.high,
+            medium: counts.medium,
+            low: counts.low,
+            info: counts.info,
+        }
+    }
+}
+
+/// Default local history root (`$XDG_STATE_HOME/sec-kit/history` or `~/.local/state/sec-kit/history`).
+pub fn default_root() -> PathBuf {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(state).join("sec-kit/history");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".local/state/sec-kit/history");
+    }
+    std::env::temp_dir().join("sec-kit-history")
+}
+
+/// Persist a sanitized scan report into the default history directory.
+pub fn record_scan(report: &ScanReport) -> Result<HistoryPoint> {
+    record_scan_at(&default_root(), report)
+}
+
+/// Persist a sanitized scan report under an explicit history root.
+pub fn record_scan_at(root: &Path, report: &ScanReport) -> Result<HistoryPoint> {
+    let clean = report.sanitized();
+    let dir = root.join(clean.profile.as_str());
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("cannot create history directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let ts = clean.generated_at.format("%Y%m%dT%H%M%S%.3fZ");
+    let id = format!("{ts}-{}", clean.profile.as_str());
+    let path = dir.join(format!("{id}.json"));
+    let bytes = serde_json::to_vec_pretty(&clean)?;
+    fs::write(&path, &bytes)
+        .with_context(|| format!("cannot write history entry {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+
+    prune_old(&dir, MAX_ENTRIES_PER_PROFILE);
+    Ok(HistoryPoint::from_report(id, &clean))
+}
+
+/// Load chronological history points (oldest -> newest) for `profile`.
+pub fn load_points(profile: Profile) -> Result<Vec<HistoryPoint>> {
+    load_points_at(&default_root(), profile)
+}
+
+/// Load chronological history points under an explicit root.
+pub fn load_points_at(root: &Path, profile: Profile) -> Result<Vec<HistoryPoint>> {
+    let reports = load_reports_at(root, profile)?;
+    Ok(reports
+        .into_iter()
+        .map(|(id, rep)| HistoryPoint::from_report(id, &rep))
+        .collect())
+}
+
+/// Load the previous scan report for drift comparison (second-most-recent if
+/// `current` was just recorded, or most-recent otherwise) and the earliest
+/// baseline report for Before -> After Remediation Proof PDFs.
+pub fn load_previous_and_baseline(
+    profile: Profile,
+    current_generated_at: Option<&str>,
+) -> Result<(Option<ScanReport>, Option<ScanReport>)> {
+    load_previous_and_baseline_at(&default_root(), profile, current_generated_at)
+}
+
+pub fn load_previous_and_baseline_at(
+    root: &Path,
+    profile: Profile,
+    current_generated_at: Option<&str>,
+) -> Result<(Option<ScanReport>, Option<ScanReport>)> {
+    let reports = load_reports_at(root, profile)?;
+    let prior: Vec<ScanReport> = reports
+        .into_iter()
+        .map(|(_, rep)| rep)
+        .filter(|rep| {
+            current_generated_at
+                .map(|cur| rep.generated_at.to_rfc3339() != cur)
+                .unwrap_or(true)
+        })
+        .collect();
+    let baseline = prior.first().cloned();
+    let previous = prior.last().cloned();
+    Ok((previous, baseline))
+}
+
+fn load_reports_at(root: &Path, profile: Profile) -> Result<Vec<(String, ScanReport)>> {
+    let dir = root.join(profile.as_str());
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+
+    let mut out = Vec::new();
+    for path in entries {
+        let id = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(report) = serde_json::from_slice::<ScanReport>(&bytes)
+        {
+            out.push((id, report));
+        }
+    }
+    Ok(out)
+}
+
+fn prune_old(dir: &Path, keep: usize) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = read
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for stale in files.iter().take(files.len() - keep) {
+        let _ = fs::remove_file(stale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sec_kit_core::{Domain, Finding, Severity};
+
+    #[test]
+    fn records_scrubs_and_returns_baseline_and_previous() {
+        let root = std::env::temp_dir().join(format!(
+            "sec-kit-history-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let mut first = ScanReport::new(Profile::Pro, "repo:/Users/alice/app");
+        first.push(
+            Finding::new(
+                "SECRET-001",
+                "Leak",
+                Severity::Critical,
+                Domain::SecretsAtRest,
+            )
+            .with_technical_detail("api_key=sk-proj-abcdefghijklmnopqrstuvwxyz"),
+        );
+        let p1 = record_scan_at(&root, &first).unwrap();
+        assert_eq!(p1.grade, "F");
+        assert!(!p1.target.contains("alice"));
+
+        let mut second = ScanReport::new(Profile::Pro, "repo:/Users/alice/app");
+        second.generated_at = first.generated_at + chrono::Duration::seconds(5);
+        let p2 = record_scan_at(&root, &second).unwrap();
+        assert_eq!(p2.grade, "A");
+
+        let points = load_points_at(&root, Profile::Pro).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].grade, "F");
+        assert_eq!(points[1].grade, "A");
+
+        let (prev, base) =
+            load_previous_and_baseline_at(&root, Profile::Pro, Some(&p2.generated_at)).unwrap();
+        assert_eq!(prev.unwrap().findings.len(), 1);
+        assert_eq!(base.unwrap().findings.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

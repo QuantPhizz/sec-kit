@@ -5130,7 +5130,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sec-kit-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5150,7 +5150,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -5159,9 +5159,10 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "reqwest",
  "sec-kit-core",
  "sec-kit-net-probes",
  "sec-kit-os-adapters",
@@ -5178,7 +5179,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-mcp-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -5197,7 +5198,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-net-probes"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "hickory-resolver",
@@ -5214,8 +5215,9 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-os-adapters"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "anyhow",
  "sec-kit-core",
  "serde",
  "serde_json",
@@ -5225,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-remediate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5241,7 +5243,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-repo-audit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ignore",
  "sec-kit-core",
@@ -5252,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "sec-kit-report"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",

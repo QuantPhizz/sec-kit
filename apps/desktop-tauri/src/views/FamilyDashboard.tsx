@@ -1,6 +1,13 @@
-import { useState } from "react";
-import type { Finding, ScanReport, Severity, SystemSettingTarget } from "../ipc";
-import { openSystemSetting, toUiError } from "../ipc";
+import { useEffect, useState } from "react";
+import type {
+  Finding,
+  GuardStatus,
+  ScanReport,
+  Severity,
+  SystemSettingTarget,
+  UpdateCheckResult,
+} from "../ipc";
+import { manageGuard, openSystemSetting, toUiError } from "../ipc";
 
 /** Tier 0 — Family Shield. Plain English, read-only, with guided OS settings deep-links. */
 
@@ -207,6 +214,48 @@ export default function FamilyDashboard({
 }: Props) {
   const [guideHint, setGuideHint] = useState<string | null>(null);
   const [guideError, setGuideError] = useState<string | null>(null);
+  const [guard, setGuard] = useState<GuardStatus | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [guardBusy, setGuardBusy] = useState(false);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await manageGuard("status");
+        setGuard(res.guard);
+      } catch {
+        // Non-fatal
+      }
+    })();
+  }, []);
+
+  async function toggleWeeklyGuard(): Promise<void> {
+    setGuardBusy(true);
+    setGuideError(null);
+    try {
+      const action = guard?.enabled ? "disable" : "enable-weekly";
+      const res = await manageGuard(action);
+      setGuard(res.guard);
+    } catch (caught) {
+      setGuideError(toUiError(caught).message);
+    } finally {
+      setGuardBusy(false);
+    }
+  }
+
+  async function runUpdateCheck(): Promise<void> {
+    setGuardBusy(true);
+    setGuideError(null);
+    try {
+      const res = await manageGuard("check-update");
+      setGuard(res.guard);
+      setUpdateInfo(res.update);
+    } catch (caught) {
+      setGuideError(toUiError(caught).message);
+    } finally {
+      setGuardBusy(false);
+    }
+  }
 
   const posture = postureFor(report);
   const copy = POSTURE_COPY[posture];
@@ -323,6 +372,38 @@ export default function FamilyDashboard({
             </article>
           );
         })}
+      </div>
+
+      <div className="card flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h3 className="text-sm font-semibold">Ongoing Protection &amp; Updates</h3>
+          <p className="mt-0.5 text-xs text-shield-muted">
+            {guard?.enabled
+              ? `Quiet Weekly Checkup is ON (${guard.schedule}). Runs locally offline.`
+              : "Optional local weekly checkup (off by default) and manual verified update check."}
+          </p>
+          {updateInfo !== null && (
+            <p className="mt-1.5 text-xs text-shield-text">{updateInfo.message}</p>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn-quiet text-xs"
+            disabled={guardBusy}
+            onClick={() => void toggleWeeklyGuard()}
+          >
+            {guard?.enabled ? "Turn Off Weekly Checkup" : "Enable Quiet Weekly Checkup"}
+          </button>
+          <button
+            type="button"
+            className="btn-quiet text-xs"
+            disabled={guardBusy}
+            onClick={() => void runUpdateCheck()}
+          >
+            Check for Updates
+          </button>
+        </div>
       </div>
 
       {report !== null && (

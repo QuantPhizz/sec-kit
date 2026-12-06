@@ -10,10 +10,14 @@ use std::time::Instant;
 use sec_kit_core::{AuditRun, Profile, ScanReport, scrub};
 use sec_kit_net_probes::{ProbeOptions, audit_domain, normalize_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
+use sec_kit_os_adapters::guard::{self, GuardStatus};
 use sec_kit_remediate::snapshot::{self, SnapshotManifest};
+use sec_kit_remediate::solutions::{
+    self, FixSnippet, LocalAiBindLockRemediator, McpRootHardener, StartupQuarantineRemediator,
+};
 use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
-use sec_kit_report::{crosswalk, pdf};
+use sec_kit_report::{crosswalk, drift, history, pdf};
 use serde::{Deserialize, Serialize};
 
 /// Sanitized, serializable error. Never carries OS stack traces or file bodies.
@@ -64,6 +68,9 @@ pub struct RunScanRequest {
     pub profile: Profile,
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Additional project directories for Agency Multi-Repo Portfolio scans.
+    #[serde(default)]
+    pub repo_paths: Vec<String>,
     #[serde(default)]
     pub domains: Vec<String>,
 }
@@ -108,10 +115,66 @@ pub struct UndoResult {
 
 /// Report export format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ReportFormat {
     Json,
     Pdf,
+    ProofPdf,
+    CiWorkflow,
+}
+
+/// Optional white-label branding inputs supplied from the Agency Audit UI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrandInput {
+    #[serde(default)]
+    pub agency_name: String,
+    #[serde(default)]
+    pub client_name: String,
+    #[serde(default)]
+    pub engagement_id: String,
+    #[serde(default)]
+    pub primary_color: String,
+    #[serde(default)]
+    pub accent_color: String,
+}
+
+impl BrandInput {
+    fn into_brand_config(self) -> pdf::BrandConfig {
+        let mut cfg = pdf::BrandConfig::default();
+        if !self.agency_name.trim().is_empty() {
+            cfg.agency_name = scrub(self.agency_name.trim()).text;
+        }
+        if !self.client_name.trim().is_empty() {
+            cfg.client_name = scrub(self.client_name.trim()).text;
+        }
+        if !self.engagement_id.trim().is_empty() {
+            cfg.engagement_id = scrub(self.engagement_id.trim()).text;
+        }
+        if !self.primary_color.trim().is_empty() {
+            cfg = pdf::BrandConfig::parse_toml(&format!(
+                "agency_name = \"{}\"\nclient_name = \"{}\"\nengagement_id = \"{}\"\nprimary_color = \"{}\"\naccent_color = \"{}\"\n",
+                cfg.agency_name,
+                cfg.client_name,
+                cfg.engagement_id,
+                self.primary_color.trim(),
+                if self.accent_color.trim().is_empty() {
+                    cfg.accent_color.as_str()
+                } else {
+                    self.accent_color.trim()
+                }
+            ));
+        } else if !self.accent_color.trim().is_empty() {
+            cfg = pdf::BrandConfig::parse_toml(&format!(
+                "agency_name = \"{}\"\nclient_name = \"{}\"\nengagement_id = \"{}\"\nprimary_color = \"{}\"\naccent_color = \"{}\"\n",
+                cfg.agency_name,
+                cfg.client_name,
+                cfg.engagement_id,
+                cfg.primary_color,
+                self.accent_color.trim()
+            ));
+        }
+        cfg
+    }
 }
 
 /// `export_report` request.
@@ -120,6 +183,10 @@ pub struct ExportReportRequest {
     pub report: ScanReport,
     pub format: ReportFormat,
     pub dest_path: String,
+    #[serde(default)]
+    pub brand: Option<BrandInput>,
+    #[serde(default)]
+    pub baseline_report: Option<ScanReport>,
 }
 
 /// `export_report` response.
@@ -160,6 +227,68 @@ pub struct OpenSettingResult {
     pub hint: String,
 }
 
+/// `get_posture_insights` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostureInsightsRequest {
+    pub profile: Profile,
+    #[serde(default)]
+    pub current_report: Option<ScanReport>,
+}
+
+/// Compact drift summary between the current scan and the previous recorded scan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriftSummary {
+    pub previous_grade: String,
+    pub new_count: usize,
+    pub resolved_count: usize,
+    pub unchanged_count: usize,
+    pub has_baseline_for_proof: bool,
+}
+
+/// Aggregated Wave 5B/5C insights for the desktop HUD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostureInsights {
+    pub history: Vec<history::HistoryPoint>,
+    pub drift: Option<DriftSummary>,
+    pub fix_snippets: Vec<FixSnippet>,
+    pub ci_workflow: String,
+    pub guard: GuardStatus,
+}
+
+/// Closed allowlist of actions for `manage_guard` (Spec 06 Wave 5C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardAction {
+    Status,
+    EnableWeekly,
+    Disable,
+    CheckUpdate,
+}
+
+/// `manage_guard` request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ManageGuardRequest {
+    pub action: GuardAction,
+}
+
+/// Result of a manual, Rust-only GitHub Release update check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub has_checksums: bool,
+    pub release_url: String,
+    pub message: String,
+}
+
+/// `manage_guard` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardActionResult {
+    pub guard: GuardStatus,
+    pub update: Option<UpdateCheckResult>,
+}
+
 /// Resolve the user's home directory.
 pub fn home_dir() -> Result<PathBuf, UiError> {
     std::env::var_os("HOME")
@@ -193,31 +322,36 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     merge(&mut report, adapter.audit(profile));
     targets.push(format!("host:{platform}"));
 
-    // 2. Optional project folder, validated before use. When absent we never
+    // 2. Optional project folder(s), validated before use. When absent we never
     //    substitute the process working directory: in a packaged `.app`/`.msi`
     //    that would silently audit the install location.
-    let repo_root: Option<PathBuf> = match request.repo_path.as_deref() {
-        Some(path) => Some(canonical_dir(path)?),
-        None => None,
-    };
+    let mut repo_roots: Vec<PathBuf> = Vec::new();
+    if let Some(path) = request.repo_path.as_deref() {
+        repo_roots.push(canonical_dir(path)?);
+    }
+    for path in &request.repo_paths {
+        let canonical = canonical_dir(path)?;
+        if !repo_roots.contains(&canonical) {
+            repo_roots.push(canonical);
+        }
+    }
 
-    // 3. Global AI configuration always runs for starter and above; when a
-    //    project is selected its repo-local configs are added to the same pass
-    //    (standard home paths are de-duplicated internally).
+    // 3. Global AI configuration always runs for starter and above; when one or
+    //    more projects are selected their repo-local configs are added too.
     if profile.includes(Profile::Starter) {
-        let ai_targets: Vec<PathBuf> = repo_root.iter().cloned().collect();
         report.checks_run += 1;
         report
             .findings
-            .extend(ai_stack::scan_ai_configs(&ai_targets, profile));
-        targets.push(match repo_root.as_ref() {
-            Some(root) => format!("ai-stack:{}", root.display()),
-            None => "ai-stack:global".to_owned(),
+            .extend(ai_stack::scan_ai_configs(&repo_roots, profile));
+        targets.push(match repo_roots.as_slice() {
+            [] => "ai-stack:global".to_owned(),
+            [only] => format!("ai-stack:{}", only.display()),
+            many => format!("ai-stack:portfolio({})", many.len()),
         });
     }
 
-    // 4. Repository scan only when a folder was explicitly chosen.
-    if let Some(root) = repo_root.as_ref() {
+    // 4. Repository scan(s) only when folder(s) were explicitly chosen.
+    for root in &repo_roots {
         merge(
             &mut report,
             audit_repo(root, profile, &RepoAuditOptions::default()),
@@ -247,7 +381,9 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
     report.sort();
     // Redaction boundary: nothing leaves this module unsanitized.
-    Ok(report.sanitized())
+    let sanitized = report.sanitized();
+    let _ = history::record_scan(&sanitized);
+    Ok(sanitized)
 }
 
 /// Plan remediations without touching disk.
@@ -378,11 +514,29 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
 
     // Defensive re-sanitization: the payload crossed a process boundary.
     let report = request.report.sanitized();
+    let brand = request
+        .brand
+        .map(BrandInput::into_brand_config)
+        .unwrap_or_default();
     let bytes = match request.format {
         ReportFormat::Json => serde_json::to_vec_pretty(&report)
             .map_err(|error| UiError::internal(format!("cannot serialize report: {error}")))?,
-        ReportFormat::Pdf => {
-            pdf::render_pdf(&report, &pdf::BrandConfig::default()).map_err(UiError::from)?
+        ReportFormat::Pdf => pdf::render_pdf(&report, &brand).map_err(UiError::from)?,
+        ReportFormat::ProofPdf => {
+            let baseline = match request.baseline_report {
+                Some(explicit) => explicit.sanitized(),
+                None => {
+                    let cur_ts = report.generated_at.to_rfc3339();
+                    let (_, base) =
+                        history::load_previous_and_baseline(report.profile, Some(&cur_ts))
+                            .unwrap_or((None, None));
+                    base.unwrap_or_else(|| report.clone())
+                }
+            };
+            pdf::render_proof_pdf(&baseline, &report, &brand).map_err(UiError::from)?
+        }
+        ReportFormat::CiWorkflow => {
+            solutions::generate_github_actions_gate(report.profile).into_bytes()
         }
     };
 
@@ -428,7 +582,14 @@ fn remediators_for<'a>(
             store,
             workspace.display().to_string(),
         )));
+        remediators.push(Box::new(LocalAiBindLockRemediator::new(
+            workspace.join(".env"),
+        )));
+        for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
+            remediators.push(Box::new(McpRootHardener::new(mcp_cfg, workspace)));
+        }
     }
+    remediators.push(Box::new(StartupQuarantineRemediator::new(home)));
     remediators.push(Box::new(sec_kit_remediate::SshPqHardener::new(home)));
     remediators.push(Box::new(sec_kit_remediate::GitSshSignHardener::new(home)));
     remediators
@@ -620,6 +781,186 @@ pub fn open_system_setting(
     }
 }
 
+/// Return local posture history, drift deltas, copy-paste Edge/DNS fixes,
+/// GitHub Actions CI workflow template, and weekly guard status.
+pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureInsights, UiError> {
+    let history_points = history::load_points(request.profile).unwrap_or_default();
+    let current = request.current_report.map(|r| r.sanitized());
+
+    let drift_summary = if let Some(ref cur) = current {
+        let cur_ts = cur.generated_at.to_rfc3339();
+        let (prev, base) = history::load_previous_and_baseline(request.profile, Some(&cur_ts))
+            .unwrap_or((None, None));
+        prev.map(|previous| {
+            let d = drift::drift(cur, &previous);
+            let (new_count, resolved_count, unchanged_count) = d.counts();
+            DriftSummary {
+                previous_grade: pdf::grade_for(&previous.counts()).to_owned(),
+                new_count,
+                resolved_count,
+                unchanged_count,
+                has_baseline_for_proof: base.is_some(),
+            }
+        })
+    } else {
+        None
+    };
+
+    let fix_snippets = current
+        .as_ref()
+        .map(solutions::generate_edge_dns_fixes)
+        .unwrap_or_default();
+
+    Ok(PostureInsights {
+        history: history_points,
+        drift: drift_summary,
+        fix_snippets,
+        ci_workflow: solutions::generate_github_actions_gate(request.profile),
+        guard: guard::status(),
+    })
+}
+
+/// Manage the opt-in local Scheduled Posture Guard or perform a manual
+/// Rust-only update check against GitHub Releases (never from WebView).
+pub async fn manage_guard(request: ManageGuardRequest) -> Result<GuardActionResult, UiError> {
+    match request.action {
+        GuardAction::Status => Ok(GuardActionResult {
+            guard: guard::status(),
+            update: None,
+        }),
+        GuardAction::EnableWeekly => {
+            let status = guard::enable_weekly().map_err(UiError::from)?;
+            Ok(GuardActionResult {
+                guard: status,
+                update: None,
+            })
+        }
+        GuardAction::Disable => {
+            let status = guard::disable().map_err(UiError::from)?;
+            Ok(GuardActionResult {
+                guard: status,
+                update: None,
+            })
+        }
+        GuardAction::CheckUpdate => {
+            let update = check_latest_release().await;
+            Ok(GuardActionResult {
+                guard: guard::status(),
+                update: Some(update),
+            })
+        }
+    }
+}
+
+/// Query GitHub Releases over Rust TLS (`webpki-roots`) for the latest version.
+async fn check_latest_release() -> UpdateCheckResult {
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let release_url = "https://github.com/QuantPhizz/sec-kit/releases".to_owned();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent(format!("sec-kit/{current}"))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                has_checksums: false,
+                release_url,
+                message: "Could not initialize TLS client for update check.".to_owned(),
+            };
+        }
+    };
+
+    let api_url = "https://api.github.com/repos/QuantPhizz/sec-kit/releases?per_page=1";
+    let resp = match client.get(api_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                has_checksums: false,
+                release_url,
+                message: "Offline or GitHub unreachable — no update check performed.".to_owned(),
+            };
+        }
+    };
+
+    let Ok(body) = resp.text().await else {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            has_checksums: false,
+            release_url,
+            message: "Failed to read update check response.".to_owned(),
+        };
+    };
+    let Ok(releases) = serde_json::from_str::<Vec<serde_json::Value>>(&body) else {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            has_checksums: false,
+            release_url,
+            message: "Unexpected release response format.".to_owned(),
+        };
+    };
+
+    let Some(latest) = releases.first() else {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            has_checksums: false,
+            release_url,
+            message: "You are on the latest available release.".to_owned(),
+        };
+    };
+
+    let tag = latest["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('v');
+    let html_url = latest["html_url"]
+        .as_str()
+        .unwrap_or(&release_url)
+        .to_owned();
+    let has_checksums = latest["assets"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|a| a["name"].as_str() == Some("SHA256SUMS.txt"))
+    });
+    let update_available = !tag.is_empty() && tag != current;
+    let message = if update_available {
+        format!(
+            "Version {tag} is available ({}). Verify SHA256SUMS.txt or run `brew upgrade sec-kit` / `winget upgrade QuantPhizz.SecKit`.",
+            if has_checksums {
+                "SHA256SUMS.txt attached"
+            } else {
+                "check release notes"
+            }
+        )
+    } else {
+        format!("Up to date on v{current}.")
+    };
+
+    UpdateCheckResult {
+        current_version: current,
+        latest_version: if tag.is_empty() {
+            None
+        } else {
+            Some(tag.to_owned())
+        },
+        update_available,
+        has_checksums,
+        release_url: html_url,
+        message,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +1104,8 @@ mod tests {
             report: report.clone(),
             format: ReportFormat::Json,
             dest_path: String::new(),
+            brand: None,
+            baseline_report: None,
         };
         assert_eq!(
             export_report(base.clone()).unwrap_err().code,
@@ -796,6 +1139,8 @@ mod tests {
             report,
             format: ReportFormat::Json,
             dest_path: destination.display().to_string(),
+            brand: None,
+            baseline_report: None,
         })
         .unwrap();
 
@@ -819,6 +1164,8 @@ mod tests {
             report,
             format: ReportFormat::Pdf,
             dest_path: destination.display().to_string(),
+            brand: None,
+            baseline_report: None,
         })
         .unwrap();
 
@@ -841,6 +1188,7 @@ mod tests {
         let request = RunScanRequest {
             profile: Profile::Pro,
             repo_path: Some(workspace.display().to_string()),
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         };
         let report = tauri_block_on(run_scan(request)).expect("scan should succeed");
@@ -875,6 +1223,7 @@ mod tests {
         let starter = tauri_block_on(run_scan(RunScanRequest {
             profile: Profile::Starter,
             repo_path: None,
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         }));
 
@@ -932,6 +1281,7 @@ mod tests {
         let result = tauri_block_on(run_scan(RunScanRequest {
             profile: Profile::Starter,
             repo_path: None,
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         }));
 
@@ -994,6 +1344,7 @@ mod tests {
         let result = tauri_block_on(run_scan(RunScanRequest {
             profile: Profile::Starter,
             repo_path: Some(project.display().to_string()),
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         }));
 
@@ -1061,6 +1412,7 @@ mod tests {
         let scan = tauri_block_on(run_scan(RunScanRequest {
             profile: Profile::Starter,
             repo_path: Some(repo_path.clone()),
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         }))
         .expect("scan should succeed");
@@ -1189,6 +1541,7 @@ mod tests {
         let request = RunScanRequest {
             profile: Profile::Family,
             repo_path: None,
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         };
         let report = tauri_block_on(run_scan(request)).unwrap();
@@ -1207,6 +1560,7 @@ mod tests {
         let request = RunScanRequest {
             profile: Profile::Starter,
             repo_path: Some("/definitely/not/here".to_owned()),
+            repo_paths: Vec::new(),
             domains: Vec::new(),
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
@@ -1219,6 +1573,7 @@ mod tests {
         let request = RunScanRequest {
             profile: Profile::Family,
             repo_path: None,
+            repo_paths: Vec::new(),
             domains: vec!["example.com".to_owned()],
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();

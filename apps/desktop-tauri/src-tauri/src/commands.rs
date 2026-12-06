@@ -1,12 +1,13 @@
-//! The seven typed IPC commands (Spec 05 §3 + Spec 06 §2.3–2.4).
+//! The nine audited typed IPC commands (Spec 05 §3 + Spec 06 Waves 5A–5C).
 //!
 //! This file is a thin `#[tauri::command]` shim: every command delegates to
 //! [`crate::ipc`], which is plain Rust and independently tested. No command
 //! accepts an arbitrary file path for reading, runs a shell, or returns raw OS errors.
 
 use crate::ipc::{
-    ApplyRemediationRequest, ExportReportRequest, ExportResult, OpenSettingResult,
-    OpenSystemSettingRequest, PreviewRemediationRequest, RunScanRequest, UiError,
+    ApplyRemediationRequest, ExportReportRequest, ExportResult, GuardActionResult,
+    ManageGuardRequest, OpenSettingResult, OpenSystemSettingRequest, PostureInsights,
+    PostureInsightsRequest, PreviewRemediationRequest, RunScanRequest, UiError,
     UndoRemediationRequest, UndoResult,
 };
 use sec_kit_remediate::snapshot::SnapshotManifest;
@@ -39,7 +40,7 @@ pub async fn undo_remediation(request: UndoRemediationRequest) -> Result<UndoRes
     blocking(move || crate::ipc::undo_remediation(request)).await
 }
 
-/// Write a scrubbed JSON or PDF report to a path chosen by the user.
+/// Write a scrubbed JSON, Blueprint PDF, Remediation Proof PDF, or CI workflow file.
 #[tauri::command]
 pub async fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiError> {
     blocking(move || crate::ipc::export_report(request)).await
@@ -59,6 +60,20 @@ pub async fn open_system_setting(
     blocking(move || crate::ipc::open_system_setting(request)).await
 }
 
+/// Return local posture history, drift deltas, Edge/DNS fix snippets, CI template, and guard status.
+#[tauri::command]
+pub async fn get_posture_insights(
+    request: PostureInsightsRequest,
+) -> Result<PostureInsights, UiError> {
+    blocking(move || crate::ipc::get_posture_insights(request)).await
+}
+
+/// Manage the opt-in weekly local guard or run a manual Rust-only update check.
+#[tauri::command]
+pub async fn manage_guard(request: ManageGuardRequest) -> Result<GuardActionResult, UiError> {
+    crate::ipc::manage_guard(request).await
+}
+
 /// Offload synchronous filesystem work to the blocking pool.
 async fn blocking<T, F>(work: F) -> Result<T, UiError>
 where
@@ -70,7 +85,7 @@ where
         .map_err(|error| UiError::internal(format!("worker task failed: {error}")))?
 }
 
-/// The complete handler list. Exactly seven audited commands are registered.
+/// The complete handler list. Exactly nine audited commands are registered.
 pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![
@@ -80,6 +95,8 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         undo_remediation,
         export_report,
         list_snapshots,
-        open_system_setting
+        open_system_setting,
+        get_posture_insights,
+        manage_guard
     ]
 }

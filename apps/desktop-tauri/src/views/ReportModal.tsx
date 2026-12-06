@@ -1,34 +1,49 @@
 import { useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import type { ReportFormat, ScanReport } from "../ipc";
+import type { BrandInput, ReportFormat, ScanReport } from "../ipc";
 import { exportReport, toUiError } from "../ipc";
 
-/** One-click scrubbed "Export Safe Report" (Spec 05 §4.1). */
+/** One-click scrubbed "Export Safe Report" / White-Labeled Blueprint / Remediation Proof PDF. */
 
 interface Props {
   report: ScanReport;
+  initialFormat?: ReportFormat;
+  brand?: BrandInput;
   onClose: () => void;
 }
 
-export default function ReportModal({ report, onClose }: Props) {
-  const [format, setFormat] = useState<ReportFormat>("pdf");
+export default function ReportModal({ report, initialFormat = "pdf", brand, onClose }: Props) {
+  const [format, setFormat] = useState<ReportFormat>(initialFormat);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const allowAdvanced = report.profile === "pro" || report.profile === "agency";
 
   async function exportNow(): Promise<void> {
     setBusy(true);
     setError(null);
     setMessage(null);
     try {
+      const defaultName =
+        format === "proof-pdf"
+          ? "sec-kit-remediation-proof.pdf"
+          : format === "pdf"
+            ? "sec-kit-report.pdf"
+            : format === "ci-workflow"
+              ? "sec-kit.yml"
+              : "sec-kit-report.json";
+      const filter =
+        format === "pdf" || format === "proof-pdf"
+          ? { name: "PDF document", extensions: ["pdf"] }
+          : format === "ci-workflow"
+            ? { name: "YAML workflow", extensions: ["yml", "yaml"] }
+            : { name: "JSON report", extensions: ["json"] };
+
       const destination = await save({
         title: "Save Safe Report",
-        defaultPath: format === "pdf" ? "sec-kit-report.pdf" : "sec-kit-report.json",
-        filters: [
-          format === "pdf"
-            ? { name: "PDF document", extensions: ["pdf"] }
-            : { name: "JSON report", extensions: ["json"] },
-        ],
+        defaultPath: defaultName,
+        filters: [filter],
       });
       if (destination === null) {
         setBusy(false);
@@ -38,8 +53,9 @@ export default function ReportModal({ report, onClose }: Props) {
         report,
         format,
         destPath: destination,
+        ...(brand !== undefined ? { brand } : {}),
       });
-      setMessage(`Saved ${result.path} (${Math.round(result.bytes / 1024)} KB).`);
+      setMessage(`Saved ${result.path} (${Math.max(1, Math.round(result.bytes / 1024))} KB).`);
     } catch (caught) {
       setError(toUiError(caught).message);
     } finally {
@@ -58,7 +74,7 @@ export default function ReportModal({ report, onClose }: Props) {
         className="w-full max-w-lg rounded-2xl border border-shield-line bg-shield-panel p-6"
       >
         <h2 id="export-title" className="text-lg font-bold">
-          Export a Safe Report
+          {format === "proof-pdf" ? "Export Before → After Proof PDF" : "Export a Safe Report"}
         </h2>
         <p className="mt-2 text-sm text-shield-muted">
           This file is safe to text or email. Passwords, API keys, tokens, and personal file names
@@ -76,7 +92,7 @@ export default function ReportModal({ report, onClose }: Props) {
 
         <fieldset className="mt-5">
           <legend className="text-sm font-semibold">Format</legend>
-          <div className="mt-2 flex gap-3">
+          <div className="mt-2 flex flex-wrap gap-3">
             <label className="flex items-center gap-2 text-sm">
               <input
                 type="radio"
@@ -85,8 +101,20 @@ export default function ReportModal({ report, onClose }: Props) {
                 checked={format === "pdf"}
                 onChange={() => setFormat("pdf")}
               />
-              PDF for people
+              PDF Blueprint
             </label>
+            {allowAdvanced && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="format"
+                  className="h-4 w-4 accent-blue-600"
+                  checked={format === "proof-pdf"}
+                  onChange={() => setFormat("proof-pdf")}
+                />
+                Before → After Proof PDF
+              </label>
+            )}
             <label className="flex items-center gap-2 text-sm">
               <input
                 type="radio"

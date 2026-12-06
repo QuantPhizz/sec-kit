@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { Profile, ScanReport } from "./ipc";
+import type { BrandInput, Profile, ReportFormat, ScanReport } from "./ipc";
 import { runScan, toUiError } from "./ipc";
 import FamilyDashboard from "./views/FamilyDashboard";
 import StarterWizard from "./views/StarterWizard";
@@ -8,21 +8,38 @@ import ReportModal from "./views/ReportModal";
 
 type Tab = Profile;
 
+const DEFAULT_BRAND: BrandInput = {
+  agency_name: "",
+  client_name: "",
+  engagement_id: "",
+  primary_color: "#0F172A",
+  accent_color: "#2563EB",
+};
+
 export default function App() {
   const [tab, setTab] = useState<Tab>("family");
   const [report, setReport] = useState<ScanReport | null>(null);
   const [projectPath, setProjectPath] = useState<string | null>(null);
+  const [portfolioPaths, setPortfolioPaths] = useState<string[]>([]);
+  const [brand, setBrand] = useState<BrandInput>(DEFAULT_BRAND);
   const [domains, setDomains] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [exporting, setExporting] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ReportFormat | null>(null);
 
   const scan = useCallback(
-    async (requested?: Profile, repoPath?: string | null, domainList?: string[]) => {
+    async (
+      requested?: Profile,
+      repoPath?: string | null,
+      domainList?: string[],
+      portfolioOverride?: string[],
+    ) => {
       const profile: Profile = requested ?? tab;
       const target = repoPath === undefined ? projectPath : repoPath;
       const activeDomains =
         profile === "pro" || profile === "agency" ? (domainList ?? domains) : [];
+      const activePortfolio =
+        profile === "agency" ? (portfolioOverride ?? portfolioPaths) : [];
       setScanning(true);
       setError(null);
       try {
@@ -30,6 +47,7 @@ export default function App() {
           profile,
           domains: activeDomains,
           ...(target !== null ? { repoPath: target } : {}),
+          ...(activePortfolio.length > 0 ? { repoPaths: activePortfolio } : {}),
         });
         setReport(result);
       } catch (caught) {
@@ -38,14 +56,9 @@ export default function App() {
         setScanning(false);
       }
     },
-    [tab, projectPath, domains],
+    [tab, projectPath, domains, portfolioPaths],
   );
 
-  /**
-   * Selecting or clearing a folder re-runs the active profile scan against the
-   * new target and drops any stale report so diffs cannot be previewed against
-   * a folder the user is no longer looking at.
-   */
   const changeProject = useCallback(
     (path: string | null) => {
       setProjectPath(path);
@@ -56,11 +69,6 @@ export default function App() {
     [scan, tab],
   );
 
-  /**
-   * Each tab needs a report for its own profile: higher tiers audit AI configs,
-   * PQ/code rules, and FinOps rules that lower profiles skip. Switching tabs
-   * therefore refreshes the report when the current report does not match.
-   */
   const selectTab = useCallback(
     (next: Tab) => {
       setTab(next);
@@ -85,11 +93,18 @@ export default function App() {
           </p>
           <h1 className="text-2xl font-bold">Security Shield</h1>
         </div>
-        <nav aria-label="Sections" className="flex flex-wrap gap-1 rounded-xl border border-shield-line p-1">
+        <nav
+          aria-label="Sections"
+          className="flex flex-wrap gap-1 rounded-xl border border-shield-line p-1"
+        >
           <button type="button" className={tabClass("family")} onClick={() => selectTab("family")}>
             Family Shield
           </button>
-          <button type="button" className={tabClass("starter")} onClick={() => selectTab("starter")}>
+          <button
+            type="button"
+            className={tabClass("starter")}
+            onClick={() => selectTab("starter")}
+          >
             AI Starter Kit
           </button>
           <button type="button" className={tabClass("pro")} onClick={() => selectTab("pro")}>
@@ -108,7 +123,7 @@ export default function App() {
             scanning={scanning}
             error={error}
             onScan={() => void scan("family")}
-            onExport={() => setExporting(true)}
+            onExport={() => setExportFormat("pdf")}
           />
         )}
         {tab === "starter" && (
@@ -125,13 +140,18 @@ export default function App() {
             mode={tab}
             report={report}
             projectPath={projectPath}
+            portfolioPaths={portfolioPaths}
+            brand={brand}
             domains={domains}
             scanning={scanning}
             error={error}
             onSelectProject={changeProject}
+            onChangePortfolio={setPortfolioPaths}
+            onChangeBrand={setBrand}
             onChangeDomains={setDomains}
-            onRunScan={(override) => void scan(tab, undefined, override)}
-            onExport={() => setExporting(true)}
+            onRunScan={(override, portfolio) => void scan(tab, undefined, override, portfolio)}
+            onExport={() => setExportFormat("pdf")}
+            onExportProof={() => setExportFormat("proof-pdf")}
           />
         )}
       </main>
@@ -141,8 +161,13 @@ export default function App() {
         arbitrary files, and keeps a rollback snapshot for every change.
       </footer>
 
-      {exporting && report !== null && (
-        <ReportModal report={report} onClose={() => setExporting(false)} />
+      {exportFormat !== null && report !== null && (
+        <ReportModal
+          report={report}
+          initialFormat={exportFormat}
+          {...(tab === "agency" ? { brand } : {})}
+          onClose={() => setExportFormat(null)}
+        />
       )}
     </div>
   );

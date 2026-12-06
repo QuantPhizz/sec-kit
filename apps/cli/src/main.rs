@@ -37,6 +37,13 @@ enum Command {
     Snapshots(SnapshotsArgs),
     /// Run a command with `sec-kit://keychain/...` entries from `.env` injected into memory.
     Run(RunCmdArgs),
+    /// Manage the opt-in local weekly posture guard.
+    Guard {
+        #[command(subcommand)]
+        action: GuardCmd,
+    },
+    /// Emit a drop-in GitHub Actions SARIF PR security gate workflow.
+    CiGate(CiGateArgs),
     /// Render a saved scan report as JSON, SARIF, or PDF.
     Report(ReportArgs),
     /// List the read-only checks this build can run.
@@ -134,12 +141,35 @@ struct ReportArgs {
     /// Saved scan report (JSON).
     #[arg(long)]
     input: PathBuf,
+    /// Optional earlier baseline JSON report (required for `proof-pdf`).
+    #[arg(long)]
+    baseline: Option<PathBuf>,
     /// Output format.
     #[arg(long, value_enum, default_value = "pdf")]
     format: ReportFormat,
     /// Agency branding file (`brand.toml`).
     #[arg(long)]
     brand_config: Option<PathBuf>,
+    #[arg(long = "out", alias = "output")]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum GuardCmd {
+    /// Show whether the weekly local posture guard is enabled.
+    Status,
+    /// Enable the weekly local offline scan schedule (no sudo required).
+    Enable,
+    /// Disable and remove the weekly local scan schedule.
+    Disable,
+}
+
+#[derive(Debug, clap::Args)]
+struct CiGateArgs {
+    /// Profile for the generated GitHub Actions workflow (`starter`, `pro`, or `agency`).
+    #[arg(long, default_value = "pro")]
+    profile: String,
+    /// Optional destination file (prints to stdout when omitted).
     #[arg(long = "out", alias = "output")]
     out: Option<PathBuf>,
 }
@@ -156,6 +186,7 @@ enum ReportFormat {
     Json,
     Sarif,
     Pdf,
+    ProofPdf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -197,6 +228,8 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Undo(args) => undo(args),
         Command::Snapshots(args) => snapshots_cmd(args),
         Command::Run(_) => unreachable!("handled in main"),
+        Command::Guard { action } => guard_cmd(action),
+        Command::CiGate(args) => ci_gate_cmd(args),
         Command::Report(args) => report(args),
         Command::Checks => {
             print_checks();
@@ -447,7 +480,7 @@ fn report(args: ReportArgs) -> Result<bool> {
             let text = serde_json::to_string_pretty(&sarif::to_sarif(&report))?;
             emit(&text, args.out.as_deref(), false)?;
         }
-        ReportFormat::Pdf => {
+        ReportFormat::Pdf | ReportFormat::ProofPdf => {
             let brand = match &args.brand_config {
                 Some(path) => {
                     let text = std::fs::read_to_string(path)
@@ -456,7 +489,16 @@ fn report(args: ReportArgs) -> Result<bool> {
                 }
                 None => pdf::BrandConfig::default(),
             };
-            let bytes = pdf::render_pdf(&report, &brand)?;
+            let bytes = if matches!(args.format, ReportFormat::ProofPdf) {
+                let baseline_path = args
+                    .baseline
+                    .as_deref()
+                    .context("--baseline <OLD.json> is required for --format proof-pdf")?;
+                let baseline = drift_report::load_baseline(baseline_path)?;
+                pdf::render_proof_pdf(&baseline, &report, &brand)?
+            } else {
+                pdf::render_pdf(&report, &brand)?
+            };
             match args.out {
                 Some(path) => {
                     std::fs::write(&path, &bytes)
@@ -681,4 +723,33 @@ fn run_with_keychain(args: RunCmdArgs) -> Result<ExitCode> {
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(1);
     Ok(ExitCode::from(code))
+}
+
+fn guard_cmd(action: GuardCmd) -> Result<bool> {
+    let status = match action {
+        GuardCmd::Status => sec_kit_os_adapters::guard::status(),
+        GuardCmd::Enable => sec_kit_os_adapters::guard::enable_weekly()?,
+        GuardCmd::Disable => sec_kit_os_adapters::guard::disable()?,
+    };
+    println!(
+        "Scheduled Posture Guard ({}): {}",
+        status.platform,
+        if status.enabled {
+            "ENABLED"
+        } else {
+            "disabled"
+        }
+    );
+    println!("  schedule: {}", status.schedule);
+    if let Some(path) = status.config_path {
+        println!("  config:   {path}");
+    }
+    Ok(false)
+}
+
+fn ci_gate_cmd(args: CiGateArgs) -> Result<bool> {
+    let profile = parse_profile(&args.profile)?;
+    let workflow = sec_kit_remediate::solutions::generate_github_actions_gate(profile);
+    emit(&workflow, args.out.as_deref(), false)?;
+    Ok(false)
 }

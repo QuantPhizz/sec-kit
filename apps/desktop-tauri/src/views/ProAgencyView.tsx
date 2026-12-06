@@ -1,7 +1,16 @@
 import { useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Domain, Finding, PlannedAction, ScanReport, Severity, SnapshotManifest } from "../ipc";
+import type {
+  BrandInput,
+  Domain,
+  Finding,
+  PlannedAction,
+  ScanReport,
+  Severity,
+  SnapshotManifest,
+} from "../ipc";
 import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
+import SolutionsPanel from "./SolutionsPanel";
 
 /**
  * Tier 1B (Pro Kit) & Tier 2 (Agency Audit) desktop HUD.
@@ -17,13 +26,18 @@ interface Props {
   mode: AdvancedMode;
   report: ScanReport | null;
   projectPath: string | null;
+  portfolioPaths: string[];
+  brand: BrandInput;
   domains: string[];
   scanning: boolean;
   error: string | null;
   onSelectProject: (path: string | null) => void;
+  onChangePortfolio: (paths: string[]) => void;
+  onChangeBrand: (brand: BrandInput) => void;
   onChangeDomains: (domains: string[]) => void;
-  onRunScan: (domainsOverride?: string[]) => void;
+  onRunScan: (domainsOverride?: string[], portfolioOverride?: string[]) => void;
   onExport: () => void;
+  onExportProof: () => void;
 }
 
 interface SeverityCounts {
@@ -204,13 +218,18 @@ export default function ProAgencyView({
   mode,
   report,
   projectPath,
+  portfolioPaths,
+  brand,
   domains,
   scanning,
   error: scanError,
   onSelectProject,
+  onChangePortfolio,
+  onChangeBrand,
   onChangeDomains,
   onRunScan,
   onExport,
+  onExportProof,
 }: Props) {
   const [domainInput, setDomainInput] = useState<string>(domains.join(", "));
   const [selectedDomain, setSelectedDomain] = useState<Domain | "all">("all");
@@ -725,6 +744,18 @@ export default function ProAgencyView({
           </div>
         )}
       </div>
+
+      <SolutionsPanel
+        mode={mode}
+        report={report}
+        portfolioPaths={portfolioPaths}
+        brand={brand}
+        scanning={scanning}
+        onChangePortfolio={onChangePortfolio}
+        onChangeBrand={onChangeBrand}
+        onRunPortfolioScan={(paths) => onRunScan(undefined, paths)}
+        onExportProof={onExportProof}
+      />
 
       {/* Findings Inspector */}
       <div className="card">

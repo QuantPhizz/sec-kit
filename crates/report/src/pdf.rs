@@ -16,6 +16,7 @@ use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 
 const TEMPLATE: &str = include_str!("templates/blueprint.typ");
+const PROOF_TEMPLATE: &str = include_str!("templates/proof.typ");
 const DATA_PLACEHOLDER: &str = "__SEC_KIT_DATA__";
 
 /// Agency branding loaded from `brand.toml`.
@@ -163,8 +164,77 @@ impl World for SecKitTypstWorld {
 pub fn render_pdf(report: &ScanReport, brand: &BrandConfig) -> Result<Vec<u8>> {
     let report = report.sanitized();
     let payload = build_payload(&report, brand);
-    let literal = to_typst_literal(&payload);
-    let source_text = TEMPLATE.replace(DATA_PLACEHOLDER, &literal);
+    compile_typst_pdf(TEMPLATE, &payload)
+}
+
+/// Render a Before -> After Remediation Proof Certificate PDF comparing `baseline`
+/// against `current` (Spec 06 Wave 5B).
+pub fn render_proof_pdf(
+    baseline: &ScanReport,
+    current: &ScanReport,
+    brand: &BrandConfig,
+) -> Result<Vec<u8>> {
+    let baseline = baseline.sanitized();
+    let current = current.sanitized();
+    let diff = crate::drift::drift(&current, &baseline);
+    let before_counts = baseline.counts();
+    let after_counts = current.counts();
+    let (new_count, resolved_count, unchanged_count) = diff.counts();
+
+    let resolved: Vec<serde_json::Value> = diff
+        .resolved_findings
+        .iter()
+        .map(|f| {
+            let controls = formal_compliance(&f.compliance_tags);
+            serde_json::json!({
+                "rule_id": f.rule_id,
+                "title": f.title,
+                "severity_label": f.severity.as_str().to_uppercase(),
+                "compliance": if controls.is_empty() { "Best Practice".to_owned() } else { controls },
+            })
+        })
+        .collect();
+
+    let remaining: Vec<serde_json::Value> = current
+        .findings
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "rule_id": f.rule_id,
+                "title": f.title,
+                "severity_label": f.severity.as_str().to_uppercase(),
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "agency_name": brand.agency_name,
+        "client_name": brand.client_name,
+        "engagement_id": engagement_or_empty(&brand.engagement_id),
+        "primary_color": validate_color(&brand.primary_color).unwrap_or_else(|()| "#0F172A".to_owned()),
+        "accent_color": validate_color(&brand.accent_color).unwrap_or_else(|()| "#2563EB".to_owned()),
+        "profile_label": profile_label(current.profile),
+        "target": current.target,
+        "tool_version": current.tool.version,
+        "before_grade": grade_for(&before_counts),
+        "after_grade": grade_for(&after_counts),
+        "before_total": before_counts.total(),
+        "after_total": after_counts.total(),
+        "before_at": baseline.generated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        "after_at": current.generated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        "resolved_count": resolved_count,
+        "unchanged_count": unchanged_count,
+        "new_count": new_count,
+        "resolved": resolved,
+        "remaining": remaining,
+    });
+
+    compile_typst_pdf(PROOF_TEMPLATE, &payload)
+}
+
+fn compile_typst_pdf(template: &str, payload: &serde_json::Value) -> Result<Vec<u8>> {
+    let literal = to_typst_literal(payload);
+    let source_text = template.replace(DATA_PLACEHOLDER, &literal);
 
     let world = SecKitTypstWorld::new(source_text);
     let warned = typst::compile::<typst_layout::PagedDocument>(&world);
@@ -599,5 +669,30 @@ mod tests {
         let text = payload.to_string();
         assert!(!text.contains("sk-proj-"));
         assert!(!text.contains("alice"));
+    }
+
+    #[test]
+    fn proof_pdf_renders_before_and_after_deterministically() {
+        let mut before = ScanReport::new(Profile::Agency, "repo:/w");
+        before.push(
+            Finding::new(
+                "SECRET-001",
+                "Hardcoded API key",
+                Severity::Critical,
+                Domain::SecretsAtRest,
+            )
+            .with_compliance_tag("SOC2-CC6.1"),
+        );
+        let after = ScanReport::new(Profile::Agency, "repo:/w");
+        let brand = BrandConfig {
+            agency_name: "Acme Security".to_owned(),
+            client_name: "Northwind".to_owned(),
+            engagement_id: "ENG-2026-099".to_owned(),
+            ..BrandConfig::default()
+        };
+        let a = render_proof_pdf(&before, &after, &brand).unwrap();
+        let b = render_proof_pdf(&before, &after, &brand).unwrap();
+        assert!(a.starts_with(b"%PDF-"));
+        assert_eq!(a, b);
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod command;
+pub mod guard;
 pub mod host;
 pub mod linux;
 pub mod macos;
@@ -17,6 +18,7 @@ mod win_tcp;
 use sec_kit_core::{AuditRun, Profile};
 
 pub use audit::HostAuditSuite;
+pub use guard::GuardStatus;
 pub use host::{
     AI_DEV_PORTS, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry,
     RemoteAccessTool, SshHygiene,

@@ -77,12 +77,82 @@ export interface UndoResult {
   restored: string[];
 }
 
-export type ReportFormat = "json" | "pdf";
+export type ReportFormat = "json" | "pdf" | "proof-pdf" | "ci-workflow";
+
+export interface BrandInput {
+  agency_name: string;
+  client_name: string;
+  engagement_id: string;
+  primary_color: string;
+  accent_color: string;
+}
 
 export interface ExportResult {
   path: string;
   format: ReportFormat;
   bytes: number;
+}
+
+export interface HistoryPoint {
+  id: string;
+  generated_at: string;
+  profile: Profile;
+  target: string;
+  grade: string;
+  total: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  info: number;
+}
+
+export interface DriftSummary {
+  previous_grade: string;
+  new_count: number;
+  resolved_count: number;
+  unchanged_count: number;
+  has_baseline_for_proof: boolean;
+}
+
+export interface FixSnippet {
+  id: string;
+  platform: string;
+  title: string;
+  rules_addressed: string[];
+  language: string;
+  code: string;
+}
+
+export interface GuardStatus {
+  enabled: boolean;
+  platform: string;
+  schedule: string;
+  config_path: string | null;
+}
+
+export interface PostureInsights {
+  history: HistoryPoint[];
+  drift: DriftSummary | null;
+  fix_snippets: FixSnippet[];
+  ci_workflow: string;
+  guard: GuardStatus;
+}
+
+export type GuardAction = "status" | "enable-weekly" | "disable" | "check-update";
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  has_checksums: boolean;
+  release_url: string;
+  message: string;
+}
+
+export interface GuardActionResult {
+  guard: GuardStatus;
+  update: UpdateCheckResult | null;
 }
 
 export type SystemSettingTarget =
@@ -126,12 +196,14 @@ export function toUiError(error: unknown): UiError {
 export async function runScan(input: {
   profile: Profile;
   repoPath?: string;
+  repoPaths?: string[];
   domains: string[];
 }): Promise<ScanReport> {
   return invoke<ScanReport>("run_scan", {
     request: {
       profile: input.profile,
       repo_path: input.repoPath ?? null,
+      repo_paths: input.repoPaths ?? [],
       domains: input.domains,
     },
   });
@@ -178,12 +250,16 @@ export async function exportReport(input: {
   report: ScanReport;
   format: ReportFormat;
   destPath: string;
+  brand?: BrandInput;
+  baselineReport?: ScanReport;
 }): Promise<ExportResult> {
   return invoke<ExportResult>("export_report", {
     request: {
       report: input.report,
       format: input.format,
       dest_path: input.destPath,
+      brand: input.brand ?? null,
+      baseline_report: input.baselineReport ?? null,
     },
   });
 }
@@ -200,7 +276,25 @@ export async function openSystemSetting(
   });
 }
 
-/** The seven audited commands (Spec 05 §3 + Spec 06 §2.3–2.4). */
+export async function getPostureInsights(input: {
+  profile: Profile;
+  currentReport?: ScanReport | null;
+}): Promise<PostureInsights> {
+  return invoke<PostureInsights>("get_posture_insights", {
+    request: {
+      profile: input.profile,
+      current_report: input.currentReport ?? null,
+    },
+  });
+}
+
+export async function manageGuard(action: GuardAction): Promise<GuardActionResult> {
+  return invoke<GuardActionResult>("manage_guard", {
+    request: { action },
+  });
+}
+
+/** The nine audited commands (Spec 05 §3 + Spec 06 Waves 5A–5C). */
 export const IPC_COMMANDS = [
   "run_scan",
   "preview_remediation",
@@ -209,4 +303,6 @@ export const IPC_COMMANDS = [
   "export_report",
   "list_snapshots",
   "open_system_setting",
+  "get_posture_insights",
+  "manage_guard",
 ] as const;

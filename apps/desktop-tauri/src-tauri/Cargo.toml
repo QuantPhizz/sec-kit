@@ -25,6 +25,7 @@ sec-kit-remediate.workspace = true
 sec-kit-report.workspace = true
 sec-kit-repo-audit.workspace = true
 anyhow.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }

@@ -40,6 +40,8 @@ EXPECTED_COMMANDS = {
     "export_report",
     "list_snapshots",
     "open_system_setting",
+    "get_posture_insights",
+    "manage_guard",
 }
 
 FORBIDDEN_CSP = ("unsafe-inline", "unsafe-eval", "http://", "https://", "ws://", "wss://")
@@ -185,13 +187,18 @@ def check_commands() -> None:
         if name not in source:
             fail(f"commands.rs does not define {name}")
 
-    # Spec 06 §2.4: open_system_setting must take the closed OpenSystemSettingRequest
-    # enum wrapper, never a raw String URL or shell command.
+    # Spec 06 §2.4 & Wave 5C: open_system_setting and manage_guard must accept
+    # only closed enum request structs, never raw String URLs or shell commands.
     if not re.search(
         r"pub\s+async\s+fn\s+open_system_setting\s*\(\s*request:\s*OpenSystemSettingRequest\s*,?\s*\)",
         source,
     ):
         fail("open_system_setting must accept only the closed OpenSystemSettingRequest struct")
+    if not re.search(
+        r"pub\s+async\s+fn\s+manage_guard\s*\(\s*request:\s*ManageGuardRequest\s*,?\s*\)",
+        source,
+    ):
+        fail("manage_guard must accept only the closed ManageGuardRequest struct")
 
 
 def check_no_sidecar_binaries() -> None:
