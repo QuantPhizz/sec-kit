@@ -68,6 +68,14 @@
 
 ---
 
+## Milestone 4 — Pro & Agency Desktop HUD, Agent Skill Packs & `.mcpb` Packaging
+- [x] `apps/desktop-tauri`: Tier 1B (`Pro Kit`) and Tier 2 (`Agency Audit`) views (`src/views/ProAgencyView.tsx` + 4-tier navigation in `src/App.tsx`), keeping the strict 5-IPC, zero-inline-style CSP, and zero-network WebView contract intact.
+- [x] Pro & Agency HUD telemetry: Posture grade badge (exact parity with `crates/report/src/pdf.rs`), pure-SVG severity distribution chart, interactive domain & severity filters, live PQ TLS / DNS domain probe controls, Agency FinOps Cost-Leak Monitor (`FINOPS-001`–`004`), live Compliance Crosswalk (OWASP Agentic / NIST PQC / SOC 2 / FinOps), Pro/Agency `Preview → Apply → Undo` remediation panel, and executive PDF/JSON blueprint export.
+- [x] `packs/skills/`: Read-only-first agent remediation playbooks (`sec-kit-audit`, `sec-kit-pq-hardening`, `sec-kit-ai-mcp-safety`) per Spec 01 §3.
+- [x] `scripts/build_mcpb.sh`: Deterministic `.mcpb` binary bundle packager with `packs/mcpb/manifest.json` schema & secret-env validation.
+
+---
+
 ## Milestone 3 Verification Notes
 - Windows DACL fix: `atomic_write_owner_only` now opens files with `WRITE_DAC` in the access mask (std does not request it, which made `SetSecurityInfo` return `ERROR_ACCESS_DENIED`/5). The SDDL is built from the real process user SID (`OpenProcessToken` → `GetTokenInformation(TokenUser)` → `ConvertSidToStringSidW`) as `D:P(A;;FA;;;<sid>)(A;;FA;;;SY)`, replacing `OW`/`CO` placeholders that restricted owner access. The DACL is extracted with `GetSecurityDescriptorDacl` and passed explicitly — a null DACL with `DACL_SECURITY_INFORMATION` would have removed protection entirely. Snapshot directories get the same owner-only DACL via `SetNamedSecurityInfoW`, and replacing an existing owner-only target falls back to remove-then-rename on NTFS.
 - Portability audit: all Unix permission assertions are behind `#[cfg(unix)]`; `HOME`/`USERPROFILE` resolution is centralised; path comparisons canonicalise both sides. Tests that read or mutate `HOME`/`cwd` now all hold the shared `ENV_LOCK`.
