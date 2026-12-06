@@ -66,7 +66,17 @@ export default function StarterWizard({
       setActions(planned);
       setSelected(planned.map((action) => action.action_id));
       if (planned.length === 0) {
-        setNotice("Nothing to change — your AI configuration already looks clean.");
+        if (aiFindings.length === 0) {
+          setNotice("Nothing to change — your AI configuration already looks clean.");
+        } else if (projectPath === null) {
+          setNotice(
+            `No automatic fixes are available for the ${aiFindings.length} detected issue(s) below — review them manually, or select a project folder to check .env secrets and project MCP configs.`,
+          );
+        } else {
+          setNotice(
+            `No automatic fixes are available for the ${aiFindings.length} detected issue(s) below — follow the manual remediation steps on each card.`,
+          );
+        }
       }
     } catch (caught) {
       setError(toUiError(caught).message);
@@ -127,6 +137,7 @@ export default function StarterWizard({
         setActions([]);
         setSelected([]);
         setManifest(null);
+        setNotice(null);
         onSelectProject(chosen);
       }
     } catch (caught) {
@@ -138,6 +149,7 @@ export default function StarterWizard({
     setActions([]);
     setSelected([]);
     setManifest(null);
+    setNotice(null);
     onSelectProject(null);
   }
 
@@ -236,6 +248,12 @@ export default function StarterWizard({
                 {finding.technical_detail !== "" && (
                   <p className="mt-1 font-mono text-xs text-shield-muted">
                     {finding.technical_detail}
+                  </p>
+                )}
+                {finding.remediation !== "" && (
+                  <p className="mt-2 text-sm text-shield-muted">
+                    <span className="font-medium text-shield-text">What to do: </span>
+                    {finding.remediation}
                   </p>
                 )}
               </li>
