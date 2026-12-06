@@ -276,6 +276,9 @@ jobs:
           cp "$DMG" "dist/sec-kit-darwin-universal${SUFFIX}.dmg"
           tar -czf "dist/sec-kit-darwin-universal-cli${SUFFIX}.tar.gz" \
             -C "$CARGO_WORKSPACE_TARGET_DIR" sec-kit-universal
+          bash scripts/build_mcpb.sh \
+            "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal" \
+            "dist/sec-kit-darwin-universal${SUFFIX}.mcpb"
           (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos.txt")
           mv "$RUNNER_TEMP/SHA256SUMS-macos.txt" dist/SHA256SUMS-macos.txt
           ls -la dist
@@ -451,6 +454,10 @@ jobs:
           $zipName = "sec-kit-windows-x64$suffix.zip"
           Compress-Archive -Path "sign-stage/sec-kit.exe" -DestinationPath (Join-Path "dist" $zipName)
 
+          $mcpbName = "sec-kit-windows-x64$suffix.mcpb"
+          bash scripts/build_mcpb.sh "sign-stage/sec-kit.exe" "dist/$mcpbName"
+          if ($LASTEXITCODE -ne 0) { throw "build_mcpb.sh failed with exit code $LASTEXITCODE" }
+
           $lines = Get-ChildItem dist -File |
             Sort-Object Name |
             ForEach-Object {
@@ -543,10 +550,12 @@ jobs:
             BIN="$CARGO_WORKSPACE_TARGET_DIR/aarch64-unknown-linux-gnu/release/sec-kit"
             test -f "$BIN"
             tar -czf "dist/sec-kit-linux-arm64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
+            bash scripts/build_mcpb.sh "$BIN" "dist/sec-kit-linux-arm64.mcpb"
           else
             BIN="$CARGO_WORKSPACE_TARGET_DIR/release/sec-kit"
             test -f "$BIN"
             tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
+            bash scripts/build_mcpb.sh "$BIN" "dist/sec-kit-linux-x64.mcpb"
             BUNDLE_DIR="$CARGO_WORKSPACE_TARGET_DIR/release/bundle"
             FOUND="$(find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*')"
             if [ -z "$FOUND" ]; then
@@ -570,7 +579,7 @@ jobs:
           set -euo pipefail
           SUMFILE="SHA256SUMS-linux-${{ matrix.arch_label }}.txt"
           cd dist
-          for file in *.tar.gz *.deb *.rpm *.AppImage; do
+          for file in *.tar.gz *.mcpb *.deb *.rpm *.AppImage; do
             [ -e "$file" ] || continue
             cosign sign-blob --yes \
               --bundle "${file}.sigstore.json" \
