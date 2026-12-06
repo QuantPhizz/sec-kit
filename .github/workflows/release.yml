@@ -28,7 +28,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "2"
   RUST_BACKTRACE: "1"
 
 jobs:
@@ -94,7 +93,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace -j 2 --no-fail-fast
+        run: cargo test --workspace --no-fail-fast
       - name: Tauri hardening audit
         run: python3 scripts/tauri_hardening_audit.py
 
@@ -102,7 +101,7 @@ jobs:
   macos:
     name: macOS universal .dmg
     needs: verify
-    runs-on: macos-14
+    runs-on: macos-latest
     outputs:
       signed: ${{ steps.signing.outputs.signed }}
     steps:
@@ -477,6 +476,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -579,6 +579,7 @@ jobs:
           cosign sign-blob --yes --bundle "${SUMFILE}.sigstore.json" "$SUMFILE"
 
       - name: Attest build provenance (SLSA level 2)
+        if: github.event.repository.private == false
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: "dist/*"
@@ -684,6 +685,7 @@ jobs:
       - name: Generate release notes
         env:
           IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
           MACOS_SIGNED: ${{ needs.macos.outputs.signed }}
           WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
           REPO: ${{ github.repository }}
@@ -697,7 +699,7 @@ jobs:
               echo "> One or more desktop installers in this pre-release were built **without** commercial code-signing certificates:"
               echo "> - macOS (.dmg / CLI): $([ "$MACOS_SIGNED" = "true" ] && echo "Signed & notarized" || echo "**UNSIGNED** (not notarized; Gatekeeper will prompt)")"
               echo "> - Windows (.msi / .exe / CLI): $([ "$WINDOWS_SIGNED" = "true" ] && echo "Signed via Azure Trusted Signing" || echo "**UNSIGNED** (SmartScreen will prompt)")"
-              echo "> - Linux (CLI / .deb / .rpm / .AppImage): Keyless Sigstore signed + SLSA provenance attested"
+              echo "> - Linux (CLI / .deb / .rpm / .AppImage): $([ "$IS_PRIVATE" = "false" ] && echo "Keyless Sigstore signed + SLSA provenance attested" || echo "Keyless Sigstore signed (SLSA attestation activates automatically when repository is public)")"
               echo ">"
               echo "> Stable \`vX.Y.Z\` releases strictly enforce Apple Developer ID notarization and Azure Trusted Signing."
               echo ""
