@@ -274,10 +274,15 @@ jobs:
             SUFFIX="-unsigned"
           fi
           cp "$DMG" "dist/sec-kit-darwin-universal${SUFFIX}.dmg"
+          CLI_STAGE="$RUNNER_TEMP/cli-stage"
+          rm -rf "$CLI_STAGE"
+          mkdir -p "$CLI_STAGE"
+          cp "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal" "$CLI_STAGE/sec-kit"
+          chmod +x "$CLI_STAGE/sec-kit"
           tar -czf "dist/sec-kit-darwin-universal-cli${SUFFIX}.tar.gz" \
-            -C "$CARGO_WORKSPACE_TARGET_DIR" sec-kit-universal
+            -C "$CLI_STAGE" sec-kit
           bash scripts/build_mcpb.sh \
-            "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal" \
+            "$CLI_STAGE/sec-kit" \
             "dist/sec-kit-darwin-universal${SUFFIX}.mcpb"
           (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos.txt")
           mv "$RUNNER_TEMP/SHA256SUMS-macos.txt" dist/SHA256SUMS-macos.txt
@@ -673,6 +678,34 @@ jobs:
             echo "::error::No Sigstore bundles found to verify"
             exit 1
           fi
+
+      - name: Generate Homebrew and WinGet manifests
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C find . -maxdepth 1 -type f \
+              ! -name 'SHA256SUMS*.txt' \
+              ! -name '*.sigstore.json' \
+              -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > "$RUNNER_TEMP/SHA256SUMS-pre.txt"
+          )
+          VERSION="${TAG#v}"
+          PKG_STAGE="$RUNNER_TEMP/package-manifests"
+          rm -rf "$PKG_STAGE"
+          python3 scripts/generate_package_manifests.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$REPO" \
+            --checksums "$RUNNER_TEMP/SHA256SUMS-pre.txt" \
+            --out-dir "$PKG_STAGE"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$PKG_STAGE/homebrew/Formula/sec-kit.rb"
+            ruby -c "$PKG_STAGE/homebrew/Casks/sec-kit.rb"
+          fi
+          tar -czf dist/sec-kit-package-manifests.tar.gz -C "$PKG_STAGE" homebrew winget
 
       - name: Generate and sign combined SHA256SUMS.txt
         run: |

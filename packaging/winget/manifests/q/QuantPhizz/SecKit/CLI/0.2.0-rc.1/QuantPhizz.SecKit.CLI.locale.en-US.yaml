@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: QuantPhizz.SecKit.CLI
+PackageVersion: 0.2.0-rc.1
+PackageLocale: en-US
+Publisher: QuantPhizz
+PublisherUrl: https://github.com/QuantPhizz/sec-kit
+PublisherSupportUrl: https://github.com/QuantPhizz/sec-kit/issues
+PackageName: Sec-Kit CLI
+PackageUrl: https://github.com/QuantPhizz/sec-kit
+License: Apache-2.0
+LicenseUrl: https://github.com/QuantPhizz/sec-kit/blob/v0.2.0-rc.1/LICENSE
+ShortDescription: Clean-room CLI and read-only MCP server for security hygiene, PQ TLS/DNS, AI/MCP, and FinOps audits.
+Moniker: sec-kit-cli
+Tags:
+  - security
+  - post-quantum
+  - audit
+  - mcp
+  - privacy
+  - finops
+ReleaseNotesUrl: https://github.com/QuantPhizz/sec-kit/releases/tag/v0.2.0-rc.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

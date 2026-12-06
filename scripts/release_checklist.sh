@@ -1,44 +1,90 @@
 #!/usr/bin/env bash
-# Release checklist for Sec-Kit (Spec 05 §6).
+# Release checklist for Sec-Kit (Spec 05 §6, updated for v0.2.0).
 #
-# Verifies every published artifact for the current platform: signature,
-# notarization staple, hashes, and the CLI/desktop smoke path. Intended to run
-# on a clean VM immediately after install.
+# Verifies published artifacts for the current platform on a clean VM with
+# zero developer tooling required (no Rust/Cargo/Node needed):
+#   - SHA-256 checksums (supports partial single-platform downloads)
+#   - Platform signing / notarization / Sigstore verification
+#   - .mcpb bundle manifest + layout check
+#   - Offline CLI scan + redaction + Typst PDF Blueprint smoke test
 #
-# Usage: scripts/release_checklist.sh <artifact-dir>
+# Usage:
+#   scripts/release_checklist.sh [--allow-unsigned] <artifact-dir>
 
 set -euo pipefail
 
-ARTIFACT_DIR="${1:-dist}"
+ALLOW_UNSIGNED=0
+ARTIFACT_DIR=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --allow-unsigned)
+      ALLOW_UNSIGNED=1
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,14p' "$0"
+      exit 0
+      ;;
+    *)
+      ARTIFACT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+ARTIFACT_DIR="${ARTIFACT_DIR:-dist}"
 FAILURES=0
 
 pass() { printf '  [PASS] %s\n' "$1"; }
 fail() { printf '  [FAIL] %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
 skip() { printf '  [SKIP] %s\n' "$1"; }
+warn() { printf '  [WARN] %s\n' "$1"; }
 
-require() {
-  command -v "$1" >/dev/null 2>&1 && pass "$1 available" || fail "$1 missing"
+verify_checksums() {
+  local dir="$1"
+  if [ ! -f "$dir/SHA256SUMS.txt" ]; then
+    fail "SHA256SUMS.txt missing"
+    return
+  fi
+
+  local out=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    if out=$(cd "$dir" && sha256sum -c --ignore-missing SHA256SUMS.txt 2>&1); then
+      local matched
+      matched=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
+      if [ "$matched" -gt 0 ]; then
+        pass "SHA256SUMS.txt verified ($matched artifact(s))"
+      else
+        fail "SHA256SUMS.txt matched 0 local artifacts"
+      fi
+    else
+      fail "SHA256SUMS.txt mismatch: $(printf '%s' "$out" | head -n 3)"
+    fi
+  elif command -v shasum >/dev/null 2>&1; then
+    if out=$(cd "$dir" && shasum -a 256 -c --ignore-missing SHA256SUMS.txt 2>&1); then
+      local matched
+      matched=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
+      if [ "$matched" -gt 0 ]; then
+        pass "SHA256SUMS.txt verified ($matched artifact(s))"
+      else
+        fail "SHA256SUMS.txt matched 0 local artifacts"
+      fi
+    else
+      fail "SHA256SUMS.txt mismatch: $(printf '%s' "$out" | head -n 3)"
+    fi
+  else
+    fail "neither sha256sum nor shasum is installed"
+  fi
 }
 
 echo "=== Sec-Kit release checklist ==="
-echo "artifact dir: $ARTIFACT_DIR"
+echo "artifact dir:   $ARTIFACT_DIR"
+echo "allow unsigned: $ALLOW_UNSIGNED"
 echo
 
-echo "-- toolchain --"
-require shasum
-require cargo
-
-echo
 echo "-- checksums --"
-if [ -f "$ARTIFACT_DIR/SHA256SUMS.txt" ]; then
-  if (cd "$ARTIFACT_DIR" && shasum -a 256 -c SHA256SUMS.txt >/dev/null 2>&1); then
-    pass "SHA256SUMS.txt verifies"
-  else
-    fail "SHA256SUMS.txt does not match artifacts"
-  fi
-else
-  fail "SHA256SUMS.txt missing"
-fi
+verify_checksums "$ARTIFACT_DIR"
 
 case "$(uname -s)" in
   Darwin)
@@ -47,18 +93,15 @@ case "$(uname -s)" in
     DMG=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*.dmg' | head -1)
     if [ -z "$DMG" ]; then
       fail "no .dmg found"
+    elif [ "$ALLOW_UNSIGNED" -eq 1 ] && [[ "$(basename "$DMG")" == *-unsigned* ]]; then
+      warn "unsigned pre-release DMG allowed: $(basename "$DMG")"
     else
       codesign --verify --strict --verbose=2 "$DMG" >/dev/null 2>&1 \
-        && pass "codesign verifies $DMG" || fail "codesign failed for $DMG"
+        && pass "codesign verifies $(basename "$DMG")" || fail "codesign failed for $(basename "$DMG")"
       spctl --assess --type open --context context:primary-signature "$DMG" >/dev/null 2>&1 \
-        && pass "Gatekeeper accepts $DMG" || fail "Gatekeeper rejected $DMG"
+        && pass "Gatekeeper accepts $(basename "$DMG")" || fail "Gatekeeper rejected $(basename "$DMG")"
       xcrun stapler validate "$DMG" >/dev/null 2>&1 \
         && pass "notarization ticket stapled" || fail "notarization ticket missing"
-    fi
-    CLI=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*cli*.tar.gz' | head -1)
-    if [ -n "$CLI" ]; then
-      codesign --verify --strict "$CLI" >/dev/null 2>&1 \
-        && pass "CLI archive signed" || skip "CLI archive is unsigned (tarball)"
     fi
     ;;
 
@@ -70,6 +113,7 @@ case "$(uname -s)" in
       for bundle in "$ARTIFACT_DIR"/*.sigstore.json; do
         [ -e "$bundle" ] || continue
         artifact="${bundle%.sigstore.json}"
+        [ -f "$artifact" ] || continue
         if cosign verify-blob \
           --bundle "$bundle" \
           --certificate-identity-regexp "https://github.com/.*" \
@@ -81,7 +125,7 @@ case "$(uname -s)" in
           fail "cosign verification failed for $(basename "$artifact")"
         fi
       done
-      [ "$SIGNED" -gt 0 ] || fail "no sigstore bundles found"
+      [ "$SIGNED" -gt 0 ] || fail "no matching sigstore bundles verified"
     else
       skip "cosign not installed"
     fi
@@ -90,7 +134,9 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
     echo
     echo "-- Windows signing --"
-    if command -v powershell >/dev/null 2>&1; then
+    if [ "$ALLOW_UNSIGNED" -eq 1 ]; then
+      warn "unsigned pre-release Windows installers allowed"
+    elif command -v powershell >/dev/null 2>&1; then
       powershell -NoProfile -Command "
         \$bad = 0
         Get-ChildItem -Path '$ARTIFACT_DIR' -Include *.msi,*.exe -Recurse | ForEach-Object {
@@ -111,25 +157,84 @@ case "$(uname -s)" in
 esac
 
 echo
-echo "-- functional smoke (offline) --"
-if command -v sec-kit >/dev/null 2>&1; then
-  if sec-kit scan --profile family --offline --format json >/tmp/sec-kit-smoke.json 2>/tmp/sec-kit-smoke.err; then
-    pass "offline family scan exits 0"
+echo "-- .mcpb bundle --"
+MCPB=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*.mcpb' | head -1)
+if [ -n "$MCPB" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$MCPB" <<'PY'
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    names = zf.namelist()
+    assert "manifest.json" in names, f"missing manifest.json: {names}"
+    data = json.loads(zf.read("manifest.json"))
+    assert data.get("manifest_version") == "0.3"
+    ep = data["server"]["entry_point"]
+    assert ep in names, f"entry_point {ep} not in archive {names}"
+    assert data["server"]["mcp_config"]["args"] == ["mcp", "serve"]
+PY
+    then
+      pass ".mcpb manifest and binary layout valid ($(basename "$MCPB"))"
+    else
+      fail ".mcpb validation failed for $(basename "$MCPB")"
+    fi
   else
-    # Exit 1 means high/critical findings, which is a valid outcome.
-    if grep -q '"schema_version"' /tmp/sec-kit-smoke.json 2>/dev/null; then
-      pass "offline family scan produced a report"
+    skip "python3 not installed; skipping .mcpb inspection"
+  fi
+else
+  skip "no .mcpb bundle in $ARTIFACT_DIR"
+fi
+
+echo
+echo "-- functional smoke (offline) --"
+SMOKE_TMP="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_TMP"' EXIT
+
+CLI_BIN=""
+if command -v sec-kit >/dev/null 2>&1; then
+  CLI_BIN="$(command -v sec-kit)"
+else
+  CLI_TAR=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*cli*.tar.gz' | head -1)
+  if [ -n "$CLI_TAR" ]; then
+    tar -xzf "$CLI_TAR" -C "$SMOKE_TMP"
+    if [ -x "$SMOKE_TMP/sec-kit" ]; then
+      CLI_BIN="$SMOKE_TMP/sec-kit"
+    elif [ -x "$SMOKE_TMP/sec-kit-universal" ]; then
+      CLI_BIN="$SMOKE_TMP/sec-kit-universal"
+    fi
+  fi
+fi
+
+if [ -n "$CLI_BIN" ]; then
+  if "$CLI_BIN" --version >/dev/null 2>&1; then
+    pass "CLI runs: $("$CLI_BIN" --version)"
+  else
+    fail "CLI --version failed"
+  fi
+
+  if "$CLI_BIN" scan --profile family --offline --format json >"$SMOKE_TMP/family.json" 2>"$SMOKE_TMP/family.err"; then
+    pass "offline family scan exited 0"
+  else
+    if grep -q '"schema_version"' "$SMOKE_TMP/family.json" 2>/dev/null; then
+      pass "offline family scan produced a valid report (findings present)"
     else
       fail "offline family scan produced no report"
     fi
   fi
-  if grep -qiE 'sk-[a-zA-Z0-9]{20,}|/Users/[^<]|ghp_[a-zA-Z0-9]{20,}' /tmp/sec-kit-smoke.json 2>/dev/null; then
+
+  if grep -qiE 'sk-[a-zA-Z0-9]{20,}|/Users/[^<]|ghp_[a-zA-Z0-9]{20,}' "$SMOKE_TMP/family.json" 2>/dev/null; then
     fail "report contains unredacted secret or username"
   else
-    pass "report is redacted"
+    pass "report passes redaction check"
+  fi
+
+  if "$CLI_BIN" report --input "$SMOKE_TMP/family.json" --format pdf --out "$SMOKE_TMP/blueprint.pdf" >/dev/null 2>&1 \
+    && head -c 5 "$SMOKE_TMP/blueprint.pdf" | grep -q '%PDF-'; then
+    pass "offline Typst PDF export succeeded ($(wc -c < "$SMOKE_TMP/blueprint.pdf" | tr -d ' ') bytes)"
+  else
+    fail "offline Typst PDF export failed"
   fi
 else
-  skip "sec-kit not on PATH"
+  skip "sec-kit CLI not on PATH and no CLI tarball found in $ARTIFACT_DIR"
 fi
 
 echo

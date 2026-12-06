@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerConfig};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use sec_kit_core::{AuditRun, Finding, Profile, ScanReport, scrub};
@@ -248,9 +248,14 @@ impl SecKitMcpServer {
 #[tool_handler]
 impl ServerHandler for SecKitMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "sec-kit read-only security audit server. Use these tools to inspect host hygiene, Post-Quantum TLS/DNS posture, AI/MCP configs, and repositories. It never modifies files or OS settings; patching requires explicit human approval via the CLI.",
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("sec-kit", env!("CARGO_PKG_VERSION"))
+                    .with_title("sec-kit Security & PQ Audit"),
+            )
+            .with_instructions(
+                "sec-kit read-only security audit server. Use these tools to inspect host hygiene, Post-Quantum TLS/DNS posture, AI/MCP configs, and repositories. It never modifies files or OS settings; patching requires explicit human approval via the CLI.",
+            )
     }
 }
 
@@ -348,6 +353,13 @@ mod tests {
         let text = SecKitMcpServer::json_result(&value).unwrap();
         assert!(!text.contains("bob"));
         assert!(!text.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn server_info_identifies_sec_kit() {
+        let info = SecKitMcpServer::new().get_info();
+        assert_eq!(info.server_info.name, "sec-kit");
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: QuantPhizz.SecKit.CLI
+PackageVersion: 0.2.0-rc.1
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: sec-kit.exe
+    PortableCommandAlias: sec-kit
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/QuantPhizz/sec-kit/releases/download/v0.2.0-rc.1/sec-kit-windows-x64-unsigned.zip
+    InstallerSha256: ACE2C6CCCA60030D313DC0E9332E7EBDA4B84152EB75FFDBB1D68F06D041A934
+ManifestType: installer
+ManifestVersion: 1.6.0

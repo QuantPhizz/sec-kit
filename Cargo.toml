@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["sec-kit contributors"]
-repository = "https://github.com/sec-kit/sec-kit"
+repository = "https://github.com/QuantPhizz/sec-kit"
 description = "Clean-room cybersecurity hardening, PQ readiness, AI/MCP safety, and FinOps audit toolkit"
 
 [workspace.dependencies]
@@ -31,27 +31,28 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "2.0"
 tokio = { version = "1.40", features = ["macros", "net", "rt-multi-thread", "time", "io-util", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-walkdir = "2.5"
 webpki-roots = "1.0"
 hex = "0.4"
 keyring = "4.2"
 sha2 = "0.10"
 typst = "0.15"
 typst-pdf = "0.15"
-typst-assets = { version = "0.15", features = ["fonts"] }
 zeroize = { version = "1.8", features = ["derive"] }
 x509-parser = "0.18"
-aws-lc-rs = { version = "1.19", features = ["prefer-post-quantum"] }
 
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = "symbols"
+panic = "abort"
+strip = true

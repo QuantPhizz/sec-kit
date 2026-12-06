@@ -80,11 +80,19 @@ fn validate_color(value: &str) -> std::result::Result<String, ()> {
     }
 }
 
+/// Minimal deterministic font subset used by `blueprint.typ` (~949 KB vs ~9.6 MB
+/// for the full `typst-assets/fonts` bundle). See `src/fonts/NOTICE.txt` for licenses.
+const EMBEDDED_FONTS: &[&[u8]] = &[
+    include_bytes!("fonts/LibertinusSerif-Regular.otf"),
+    include_bytes!("fonts/LibertinusSerif-Bold.otf"),
+    include_bytes!("fonts/DejaVuSansMono.ttf"),
+];
+
 static FONTS: LazyLock<(FontBook, Vec<Font>)> = LazyLock::new(|| {
     let mut book = FontBook::new();
     let mut fonts = Vec::new();
-    for data in typst_assets::fonts() {
-        let bytes = Bytes::new(data);
+    for data in EMBEDDED_FONTS {
+        let bytes = Bytes::new(*data);
         let mut index = 0u32;
         while let Some(font) = Font::new(bytes.clone(), index) {
             book.push(font.info().clone());

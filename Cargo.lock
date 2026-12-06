@@ -5262,7 +5262,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "typst",
- "typst-assets",
  "typst-layout",
  "typst-pdf",
 ]

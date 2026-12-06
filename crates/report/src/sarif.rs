@@ -84,7 +84,7 @@ pub fn to_sarif(report: &ScanReport) -> Value {
                 "driver": {
                     "name": report.tool.name,
                     "version": report.tool.version,
-                    "informationUri": "https://github.com/sec-kit/sec-kit",
+                    "informationUri": "https://github.com/QuantPhizz/sec-kit",
                     "rules": rules
                 }
             },

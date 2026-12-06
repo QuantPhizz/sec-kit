@@ -214,7 +214,7 @@
         #v(0.06cm)
         #text(size: 7.5pt, fill: muted)[Location: #finding.location]
       ]
-      #if finding.remediation != "" [
+      #if finding.remediation != "" and finding.remediation != finding.plain_summary [
         #v(0.12cm)
         #text(size: 8pt)[*Remediation:* #finding.remediation]
       ]

@@ -63,6 +63,10 @@ for key in mcp_cfg.get("env", {}):
 
 bin_name = "sec-kit.exe" if binary_path.lower().endswith(".exe") else "sec-kit"
 bin_arcname = f"bin/{bin_name}"
+if bin_name != "sec-kit":
+    data["server"]["entry_point"] = bin_arcname
+    data["server"]["mcp_config"]["command"] = f"${{__dirname}}/{bin_arcname}"
+    manifest_bytes = (json.dumps(data, indent=2) + "\n").encode("utf-8")
 
 parent = os.path.dirname(os.path.abspath(out_path))
 if parent:
