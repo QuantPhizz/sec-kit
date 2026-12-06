@@ -548,7 +548,7 @@ jobs:
             test -f "$BIN"
             tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
             BUNDLE_DIR="$CARGO_WORKSPACE_TARGET_DIR/release/bundle"
-            FOUND="$(find "$BUNDLE_DIR" -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \))"
+            FOUND="$(find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*')"
             if [ -z "$FOUND" ]; then
               echo "::error::No Linux desktop bundles (.deb/.rpm/.AppImage) found under $BUNDLE_DIR"
               exit 1
