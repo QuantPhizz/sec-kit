@@ -85,6 +85,23 @@ export interface ExportResult {
   bytes: number;
 }
 
+export type SystemSettingTarget =
+  | "disk-encryption"
+  | "firewall"
+  | "system-updates"
+  | "privacy-camera"
+  | "privacy-microphone"
+  | "privacy-screen-recording"
+  | "privacy-accessibility"
+  | "screen-sharing"
+  | "network-dns";
+
+export interface OpenSettingResult {
+  target: SystemSettingTarget;
+  launched: boolean;
+  hint: string;
+}
+
 export interface UiError {
   code: "invalid_request" | "forbidden" | "internal" | string;
   message: string;
@@ -171,11 +188,25 @@ export async function exportReport(input: {
   });
 }
 
-/** The five commands, exported for the frontend contract test. */
+export async function listSnapshots(): Promise<SnapshotManifest[]> {
+  return invoke<SnapshotManifest[]>("list_snapshots");
+}
+
+export async function openSystemSetting(
+  target: SystemSettingTarget,
+): Promise<OpenSettingResult> {
+  return invoke<OpenSettingResult>("open_system_setting", {
+    request: { target },
+  });
+}
+
+/** The seven audited commands (Spec 05 §3 + Spec 06 §2.3–2.4). */
 export const IPC_COMMANDS = [
   "run_scan",
   "preview_remediation",
   "apply_remediation",
   "undo_remediation",
   "export_report",
+  "list_snapshots",
+  "open_system_setting",
 ] as const;

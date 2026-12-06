@@ -33,6 +33,10 @@ enum Command {
     Apply(ApplyArgs),
     /// Verify hashes and roll back a snapshot.
     Undo(UndoArgs),
+    /// List rollback snapshots stored in the local vault.
+    Snapshots(SnapshotsArgs),
+    /// Run a command with `sec-kit://keychain/...` entries from `.env` injected into memory.
+    Run(RunCmdArgs),
     /// Render a saved scan report as JSON, SARIF, or PDF.
     Report(ReportArgs),
     /// List the read-only checks this build can run.
@@ -109,6 +113,23 @@ struct UndoArgs {
 }
 
 #[derive(Debug, clap::Args)]
+struct SnapshotsArgs {
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct RunCmdArgs {
+    /// Path to the `.env` file containing `sec-kit://keychain/...` references.
+    #[arg(long, default_value = ".env")]
+    env_file: PathBuf,
+    /// Command and arguments to execute (after `--`).
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
 struct ReportArgs {
     /// Saved scan report (JSON).
     #[arg(long)]
@@ -146,6 +167,15 @@ enum McpAction {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Run(args) = cli.command {
+        return match run_with_keychain(args) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(cli).await {
         // 0 = no High/Critical findings.
         Ok(false) => ExitCode::SUCCESS,
@@ -165,6 +195,8 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Diff(args) => diff(args),
         Command::Apply(args) => apply(args),
         Command::Undo(args) => undo(args),
+        Command::Snapshots(args) => snapshots_cmd(args),
+        Command::Run(_) => unreachable!("handled in main"),
         Command::Report(args) => report(args),
         Command::Checks => {
             print_checks();
@@ -551,6 +583,10 @@ fn print_checks() {
     println!(
         "                             OS-005 updates, OS-006 login, OS-007 remote access, OS-008 DoH"
     );
+    println!("PRIV-     privacy sensors     PRIV-001 camera, PRIV-002 screen recording,");
+    println!(
+        "                             PRIV-003 microphone, PRIV-004 accessibility / input monitoring"
+    );
     println!(
         "PERSIST-  persistence         PERSIST-001 unsigned/temp startup, PERSIST-002 remote-access tool,"
     );
@@ -577,5 +613,72 @@ fn print_checks() {
     println!("CODE-     static code         CODE-001..010");
     println!("FINOPS-   cost leaks          FINOPS-001..004 (agency profile)");
     println!();
-    println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot>");
+    println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot> | snapshots");
+    println!("Keychain runtime (Spec 06): sec-kit run [--env-file .env] -- <command> [args...]");
+}
+
+fn snapshots_cmd(args: SnapshotsArgs) -> Result<bool> {
+    let manifests = snapshot::list_snapshots()?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&manifests)?);
+        return Ok(false);
+    }
+    if manifests.is_empty() {
+        println!("no rollback snapshots found.");
+        return Ok(false);
+    }
+    println!(
+        "Rollback Vault ({} snapshot(s), newest first):",
+        manifests.len()
+    );
+    for manifest in &manifests {
+        println!(
+            "  {}  {}  ({} file(s), {} action(s))",
+            manifest.snapshot_id,
+            manifest.created_at,
+            manifest.entries.len(),
+            manifest.actions_applied.len()
+        );
+    }
+    println!("\nRestore any snapshot with: sec-kit undo <SNAPSHOT_ID>");
+    Ok(false)
+}
+
+fn run_with_keychain(args: RunCmdArgs) -> Result<ExitCode> {
+    let env_path = args
+        .env_file
+        .canonicalize()
+        .with_context(|| format!("cannot find env file: {}", args.env_file.display()))?;
+    let project_dir = env_path
+        .parent()
+        .context("env file has no parent directory")?
+        .display()
+        .to_string();
+    let contents = std::fs::read_to_string(&env_path)
+        .with_context(|| format!("cannot read {}", env_path.display()))?;
+    let resolved = sec_kit_remediate::resolve_env_contents(
+        &contents,
+        &project_dir,
+        &sec_kit_remediate::OsKeychain,
+    )?;
+
+    let (program, rest) = args
+        .command
+        .split_first()
+        .context("missing command after `--`")?;
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(rest);
+    for (key, value) in &resolved {
+        cmd.env(key, value.as_str());
+    }
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch `{program}`"))?;
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1);
+    Ok(ExitCode::from(code))
 }

@@ -1,6 +1,8 @@
-import type { Finding, ScanReport, Severity } from "../ipc";
+import { useState } from "react";
+import type { Finding, ScanReport, Severity, SystemSettingTarget } from "../ipc";
+import { openSystemSetting, toUiError } from "../ipc";
 
-/** Tier 0 — Family Shield. Zero jargon, strictly read-only. */
+/** Tier 0 — Family Shield. Plain English, read-only, with guided OS settings deep-links. */
 
 export type Posture = "unchecked" | "protected" | "attention" | "action";
 
@@ -9,27 +11,45 @@ export interface ShieldCard {
   label: string;
   detail: string;
   ruleIds: string[];
+  settingTarget?: SystemSettingTarget;
+  settingLabel?: string;
+  alwaysShowSetting?: boolean;
 }
 
-/** The seven plain-English checks from Spec 05 §4.1. */
+/** The eight plain-English Family Shield checks (Spec 05 §4.1 + Spec 06 §2.1). */
 export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "encryption",
     label: "Disk Encryption",
     detail: "Your files are locked if the device is lost or stolen.",
     ruleIds: ["OS-001"],
+    settingTarget: "disk-encryption",
+    settingLabel: "Open Encryption Settings",
   },
   {
     id: "firewall",
     label: "Firewall Protection",
     detail: "Other devices on the network cannot reach in.",
     ruleIds: ["OS-002"],
+    settingTarget: "firewall",
+    settingLabel: "Open Firewall Settings",
+  },
+  {
+    id: "privacy",
+    label: "Camera, Mic & Screen Privacy",
+    detail: "Checks which apps can use your webcam, microphone, or record your screen.",
+    ruleIds: ["PRIV-001", "PRIV-002", "PRIV-003", "PRIV-004", "OS-007"],
+    settingTarget: "privacy-camera",
+    settingLabel: "Review Privacy Settings",
+    alwaysShowSetting: true,
   },
   {
     id: "updates",
     label: "System & Browser Updates",
     detail: "Security fixes install on their own.",
     ruleIds: ["OS-005", "OS-009", "OS-011"],
+    settingTarget: "system-updates",
+    settingLabel: "Open Update Settings",
   },
   {
     id: "startup",
@@ -48,12 +68,16 @@ export const SHIELD_CARDS: ShieldCard[] = [
     label: "Remote Access Tools",
     detail: "Nobody can take control of the screen without you knowing.",
     ruleIds: ["PERSIST-002"],
+    settingTarget: "screen-sharing",
+    settingLabel: "Open Sharing Settings",
   },
   {
     id: "dns",
     label: "Encrypted DNS & Hosts File",
     detail: "Your browsing lookups are private and not redirected.",
     ruleIds: ["OS-008", "PERSIST-004"],
+    settingTarget: "network-dns",
+    settingLabel: "Open Network Settings",
   },
 ];
 
@@ -99,6 +123,15 @@ export function postureFor(report: ScanReport | null): Posture {
   return "protected";
 }
 
+function privacyTargetFor(related: Finding[]): SystemSettingTarget {
+  if (related.some((f) => f.rule_id === "PRIV-002")) return "privacy-screen-recording";
+  if (related.some((f) => f.rule_id === "PRIV-004")) return "privacy-accessibility";
+  if (related.some((f) => f.rule_id === "PRIV-001")) return "privacy-camera";
+  if (related.some((f) => f.rule_id === "PRIV-003")) return "privacy-microphone";
+  if (related.some((f) => f.rule_id === "OS-007")) return "screen-sharing";
+  return "privacy-camera";
+}
+
 const POSTURE_COPY: Record<Posture, { title: string; body: string; ring: string; dot: string }> = {
   unchecked: {
     title: "Ready to check",
@@ -114,13 +147,13 @@ const POSTURE_COPY: Record<Posture, { title: string; body: string; ring: string;
   },
   attention: {
     title: "Attention Needed",
-    body: "A few settings could be stronger. These are quick, safe fixes.",
+    body: "A few settings could be stronger. Use the guided settings buttons below, then re-check.",
     ring: "border-shield-warn",
     dot: "bg-shield-warn",
   },
   action: {
     title: "Action Required",
-    body: "Something important needs fixing. Follow the steps below.",
+    body: "Something important needs fixing. Open the matching setting below, adjust it, and re-check.",
     ring: "border-shield-bad",
     dot: "bg-shield-bad",
   },
@@ -172,10 +205,27 @@ export default function FamilyDashboard({
   onScan,
   onExport,
 }: Props) {
+  const [guideHint, setGuideHint] = useState<string | null>(null);
+  const [guideError, setGuideError] = useState<string | null>(null);
+
   const posture = postureFor(report);
   const copy = POSTURE_COPY[posture];
   const findings = report?.findings ?? [];
   const scanned = report !== null;
+
+  async function launchSetting(target: SystemSettingTarget): Promise<void> {
+    setGuideError(null);
+    try {
+      const res = await openSystemSetting(target);
+      if (res.launched) {
+        setGuideHint(`Opened ${res.hint}. Once updated, click "Re-check now" to confirm.`);
+      } else {
+        setGuideHint(`Open ${res.hint} manually, then click "Re-check now" to confirm.`);
+      }
+    } catch (caught) {
+      setGuideError(toUiError(caught).message);
+    }
+  }
 
   return (
     <section className="space-y-6">
@@ -189,7 +239,7 @@ export default function FamilyDashboard({
         </div>
         <div className="mt-5 flex flex-wrap gap-3">
           <button type="button" className="btn-primary" onClick={onScan} disabled={scanning}>
-            {scanning ? "Checking…" : "Check this computer"}
+            {scanning ? "Checking…" : scanned ? "Re-check now" : "Check this computer"}
           </button>
           <button
             type="button"
@@ -200,9 +250,17 @@ export default function FamilyDashboard({
             Export Safe Report
           </button>
         </div>
-        {error !== null && (
+        {guideHint !== null && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-shield-accent/50 bg-shield-bg p-3 text-sm">
+            <span>{guideHint}</span>
+            <button type="button" className="btn-quiet text-xs" onClick={onScan} disabled={scanning}>
+              Re-check now
+            </button>
+          </div>
+        )}
+        {(error !== null || guideError !== null) && (
           <p className="mt-4 rounded-lg border border-shield-bad bg-red-950/40 p-3 text-sm text-red-200">
-            {error}
+            {error ?? guideError}
           </p>
         )}
       </div>
@@ -211,6 +269,12 @@ export default function FamilyDashboard({
         {SHIELD_CARDS.map((card) => {
           const tone = toneFor(worstSeverity(findings, card.ruleIds), scanned);
           const related = findings.filter((finding) => card.ruleIds.includes(finding.rule_id));
+          const target: SystemSettingTarget | undefined =
+            card.id === "privacy" ? privacyTargetFor(related) : card.settingTarget;
+          const showSettingBtn =
+            target !== undefined &&
+            ((scanned && (tone === "warn" || tone === "bad")) || Boolean(card.alwaysShowSetting));
+
           return (
             <article key={card.id} className={`card border-l-4 ${CARD_TONE[tone]}`}>
               <div className="flex items-start justify-between gap-3">
@@ -235,6 +299,26 @@ export default function FamilyDashboard({
                     </li>
                   ))}
                 </ul>
+              )}
+              {showSettingBtn && target !== undefined && (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="btn-quiet text-xs"
+                    onClick={() => void launchSetting(target)}
+                  >
+                    {card.settingLabel ?? "Open System Settings"}
+                  </button>
+                  {card.id === "privacy" && (
+                    <button
+                      type="button"
+                      className="btn-quiet text-xs"
+                      onClick={() => void launchSetting("privacy-screen-recording")}
+                    >
+                      Screen Recording Settings
+                    </button>
+                  )}
+                </div>
               )}
             </article>
           );

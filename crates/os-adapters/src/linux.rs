@@ -223,7 +223,10 @@ pub fn audit_host(adapter: &LinuxAdapter) -> AuditRun {
         adapter.encrypted_dns(),
         &host::hosts_overrides_at(std::path::Path::new("/etc/hosts")),
     ));
-    run.checks_run += 1;
+    run.findings.extend(crate::privacy::findings_from_grants(
+        &crate::privacy::collect_linux_privacy(),
+    ));
+    run.checks_run += 2;
     run
 }
 

@@ -136,6 +136,41 @@ pub fn load_manifest_at(root: &Path, snapshot_id: &str) -> Result<SnapshotManife
     serde_json::from_slice(&bytes).context("snapshot manifest is not valid JSON")
 }
 
+/// List all valid rollback snapshots in the default root, newest first.
+pub fn list_snapshots() -> Result<Vec<SnapshotManifest>> {
+    list_snapshots_at(&default_root())
+}
+
+/// List all valid rollback snapshots under an explicit root, newest first.
+pub fn list_snapshots_at(root: &Path) -> Result<Vec<SnapshotManifest>> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut manifests = Vec::new();
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("cannot read snapshots root {}", root.display()))?
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let manifest_path = entry.path().join("manifest.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&manifest_path)
+            && let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&bytes)
+        {
+            manifests.push(manifest);
+        }
+    }
+    manifests.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+    });
+    Ok(manifests)
+}
+
 /// Result of a rollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoOutcome {
@@ -810,5 +845,28 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn list_snapshots_returns_valid_manifests_newest_first_and_skips_corrupt() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("snaps");
+        let file = sandbox.0.join("sample.env");
+        fs::write(&file, b"A=1\n").unwrap();
+
+        let mut tx1 = SnapshotTransaction::begin_at(&root, vec!["first".to_owned()]).unwrap();
+        tx1.capture(&file).unwrap();
+        tx1.record_post(&file).unwrap();
+        let id1 = tx1.snapshot_id().to_owned();
+        tx1.commit().unwrap();
+
+        // Corrupt folder must be skipped without error.
+        let bad = root.join("corrupt-dir");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("manifest.json"), b"not-json").unwrap();
+
+        let listed = list_snapshots_at(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].snapshot_id, id1);
     }
 }

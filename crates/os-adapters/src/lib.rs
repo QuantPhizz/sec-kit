@@ -8,6 +8,7 @@ pub mod command;
 pub mod host;
 pub mod linux;
 pub mod macos;
+pub mod privacy;
 pub mod windows;
 
 #[cfg(windows)]
@@ -20,6 +21,7 @@ pub use host::{
     AI_DEV_PORTS, DiskEncryptionStatus, FirewallStatus, ListeningPort, PersistenceEntry,
     RemoteAccessTool, SshHygiene,
 };
+pub use privacy::{PrivacyGrant, SensorKind};
 
 /// Host posture provider for one operating system family (Spec 02 §5).
 pub trait OsAdapter: Send + Sync {

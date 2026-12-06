@@ -1,12 +1,13 @@
-//! The five typed IPC commands (Spec 05 §3).
+//! The seven typed IPC commands (Spec 05 §3 + Spec 06 §2.3–2.4).
 //!
 //! This file is a thin `#[tauri::command]` shim: every command delegates to
 //! [`crate::ipc`], which is plain Rust and independently tested. No command
-//! accepts a file path for reading, spawns a process, or returns raw OS errors.
+//! accepts an arbitrary file path for reading, runs a shell, or returns raw OS errors.
 
 use crate::ipc::{
-    ApplyRemediationRequest, ExportReportRequest, ExportResult, PreviewRemediationRequest,
-    RunScanRequest, UiError, UndoRemediationRequest, UndoResult,
+    ApplyRemediationRequest, ExportReportRequest, ExportResult, OpenSettingResult,
+    OpenSystemSettingRequest, PreviewRemediationRequest, RunScanRequest, UiError,
+    UndoRemediationRequest, UndoResult,
 };
 use sec_kit_remediate::snapshot::SnapshotManifest;
 
@@ -44,6 +45,20 @@ pub async fn export_report(request: ExportReportRequest) -> Result<ExportResult,
     blocking(move || crate::ipc::export_report(request)).await
 }
 
+/// List rollback snapshots stored in the local vault (sanitized, newest first).
+#[tauri::command]
+pub async fn list_snapshots() -> Result<Vec<SnapshotManifest>, UiError> {
+    blocking(crate::ipc::list_snapshots).await
+}
+
+/// Open an allowlisted OS settings pane via a closed enum (zero arbitrary URLs or shell).
+#[tauri::command]
+pub async fn open_system_setting(
+    request: OpenSystemSettingRequest,
+) -> Result<OpenSettingResult, UiError> {
+    blocking(move || crate::ipc::open_system_setting(request)).await
+}
+
 /// Offload synchronous filesystem work to the blocking pool.
 async fn blocking<T, F>(work: F) -> Result<T, UiError>
 where
@@ -55,7 +70,7 @@ where
         .map_err(|error| UiError::internal(format!("worker task failed: {error}")))?
 }
 
-/// The complete handler list. Exactly five commands are registered.
+/// The complete handler list. Exactly seven audited commands are registered.
 pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![
@@ -63,6 +78,8 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         preview_remediation,
         apply_remediation,
         undo_remediation,
-        export_report
+        export_report,
+        list_snapshots,
+        open_system_setting
     ]
 }

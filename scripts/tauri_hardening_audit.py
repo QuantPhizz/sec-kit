@@ -38,6 +38,8 @@ EXPECTED_COMMANDS = {
     "apply_remediation",
     "undo_remediation",
     "export_report",
+    "list_snapshots",
+    "open_system_setting",
 }
 
 FORBIDDEN_CSP = ("unsafe-inline", "unsafe-eval", "http://", "https://", "ws://", "wss://")
@@ -182,6 +184,14 @@ def check_commands() -> None:
     for name in EXPECTED_COMMANDS:
         if name not in source:
             fail(f"commands.rs does not define {name}")
+
+    # Spec 06 §2.4: open_system_setting must take the closed OpenSystemSettingRequest
+    # enum wrapper, never a raw String URL or shell command.
+    if not re.search(
+        r"pub\s+async\s+fn\s+open_system_setting\s*\(\s*request:\s*OpenSystemSettingRequest\s*,?\s*\)",
+        source,
+    ):
+        fail("open_system_setting must accept only the closed OpenSystemSettingRequest struct")
 
 
 def check_no_sidecar_binaries() -> None:

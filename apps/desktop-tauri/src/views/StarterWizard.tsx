@@ -1,7 +1,13 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { PlannedAction, ScanReport, SnapshotManifest } from "../ipc";
-import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
+import {
+  applyRemediation,
+  listSnapshots,
+  previewRemediation,
+  undoRemediation,
+  toUiError,
+} from "../ipc";
 
 /** Tier 1A — AI Starter Kit: keychain migration and MCP diff review. */
 
@@ -47,9 +53,23 @@ export default function StarterWizard({
   const [actions, setActions] = useState<PlannedAction[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [manifest, setManifest] = useState<SnapshotManifest | null>(null);
+  const [vault, setVault] = useState<SnapshotManifest[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const refreshVault = useCallback(async () => {
+    try {
+      const list = await listSnapshots();
+      setVault(list);
+    } catch {
+      // Non-fatal: vault loads opportunistically.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshVault();
+  }, [refreshVault]);
 
   const aiFindings = (report?.findings ?? []).filter((finding) => isAiRule(finding.rule_id));
 
@@ -97,8 +117,26 @@ export default function StarterWizard({
       setManifest(result);
       setActions([]);
       setNotice(
-        `Applied ${result.actions_applied.length} change(s). You can undo this at any time.`,
+        `Applied ${result.actions_applied.length} change(s). Saved in Rollback Vault (${result.snapshot_id}).`,
       );
+      await refreshVault();
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function undoSnapshot(snapshotId: string): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await undoRemediation({ snapshotId, force: false });
+      setNotice(`Restored ${result.restored.length} file(s) from snapshot ${result.snapshot_id}.`);
+      if (manifest?.snapshot_id === snapshotId) {
+        setManifest(null);
+      }
+      await refreshVault();
     } catch (caught) {
       setError(toUiError(caught).message);
     } finally {
@@ -108,17 +146,7 @@ export default function StarterWizard({
 
   async function undo(): Promise<void> {
     if (manifest === null) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await undoRemediation({ snapshotId: manifest.snapshot_id, force: false });
-      setNotice(`Restored ${result.restored.length} file(s).`);
-      setManifest(null);
-    } catch (caught) {
-      setError(toUiError(caught).message);
-    } finally {
-      setBusy(false);
-    }
+    await undoSnapshot(manifest.snapshot_id);
   }
 
   function toggle(actionId: string): void {
@@ -308,8 +336,65 @@ export default function StarterWizard({
               </li>
             ))}
           </ul>
+          <p className="mt-3 rounded-lg border border-shield-line bg-shield-bg p-2.5 text-xs text-shield-muted">
+            Migrated <span className="font-mono text-shield-text">.env</span> keys to your OS
+            keychain? Launch your app without plaintext secrets on disk using{" "}
+            <span className="font-mono text-shield-text">sec-kit run -- npm run dev</span>.
+          </p>
         </div>
       )}
+
+      <div className="card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold">Rollback Vault</h3>
+            <p className="mt-0.5 text-xs text-shield-muted">
+              Every applied fix is stored with SHA-256 verification so you can restore earlier
+              states even after restarting Sec-Kit.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn-quiet text-xs"
+            onClick={() => void refreshVault()}
+            disabled={busy}
+          >
+            Refresh Vault
+          </button>
+        </div>
+        {vault.length === 0 ? (
+          <p className="mt-3 text-sm text-shield-muted">
+            No snapshots saved yet. Snapshots appear here after you apply a remediation.
+          </p>
+        ) : (
+          <ul className="mt-3 space-y-2">
+            {vault.slice(0, 8).map((snap) => (
+              <li
+                key={snap.snapshot_id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-shield-line p-3"
+              >
+                <div className="min-w-0">
+                  <p className="font-mono text-xs font-semibold text-shield-text">
+                    {snap.snapshot_id}
+                  </p>
+                  <p className="mt-0.5 text-xs text-shield-muted">
+                    {snap.created_at} · {snap.entries.length} file(s) ·{" "}
+                    {snap.actions_applied.length} action(s)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-quiet text-xs"
+                  disabled={busy}
+                  onClick={() => void undoSnapshot(snap.snapshot_id)}
+                >
+                  Undo
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </section>
   );
 }

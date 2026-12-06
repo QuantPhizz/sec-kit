@@ -253,7 +253,10 @@ pub fn audit_host(adapter: &WindowsAdapter) -> AuditRun {
             r"C:\Windows\System32\drivers\etc\hosts",
         )),
     ));
-    run.checks_run += 1;
+    run.findings.extend(crate::privacy::findings_from_grants(
+        &crate::privacy::collect_windows_privacy(),
+    ));
+    run.checks_run += 2;
     run
 }
 

@@ -130,6 +130,36 @@ pub struct ExportResult {
     pub bytes: u64,
 }
 
+/// Closed allowlist of OS settings panes that `open_system_setting` may launch
+/// (Spec 06 §2.4). Arbitrary URLs, paths, or commands are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemSettingTarget {
+    DiskEncryption,
+    Firewall,
+    SystemUpdates,
+    PrivacyCamera,
+    PrivacyMicrophone,
+    PrivacyScreenRecording,
+    PrivacyAccessibility,
+    ScreenSharing,
+    NetworkDns,
+}
+
+/// `open_system_setting` request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct OpenSystemSettingRequest {
+    pub target: SystemSettingTarget,
+}
+
+/// `open_system_setting` response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenSettingResult {
+    pub target: SystemSettingTarget,
+    pub launched: bool,
+    pub hint: String,
+}
+
 /// Resolve the user's home directory.
 pub fn home_dir() -> Result<PathBuf, UiError> {
     std::env::var_os("HOME")
@@ -431,6 +461,165 @@ fn merge(report: &mut ScanReport, run: AuditRun) {
     report.errors.extend(run.errors);
 }
 
+/// List all valid rollback snapshots stored in the local vault (newest first),
+/// with every target path scrubbed before crossing IPC.
+pub fn list_snapshots() -> Result<Vec<SnapshotManifest>, UiError> {
+    let manifests = snapshot::list_snapshots()?;
+    Ok(manifests.into_iter().map(sanitize_manifest).collect())
+}
+
+fn sanitize_manifest(mut manifest: SnapshotManifest) -> SnapshotManifest {
+    manifest.actions_applied = manifest
+        .actions_applied
+        .into_iter()
+        .map(|a| scrub(&a).text)
+        .collect();
+    for entry in &mut manifest.entries {
+        let scrubbed = scrub(&entry.target_path.display().to_string()).text;
+        entry.target_path = PathBuf::from(scrubbed);
+    }
+    manifest
+}
+
+/// Static allowlisted OS settings invocation for a closed [`SystemSettingTarget`].
+/// Never invokes a shell and never interpolates user input.
+#[cfg(target_os = "macos")]
+pub fn setting_launch_spec(
+    target: SystemSettingTarget,
+) -> (&'static str, &'static [&'static str], &'static str) {
+    let (args, hint): (&'static [&'static str], &'static str) = match target {
+        SystemSettingTarget::DiskEncryption => (
+            &["x-apple.systempreferences:com.apple.preference.security?FDE"],
+            "System Settings > Privacy & Security > FileVault",
+        ),
+        SystemSettingTarget::Firewall => (
+            &["x-apple.systempreferences:com.apple.preference.security?Firewall"],
+            "System Settings > Network > Firewall",
+        ),
+        SystemSettingTarget::SystemUpdates => (
+            &["x-apple.systempreferences:com.apple.Software-Update-Settings.extension"],
+            "System Settings > General > Software Update",
+        ),
+        SystemSettingTarget::PrivacyCamera => (
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"],
+            "System Settings > Privacy & Security > Camera",
+        ),
+        SystemSettingTarget::PrivacyMicrophone => (
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"],
+            "System Settings > Privacy & Security > Microphone",
+        ),
+        SystemSettingTarget::PrivacyScreenRecording => (
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            "System Settings > Privacy & Security > Screen & System Audio Recording",
+        ),
+        SystemSettingTarget::PrivacyAccessibility => (
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+            "System Settings > Privacy & Security > Accessibility",
+        ),
+        SystemSettingTarget::ScreenSharing => (
+            &["x-apple.systempreferences:com.apple.Sharing-Settings.extension"],
+            "System Settings > General > Sharing",
+        ),
+        SystemSettingTarget::NetworkDns => (
+            &["x-apple.systempreferences:com.apple.Network-Settings.extension"],
+            "System Settings > Network",
+        ),
+    };
+    ("/usr/bin/open", args, hint)
+}
+
+#[cfg(target_os = "windows")]
+pub fn setting_launch_spec(
+    target: SystemSettingTarget,
+) -> (&'static str, &'static [&'static str], &'static str) {
+    let (args, hint): (&'static [&'static str], &'static str) = match target {
+        SystemSettingTarget::DiskEncryption => (
+            &["ms-settings:deviceencryption"],
+            "Settings > Privacy & security > Device encryption",
+        ),
+        SystemSettingTarget::Firewall => (
+            &["ms-settings:windowsdefender"],
+            "Settings > Privacy & security > Windows Security > Firewall",
+        ),
+        SystemSettingTarget::SystemUpdates => {
+            (&["ms-settings:windowsupdate"], "Settings > Windows Update")
+        }
+        SystemSettingTarget::PrivacyCamera => (
+            &["ms-settings:privacy-webcam"],
+            "Settings > Privacy & security > Camera",
+        ),
+        SystemSettingTarget::PrivacyMicrophone => (
+            &["ms-settings:privacy-microphone"],
+            "Settings > Privacy & security > Microphone",
+        ),
+        SystemSettingTarget::PrivacyScreenRecording => (
+            &["ms-settings:privacy-graphicscaptureprogrammatic"],
+            "Settings > Privacy & security > Screenshot borders & capture",
+        ),
+        SystemSettingTarget::PrivacyAccessibility => {
+            (&["ms-settings:easeofaccess"], "Settings > Accessibility")
+        }
+        SystemSettingTarget::ScreenSharing => (
+            &["ms-settings:remotedesktop"],
+            "Settings > System > Remote Desktop",
+        ),
+        SystemSettingTarget::NetworkDns => (
+            &["ms-settings:network-status"],
+            "Settings > Network & internet",
+        ),
+    };
+    (r"C:\Windows\explorer.exe", args, hint)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn setting_launch_spec(
+    target: SystemSettingTarget,
+) -> (&'static str, &'static [&'static str], &'static str) {
+    let (args, hint): (&'static [&'static str], &'static str) = match target {
+        SystemSettingTarget::DiskEncryption => (&["privacy"], "Settings > Privacy & Security"),
+        SystemSettingTarget::Firewall => (&["network"], "Settings > Network / Firewall (ufw)"),
+        SystemSettingTarget::SystemUpdates => (&["system"], "Settings > System > Software Updates"),
+        SystemSettingTarget::PrivacyCamera => (&["privacy"], "Settings > Privacy > Camera"),
+        SystemSettingTarget::PrivacyMicrophone => (&["privacy"], "Settings > Privacy > Microphone"),
+        SystemSettingTarget::PrivacyScreenRecording => {
+            (&["privacy"], "Settings > Privacy > Screen Sharing")
+        }
+        SystemSettingTarget::PrivacyAccessibility => {
+            (&["universal-access"], "Settings > Accessibility")
+        }
+        SystemSettingTarget::ScreenSharing => (&["sharing"], "Settings > Sharing > Remote Desktop"),
+        SystemSettingTarget::NetworkDns => (&["network"], "Settings > Network > DNS"),
+    };
+    ("/usr/bin/gnome-control-center", args, hint)
+}
+
+/// Open a specific OS settings pane from the closed [`SystemSettingTarget`] enum.
+pub fn open_system_setting(
+    request: OpenSystemSettingRequest,
+) -> Result<OpenSettingResult, UiError> {
+    let (program, args, hint) = setting_launch_spec(request.target);
+    if !Path::new(program).is_file() {
+        return Ok(OpenSettingResult {
+            target: request.target,
+            launched: false,
+            hint: hint.to_owned(),
+        });
+    }
+    let spawned = std::process::Command::new(program).args(args).spawn();
+    match spawned {
+        Ok(_child) => Ok(OpenSettingResult {
+            target: request.target,
+            launched: true,
+            hint: hint.to_owned(),
+        }),
+        Err(_) => Ok(OpenSettingResult {
+            target: request.target,
+            launched: false,
+            hint: hint.to_owned(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +639,55 @@ mod tests {
     fn ui_error_scrubs_secrets() {
         let error = UiError::internal("failed with api_key=sk-proj-abcdefghijklmnopqrstuvwxyz");
         assert!(!error.message.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn system_setting_specs_are_allowlisted_and_shell_free() {
+        let targets = [
+            SystemSettingTarget::DiskEncryption,
+            SystemSettingTarget::Firewall,
+            SystemSettingTarget::SystemUpdates,
+            SystemSettingTarget::PrivacyCamera,
+            SystemSettingTarget::PrivacyMicrophone,
+            SystemSettingTarget::PrivacyScreenRecording,
+            SystemSettingTarget::PrivacyAccessibility,
+            SystemSettingTarget::ScreenSharing,
+            SystemSettingTarget::NetworkDns,
+        ];
+        for target in targets {
+            let (program, args, hint) = setting_launch_spec(target);
+            assert!(!program.is_empty());
+            assert!(!args.is_empty());
+            assert!(!hint.is_empty());
+            for forbidden in ["sh", "bash", "zsh", "cmd", "powershell"] {
+                assert!(!program.to_ascii_lowercase().ends_with(forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_manifest_scrubs_usernames() {
+        let manifest = SnapshotManifest {
+            snapshot_id: "20261206T000000Z-abc".to_owned(),
+            created_at: "2026-12-06T00:00:00Z".to_owned(),
+            actions_applied: vec!["migrate /Users/alice/.env".to_owned()],
+            entries: vec![snapshot::SnapshotEntry {
+                target_path: PathBuf::from("/Users/alice/app/.env"),
+                backup_filename: "abc-.env".to_owned(),
+                pre_sha256: "00".to_owned(),
+                post_sha256: "11".to_owned(),
+                posix_mode: Some(0o600),
+            }],
+        };
+        let scrubbed = sanitize_manifest(manifest);
+        assert!(!scrubbed.actions_applied[0].contains("alice"));
+        assert!(
+            !scrubbed.entries[0]
+                .target_path
+                .display()
+                .to_string()
+                .contains("alice")
+        );
     }
 
     #[test]

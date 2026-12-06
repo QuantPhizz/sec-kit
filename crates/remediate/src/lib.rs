@@ -52,9 +52,10 @@ fn safe_diff(diff: UnifiedDiff) -> String {
     sec_kit_core::scrub(&diff.text).text
 }
 
-/// Where secrets are stored by the keychain migrator.
+/// Where secrets are stored by the keychain migrator and resolved by `sec-kit run`.
 pub trait KeyStore: Send + Sync {
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<()>;
+    fn get(&self, service: &str, account: &str) -> Result<Zeroizing<String>>;
 }
 
 /// OS keychain backed by `keyring`.
@@ -67,6 +68,15 @@ impl KeyStore for OsKeychain {
         entry
             .set_password(secret)
             .context("cannot write secret to the OS keychain")
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Zeroizing<String>> {
+        let entry =
+            keyring::Entry::new(service, account).context("cannot open OS keychain entry")?;
+        let value = entry
+            .get_password()
+            .with_context(|| format!("cannot read keychain secret `{account}`"))?;
+        Ok(Zeroizing::new(value))
     }
 }
 
@@ -91,6 +101,16 @@ impl KeyStore for MemoryKeyStore {
             secret.to_owned(),
         ));
         Ok(())
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Zeroizing<String>> {
+        let entries = self.entries.lock().expect("key store lock");
+        entries
+            .iter()
+            .rev()
+            .find(|(s, a, _)| s == service && a == account)
+            .map(|(_, _, v)| Zeroizing::new(v.clone()))
+            .with_context(|| format!("secret `{account}` not found in memory key store"))
     }
 }
 
@@ -488,8 +508,13 @@ impl<'a> KeychainMigrator<'a> {
         }
     }
 
+    /// Deterministic keychain service namespace for a project workspace path.
+    pub fn service_for_project(project: &str) -> String {
+        format!("sec-kit:{}", &sha256_hex(project.as_bytes())[..16])
+    }
+
     fn service(&self) -> String {
-        format!("sec-kit:{}", &sha256_hex(self.project.as_bytes())[..16])
+        Self::service_for_project(&self.project)
     }
 }
 
@@ -596,6 +621,55 @@ pub fn redact_env_secrets(contents: &str) -> (String, Vec<(String, String)>) {
     }
 
     (out, moved)
+}
+
+/// Parse an `.env` file and resolve any `sec-kit://keychain/<ACCOUNT>` (or
+/// `sec-kit://keychain/<SERVICE>/<ACCOUNT>`) references into zeroizing memory.
+///
+/// Secrets are never written back to disk; callers inject them directly into a
+/// child process environment (`sec-kit run -- <cmd>`).
+pub fn resolve_env_contents(
+    contents: &str,
+    project: &str,
+    store: &dyn KeyStore,
+) -> Result<Vec<(String, Zeroizing<String>)>> {
+    let default_service = KeychainMigrator::service_for_project(project);
+    let mut resolved = Vec::new();
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key
+            .trim()
+            .trim_start_matches("export ")
+            .trim()
+            .to_owned();
+        if key.is_empty() {
+            continue;
+        }
+        let value = raw_value.trim().trim_matches('"').trim_matches('\'');
+        if let Some(rest) = value.strip_prefix("sec-kit://keychain/") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                bail!("empty keychain reference for `{key}`");
+            }
+            let (service, account) = match rest.split_once('/') {
+                Some((svc, acct)) if !svc.is_empty() && !acct.is_empty() => (svc, acct),
+                _ => (default_service.as_str(), rest),
+            };
+            let secret = store.get(service, account)?;
+            resolved.push((key, secret));
+        } else {
+            resolved.push((key, Zeroizing::new(value.to_owned())));
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn display_path(path: &Path) -> String {
@@ -859,5 +933,27 @@ mod tests {
         f.min_profile = Profile::Family;
         let actions = plan_all(&remediators, &[f], Profile::Family).unwrap();
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn resolve_env_contents_round_trips_keychain_references() {
+        let store = MemoryKeyStore::default();
+        let project = "/workspace/demo-app";
+        let svc = KeychainMigrator::service_for_project(project);
+        let original = "OPENAI_API_KEY=sk-proj-testvalue1234567890\nAPP_ENV=development\n";
+
+        let (redacted, moved) = redact_env_secrets(original);
+        assert!(redacted.contains("OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY"));
+        for (k, v) in &moved {
+            store.set(&svc, k, v).unwrap();
+        }
+
+        let resolved = resolve_env_contents(&redacted, project, &store).unwrap();
+        let map: std::collections::HashMap<String, String> = resolved
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string()))
+            .collect();
+        assert_eq!(map["OPENAI_API_KEY"], "sk-proj-testvalue1234567890");
+        assert_eq!(map["APP_ENV"], "development");
     }
 }
