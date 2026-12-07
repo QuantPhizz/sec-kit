@@ -24,7 +24,7 @@ const SAMPLE_BRAND = {
 
 const SAMPLE_REPORT = {
   schema_version: "1.0",
-  tool: { name: "sec-kit", version: "0.4.0" },
+  tool: { name: "sec-kit", version: "0.5.0" },
   profile: "agency",
   target: "repo:/work/demo",
   generated_at: "2026-12-07T22:00:00Z",
