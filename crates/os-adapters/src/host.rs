@@ -200,7 +200,16 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
     let pick_source = |sources: &[String]| -> Option<String> {
         sources
             .iter()
-            .find(|s| s.contains("Library/LaunchAgents/") && s.ends_with(".plist"))
+            .find(|s| {
+                !s.starts_with("/Library/")
+                    && s.contains("Library/LaunchAgents/")
+                    && s.ends_with(".plist")
+            })
+            .or_else(|| {
+                sources
+                    .iter()
+                    .find(|s| s.contains("Library/LaunchAgents/") && s.ends_with(".plist"))
+            })
             .or_else(|| sources.first())
             .cloned()
     };
@@ -1237,6 +1246,35 @@ mod tests {
         assert!(findings.iter().any(
             |f| f.rule_id == "SECRET-002" && f.technical_detail.contains("com.example.updater")
         ));
+    }
+
+    #[test]
+    fn persist_001_prefers_user_launch_agent_over_system_agent() {
+        let system_entry = PersistenceEntry {
+            name: "com.system.unsigned".to_owned(),
+            program: "/usr/local/bin/sys-tool".to_owned(),
+            arguments: Vec::new(),
+            source: "/Library/LaunchAgents/com.system.unsigned.plist".to_owned(),
+            signature: SignatureState::Unsigned,
+            remote_access: None,
+        };
+        let user_entry = PersistenceEntry {
+            name: "com.user.unsigned".to_owned(),
+            program: "/Users/alice/bin/user-tool.sh".to_owned(),
+            arguments: Vec::new(),
+            source: "/Users/alice/Library/LaunchAgents/com.user.unsigned.plist".to_owned(),
+            signature: SignatureState::Unsigned,
+            remote_access: None,
+        };
+        let findings = persistence_findings(&[system_entry, user_entry]);
+        let persist = findings
+            .iter()
+            .find(|f| f.rule_id == "PERSIST-001")
+            .expect("PERSIST-001 expected");
+        assert_eq!(
+            persist.location.as_deref(),
+            Some("/Users/alice/Library/LaunchAgents/com.user.unsigned.plist")
+        );
     }
 
     #[test]

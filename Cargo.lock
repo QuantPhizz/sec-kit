@@ -5133,7 +5133,6 @@ name = "sec-kit-cli"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "sec-kit-core",
  "sec-kit-mcp-server",
@@ -5144,8 +5143,6 @@ dependencies = [
  "sec-kit-report",
  "serde_json",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -5174,7 +5171,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
- "tokio",
 ]
 
 [[package]]
@@ -5191,7 +5187,6 @@ dependencies = [
  "sec-kit-repo-audit",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5205,7 +5200,6 @@ dependencies = [
  "reqwest",
  "rustls",
  "sec-kit-core",
- "serde",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -5221,7 +5215,6 @@ dependencies = [
  "sec-kit-core",
  "serde",
  "serde_json",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -5247,9 +5240,7 @@ version = "0.3.0"
 dependencies = [
  "ignore",
  "sec-kit-core",
- "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]

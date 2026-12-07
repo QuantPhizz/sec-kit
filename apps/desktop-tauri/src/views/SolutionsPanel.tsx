@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { BrandInput, HistoryPoint, PostureInsights, ScanReport } from "../ipc";
 import { exportReport, getPostureInsights, toUiError } from "../ipc";
+import { shortenPath } from "../format";
 import type { AdvancedMode } from "./ProAgencyView";
 
 /**
@@ -61,14 +62,6 @@ function sparklinePoints(history: HistoryPoint[]): { polyline: string; dots: Arr
   });
   const polyline = dots.map((d) => `${d.cx},${d.cy}`).join(" ");
   return { polyline, dots };
-}
-
-function shortenPath(path: string, limit = 44): string {
-  if (path.length <= limit) return path;
-  const tail = path.slice(-(limit - 1));
-  const boundary = tail.search(/[\\/]/);
-  const trimmed = boundary >= 0 ? tail.slice(boundary + 1) : tail;
-  return `…/${trimmed}`;
 }
 
 export default function SolutionsPanel({
@@ -353,7 +346,7 @@ export default function SolutionsPanel({
                       className="flex items-center justify-between gap-2 rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1.5 text-xs"
                     >
                       <span className="truncate font-mono" title={p}>
-                        {shortenPath(p)}
+                        {shortenPath(p, 44)}
                       </span>
                       <button
                         type="button"

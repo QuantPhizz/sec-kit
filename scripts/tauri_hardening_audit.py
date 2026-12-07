@@ -11,9 +11,9 @@ Checks
 3. CSP sets `connect-src 'none'`, `object-src 'none'`, `frame-ancestors 'none'`.
 4. No sidecar runtime: no `externalBin`, no `shell`/`fs` plugin, no Node/Python
    entry point referenced from the bundle.
-5. Capabilities grant only `dialog:allow-save` (plus core defaults), never
-   `fs:*`, `shell:*`, or `http:*`.
-6. Exactly five IPC commands are registered, and they are the five spec names.
+5. Capabilities grant only `dialog:allow-open` + `dialog:allow-save` (plus core defaults),
+   never `fs:*`, `shell:*`, or `http:*`.
+6. Exactly nine audited IPC commands are registered, and they match the spec allowlist.
 7. `assetProtocol` is disabled.
 """
 

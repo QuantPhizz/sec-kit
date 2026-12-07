@@ -10,13 +10,14 @@ import type {
   SnapshotManifest,
 } from "../ipc";
 import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
+import { shortenPath } from "../format";
 import SolutionsPanel from "./SolutionsPanel";
 
 /**
  * Tier 1B (Pro Kit) & Tier 2 (Agency Audit) desktop HUD.
  *
  * Strictly zero inline styles (`style-src 'self'`), zero direct network calls
- * (`connect-src 'none'`), and wired exclusively through the five Spec 05 IPC
+ * (`connect-src 'none'`), and wired exclusively through the nine audited IPC
  * commands.
  */
 
@@ -143,14 +144,6 @@ function countSeverities(findings: Finding[]): SeverityCounts {
     }
   }
   return counts;
-}
-
-function shortenPath(path: string, limit = 54): string {
-  if (path.length <= limit) return path;
-  const tail = path.slice(-(limit - 1));
-  const boundary = tail.search(/[\\/]/);
-  const trimmed = boundary >= 0 ? tail.slice(boundary + 1) : tail;
-  return `…/${trimmed}`;
 }
 
 /** Parse comma, semicolon, or whitespace-separated domains into clean tokens. */
@@ -461,7 +454,7 @@ export default function ProAgencyView({
               className="mt-2 truncate font-mono text-xs text-shield-text"
               title={projectPath ?? "No project folder selected"}
             >
-              {projectPath === null ? "Device + global AI configs only" : shortenPath(projectPath)}
+              {projectPath === null ? "Device + global AI configs only" : shortenPath(projectPath, 54)}
             </p>
           </div>
 

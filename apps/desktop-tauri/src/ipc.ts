@@ -1,5 +1,5 @@
 /**
- * Strictly typed wrappers for the five IPC commands (Spec 05 §3).
+ * Strictly typed wrappers for the nine audited IPC commands (Spec 05 §3 + Spec 06).
  *
  * This is the only module that talks to the Rust backend. It imports
  * `@tauri-apps/api/core` explicitly at build time. `withGlobalTauri` is false,

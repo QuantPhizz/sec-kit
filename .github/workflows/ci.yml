@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,58 +23,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Cargo workspace exists
-        id: workspace_check
-        shell: bash
-        run: |
-          if [ -f "Cargo.toml" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "No Cargo.toml yet; skipping Rust workspace checks until Milestone 1 is committed."
-          fi
-
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux' && steps.workspace_check.outputs.exists == 'true'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Rust toolchain (stable >= 1.88)
-        if: steps.workspace_check.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Rust cache
-        if: steps.workspace_check.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Format check (Linux)
-        if: runner.os == 'Linux' && steps.workspace_check.outputs.exists == 'true'
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Clippy (-D warnings)
-        if: steps.workspace_check.outputs.exists == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        if: steps.workspace_check.outputs.exists == 'true'
         run: cargo test --workspace --no-fail-fast
 
-      - name: Validate packs/mcpb/manifest.json & packaging scripts (if present)
+      - name: Validate packs/mcpb/manifest.json & packaging scripts
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if [ -f "packs/mcpb/manifest.json" ]; then
-            python3 -m json.tool packs/mcpb/manifest.json >/dev/null
-            echo "packs/mcpb/manifest.json is valid JSON."
-          fi
-          if [ -f "scripts/generate_package_manifests.py" ]; then
-            python3 -m py_compile scripts/generate_package_manifests.py
-            echo "scripts/generate_package_manifests.py compiled cleanly."
-          fi
-          if [ -f "packaging/homebrew/Formula/sec-kit.rb" ] && command -v ruby >/dev/null 2>&1; then
+          python3 -m json.tool packs/mcpb/manifest.json >/dev/null
+          echo "packs/mcpb/manifest.json is valid JSON."
+          python3 -m py_compile scripts/generate_package_manifests.py
+          echo "scripts/generate_package_manifests.py compiled cleanly."
+          if command -v ruby >/dev/null 2>&1; then
             ruby -c packaging/homebrew/Formula/sec-kit.rb
             ruby -c packaging/homebrew/Casks/sec-kit.rb
           fi
@@ -87,13 +69,7 @@ jobs:
 
       - name: Check Tauri v2 security invariants
         shell: bash
-        run: |
-          if [ ! -f "apps/desktop-tauri/src-tauri/tauri.conf.json" ]; then
-            echo "Milestone 3 Tauri config not present yet; skipping."
-            exit 0
-          fi
-          # Single source of truth: the same script runs locally and in CI.
-          python3 scripts/tauri_hardening_audit.py
+        run: python3 scripts/tauri_hardening_audit.py
 
   frontend:
     name: Frontend Typecheck & Build
@@ -102,33 +78,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check for frontend
-        id: frontend_check
-        shell: bash
-        run: |
-          if [ -f "apps/desktop-tauri/package.json" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/setup-node@v4
-        if: steps.frontend_check.outputs.exists == 'true'
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: apps/desktop-tauri/package-lock.json
 
       - name: Install dependencies
-        if: steps.frontend_check.outputs.exists == 'true'
         working-directory: apps/desktop-tauri
         run: npm ci
 
       - name: Typecheck and build
-        if: steps.frontend_check.outputs.exists == 'true'
         working-directory: apps/desktop-tauri
         run: npm run build
 
       - name: Confirm no inline styles or network APIs in bundle source
-        if: steps.frontend_check.outputs.exists == 'true'
         run: python3 scripts/tauri_hardening_audit.py

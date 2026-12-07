@@ -12,7 +12,6 @@ anyhow.workspace = true
 hickory-resolver.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-serde.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true

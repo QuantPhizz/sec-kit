@@ -14,7 +14,7 @@
 #set document(title: "sec-kit Remediation Proof", author: data.agency_name)
 #set page(
   paper: "a4",
-  margin: (x: 2cm, y: 2.2cm),
+  margin: (x: 1.9cm, y: 1.75cm),
   footer: context [
     #set text(size: 7.5pt, fill: muted)
     #grid(
@@ -30,13 +30,13 @@
 
 // ------------------------------------------------------------------ header
 #text(size: 9pt, fill: accent, weight: "bold", tracking: 1.4pt)[REMEDIATION PROOF CERTIFICATE]
-#v(0.35cm)
-#text(size: 22pt, weight: "bold", fill: primary)[#data.agency_name]
-#v(0.1cm)
-#text(size: 11pt, fill: muted)[Prepared for #data.client_name]
-#v(0.6cm)
+#v(0.25cm)
+#text(size: 20pt, weight: "bold", fill: primary)[#data.agency_name]
+#v(0.08cm)
+#text(size: 10.5pt, fill: muted)[Prepared for #data.client_name]
+#v(0.4cm)
 #line(length: 100%, stroke: 1.4pt + accent)
-#v(0.7cm)
+#v(0.45cm)
 
 // ---------------------------------------------------- before -> after hero
 #grid(
@@ -76,28 +76,28 @@
   ],
 )
 
-#v(0.6cm)
+#v(0.4cm)
 #grid(
   columns: (1fr, 1fr, 1fr),
   column-gutter: 0.4cm,
-  block(fill: rgb("#F0FDF4"), inset: 0.35cm, radius: 3pt, width: 100%)[
+  block(fill: rgb("#F0FDF4"), inset: 0.28cm, radius: 3pt, width: 100%)[
     #text(size: 8pt, fill: good, weight: "bold")[RESOLVED]
-    #v(0.1cm)
-    #text(size: 16pt, weight: "bold", fill: good)[#data.resolved_count]
+    #v(0.08cm)
+    #text(size: 15pt, weight: "bold", fill: good)[#data.resolved_count]
   ],
-  block(fill: rgb("#F8FAFC"), inset: 0.35cm, radius: 3pt, width: 100%)[
+  block(fill: rgb("#F8FAFC"), inset: 0.28cm, radius: 3pt, width: 100%)[
     #text(size: 8pt, fill: muted, weight: "bold")[REMAINING]
-    #v(0.1cm)
-    #text(size: 16pt, weight: "bold", fill: primary)[#data.unchanged_count]
+    #v(0.08cm)
+    #text(size: 15pt, weight: "bold", fill: primary)[#data.unchanged_count]
   ],
-  block(fill: rgb("#FEF2F2"), inset: 0.35cm, radius: 3pt, width: 100%)[
+  block(fill: rgb("#FEF2F2"), inset: 0.28cm, radius: 3pt, width: 100%)[
     #text(size: 8pt, fill: bad, weight: "bold")[NEW REGRESSIONS]
-    #v(0.1cm)
-    #text(size: 16pt, weight: "bold", fill: bad)[#data.new_count]
+    #v(0.08cm)
+    #text(size: 15pt, weight: "bold", fill: bad)[#data.new_count]
   ],
 )
 
-#v(0.5cm)
+#v(0.35cm)
 #let meta = (
   ("Engagement", data.engagement_id),
   ("Target", data.target),
@@ -110,9 +110,9 @@
   ..meta.map(pair => ([*#pair.at(0)*], [#box(pair.at(1))])).flatten(),
 )
 
-#v(0.7cm)
-#heading(level: 1)[#text(size: 14pt, weight: "bold", fill: primary)[Resolved Findings & Closed Controls]]
-#v(0.25cm)
+#v(0.45cm)
+#heading(level: 1)[#text(size: 13pt, weight: "bold", fill: primary)[Resolved Findings & Closed Controls]]
+#v(0.2cm)
 #if data.resolved.len() == 0 [
   #text(fill: muted)[No baseline findings were closed between these two snapshots.]
 ] else [
@@ -139,9 +139,9 @@
 ]
 
 #if data.remaining.len() > 0 [
-  #v(0.6cm)
-  #heading(level: 1)[#text(size: 14pt, weight: "bold", fill: primary)[Remaining Open Items]]
-  #v(0.25cm)
+  #v(0.4cm)
+  #heading(level: 1)[#text(size: 13pt, weight: "bold", fill: primary)[Remaining Open Items]]
+  #v(0.2cm)
   #table(
     columns: (auto, 1fr, auto),
     stroke: rule-stroke,
@@ -162,9 +162,9 @@
   )
 ]
 
-#v(0.5cm)
-#block(fill: rgb("#F1F5F9"), inset: 0.45cm, radius: 3pt, width: 100%)[
-  #text(size: 8pt, fill: muted)[
+#v(0.35cm)
+#block(breakable: false, fill: rgb("#F1F5F9"), inset: 0.35cm, radius: 3pt, width: 100%)[
+  #text(size: 7.5pt, fill: muted)[
     Generated offline by the deterministic sec-kit audit engine. All evidence paths,
     credentials, tokens, and personal identifiers were scrubbed prior to rendering.
   ]

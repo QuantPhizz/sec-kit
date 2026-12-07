@@ -389,7 +389,7 @@ pub(crate) fn preview_remediation_with(
 
     let home = home_dir()?;
     let workspace = resolve_workspace(request.repo_path.as_deref())?;
-    let report = scan_blocking(request.profile, workspace.as_deref())?;
+    let report = scan_for_remediation(request.profile, workspace.as_deref())?;
 
     let selected: Vec<_> = report
         .findings
@@ -433,7 +433,7 @@ pub(crate) fn apply_remediation_with(
 
     // Recompute the plan from live state; never trust client-supplied diffs.
     let profile = Profile::Pro;
-    let report = scan_blocking(profile, workspace.as_deref())?;
+    let report = scan_for_remediation(profile, workspace.as_deref())?;
     let remediators = remediators_for(&home, workspace.as_deref(), store);
     let planned = plan_all(&remediators, &report.findings, profile)?;
 
@@ -458,7 +458,7 @@ pub(crate) fn apply_remediation_with(
             .as_deref()
             .ok_or_else(|| UiError::internal("snapshot directory has no name"))?,
     )?;
-    Ok(manifest)
+    Ok(sanitize_manifest(manifest))
 }
 
 /// Restore a snapshot after verifying post-image hashes.
@@ -578,7 +578,10 @@ fn remediators_for<'a>(
     remediators
 }
 
-fn scan_blocking(profile: Profile, workspace: Option<&Path>) -> Result<ScanReport, UiError> {
+/// Internal unsanitized scan used solely by remediation planners/appliers so
+/// local remediators (e.g. `StartupQuarantineRemediator`) see real paths
+/// before outputs are scrubbed at the IPC return boundary.
+fn scan_for_remediation(profile: Profile, workspace: Option<&Path>) -> Result<ScanReport, UiError> {
     let mut report = ScanReport::new(
         profile,
         workspace.map_or_else(
@@ -595,7 +598,7 @@ fn scan_blocking(profile: Profile, workspace: Option<&Path>) -> Result<ScanRepor
     }
     report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
     report.sort();
-    Ok(report.sanitized())
+    Ok(report)
 }
 
 fn merge(report: &mut ScanReport, run: AuditRun) {
@@ -1204,7 +1207,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[test]
     fn run_scan_returns_a_sanitized_report() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -1224,9 +1226,15 @@ mod tests {
         let report = tauri_block_on(run_scan(request)).expect("scan should succeed");
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("sk-proj-"), "secret leaked from run_scan");
-        assert!(
-            !json.contains(&workspace.display().to_string()) || json.contains("<user>") || true
-        );
+        if let Ok(user) = std::env::var("USER")
+            && !user.is_empty()
+        {
+            assert!(
+                !json.contains(&format!("/Users/{user}/"))
+                    && !json.contains(&format!("/home/{user}/")),
+                "raw home username leaked from run_scan"
+            );
+        }
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
@@ -1608,6 +1616,103 @@ mod tests {
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
         assert_eq!(error.code, "forbidden");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_remediation_quarantines_user_launch_agent_under_users_path() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_workspace("launchagent-ipc");
+        // Include `/Users/alice` so any accidental pre-plan scrubbing breaks matching.
+        let home = root.join("Users/alice");
+        let agents_dir = home.join("Library/LaunchAgents");
+        let state_home = root.join("state");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::create_dir_all(&state_home).unwrap();
+
+        let plist_path = agents_dir.join("com.seckit.qa.unsigned.plist");
+        let plist_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.seckit.qa.unsigned</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/tmp/seckit-nonexistent-unsigned-agent.sh</string>
+	</array>
+</dict>
+</plist>
+"#;
+        std::fs::write(&plist_path, plist_body).unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_state = std::env::var_os("XDG_STATE_HOME");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_STATE_HOME", &state_home);
+        }
+
+        let store = sec_kit_remediate::MemoryKeyStore::default();
+        let actions = preview_remediation_with(
+            PreviewRemediationRequest {
+                profile: Profile::Starter,
+                finding_ids: vec!["PERSIST-001".to_owned()],
+                repo_path: None,
+            },
+            &store,
+        )
+        .expect("preview should succeed");
+
+        let quarantine = actions
+            .iter()
+            .find(|a| a.action_id == "startup-quarantine")
+            .expect("expected startup-quarantine action for user LaunchAgent");
+        assert_eq!(
+            quarantine.target_path.as_deref(),
+            Some(plist_path.as_path())
+        );
+
+        let manifest = apply_remediation_with(
+            ApplyRemediationRequest {
+                action_ids: vec!["startup-quarantine".to_owned()],
+                user_confirmed: true,
+                repo_path: None,
+            },
+            &store,
+        )
+        .expect("apply should succeed");
+        let disabled = std::fs::read_to_string(&plist_path).unwrap();
+        assert!(disabled.contains("<key>Disabled</key>"));
+        assert!(disabled.contains("<true/>"));
+        // Manifest returned over IPC must scrub usernames.
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .all(|e| !e.target_path.display().to_string().contains("alice"))
+        );
+
+        let undo = undo_remediation(UndoRemediationRequest {
+            snapshot_id: manifest.snapshot_id,
+            force: false,
+        })
+        .expect("undo should succeed");
+        assert_eq!(undo.restored.len(), 1);
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), plist_body);
+
+        // SAFETY: restore under ENV_LOCK.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match previous_state {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Minimal block-on for tests without pulling a Tauri runtime.
