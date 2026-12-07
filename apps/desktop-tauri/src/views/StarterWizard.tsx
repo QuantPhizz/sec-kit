@@ -28,6 +28,8 @@ const MCP_RULES = [
   "MCP-006",
   "MCP-007",
   "MCP-009",
+  "MCP-010",
+  "MCP-011",
 ];
 const SECRET_RULES = ["SECRET-001", "SECRET-002"];
 const STARTER_EXTRA_RULES = ["NET-001", "NET-002", "PERSIST-001"];

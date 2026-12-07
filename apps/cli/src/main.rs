@@ -5,13 +5,14 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use sec_kit_core::{
-    AuditRun, POLICY_FILENAME, PolicyConfig, Profile, ScanConfig, ScanReport, Severity, Waiver,
+    AssetScorecard, AuditRun, FLEET_FILENAME, FleetManifest, POLICY_FILENAME, PolicyConfig,
+    Profile, ScanConfig, ScanReport, Severity, Waiver,
 };
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_remediate::{apply_all, default_remediators, plan_all, snapshot};
-use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
-use sec_kit_report::{crosswalk, drift as drift_report, pdf, sarif};
+use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo, sbom};
+use sec_kit_report::{crosswalk, drift as drift_report, markdown, pdf, sarif};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,6 +30,10 @@ struct Cli {
 enum Command {
     /// Run host, repository, AI-stack, and domain audits.
     Scan(ScanArgs),
+    /// Execute a declarative multi-repo / multi-domain fleet audit from `.sec-kit-fleet.toml`.
+    Fleet(FleetArgs),
+    /// Generate an offline CycloneDX 1.5 JSON SBOM from repository lockfiles.
+    Sbom(SbomArgs),
     /// Preview safe remediations as unified diffs. Never writes to disk.
     Diff(PlanArgs),
     /// Apply approved remediations with an atomic rollback snapshot.
@@ -203,17 +208,60 @@ struct WaiveArgs {
     path: PathBuf,
 }
 
+#[derive(Debug, clap::Args)]
+struct FleetArgs {
+    /// Path to `.sec-kit-fleet.toml` manifest.
+    #[arg(long, default_value = FLEET_FILENAME)]
+    manifest: PathBuf,
+    /// Skip live domain probes (offline repository/host audit only).
+    #[arg(long)]
+    offline: bool,
+    /// Output format (`text`, `json`, `sarif`, `markdown`, or `pdf`).
+    #[arg(long, value_enum, default_value = "markdown")]
+    format: FleetOutputFormat,
+    /// Optional destination file (required for `pdf`; prints to stdout otherwise).
+    #[arg(long = "out", alias = "output")]
+    out: Option<PathBuf>,
+    /// Exit non-zero if any finding is at or above this severity.
+    #[arg(long, default_value = "high")]
+    fail_on: String,
+    /// Suppress progress output on stderr.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct SbomArgs {
+    /// Repository directory to inventory lockfiles from.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Optional output path for CycloneDX 1.5 JSON (stdout when omitted).
+    #[arg(long = "out", alias = "output")]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FleetOutputFormat {
+    Text,
+    Json,
+    Sarif,
+    Markdown,
+    Pdf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
     Sarif,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ReportFormat {
     Json,
     Sarif,
+    Markdown,
     Pdf,
     ProofPdf,
 }
@@ -252,6 +300,8 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Scan(args) => scan(args).await,
+        Command::Fleet(args) => fleet_cmd(args).await,
+        Command::Sbom(args) => sbom_cmd(args),
         Command::Diff(args) => diff(args),
         Command::Apply(args) => apply(args),
         Command::Undo(args) => undo(args),
@@ -401,6 +451,7 @@ async fn scan(args: ScanArgs) -> Result<bool> {
             }
             serde_json::to_string_pretty(&value)?
         }
+        OutputFormat::Markdown => markdown::to_markdown(&report),
     };
 
     emit(&rendered, args.out.as_deref(), args.quiet)?;
@@ -526,6 +577,10 @@ fn report(args: ReportArgs) -> Result<bool> {
         }
         ReportFormat::Sarif => {
             let text = serde_json::to_string_pretty(&sarif::to_sarif(&report))?;
+            emit(&text, args.out.as_deref(), false)?;
+        }
+        ReportFormat::Markdown => {
+            let text = markdown::to_markdown(&report);
             emit(&text, args.out.as_deref(), false)?;
         }
         ReportFormat::Pdf | ReportFormat::ProofPdf => {
@@ -720,16 +775,25 @@ fn print_checks() {
     println!(
         "DNS-      DNS security        DNS-001 DNSSEC, DNS-002 CAA, DNS-003 DMARC, DNS-004 SPF"
     );
-    println!("MCP-      AI & MCP safety     MCP-001..009");
+    println!("MCP-      AI & MCP safety     MCP-001..011 (incl. Unicode smuggling & unauth SSE)");
     println!("CODE-     static code         CODE-001..010");
     println!(
         "SUPPLY-   supply chain        SUPPLY-001 risky npm install hooks, SUPPLY-002 plaintext/unpinned deps"
+    );
+    println!(
+        "INFRA-    containers & IaC    INFRA-001 Dockerfile, INFRA-002 Compose/K8s, INFRA-003 Terraform/IAM"
+    );
+    println!(
+        "CI-       GitHub Actions      CI-001 unpinned SHA, CI-002 pwn-request/injection, CI-003 write-all"
     );
     println!("FINOPS-   cost leaks          FINOPS-001..004 (agency profile)");
     println!();
     println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot> | snapshots");
     println!(
         "Policy waivers (Spec 07): sec-kit waive --rule <ID> --reason <TEXT> --owner <NAME> --expires YYYY-MM-DD"
+    );
+    println!(
+        "Fleet & SBOM (Spec 08):   sec-kit fleet --manifest .sec-kit-fleet.toml | sec-kit sbom --path ."
     );
     println!("Keychain runtime (Spec 06): sec-kit run [--env-file .env] -- <command> [args...]");
 }
@@ -856,5 +920,177 @@ fn waive_cmd(args: WaiveArgs) -> Result<bool> {
         waiver.expires_on,
         policy_path.display()
     );
+    Ok(false)
+}
+
+async fn fleet_cmd(args: FleetArgs) -> Result<bool> {
+    let manifest =
+        FleetManifest::load_from_file(&args.manifest).map_err(|error| anyhow::anyhow!(error))?;
+    let fail_on = args
+        .fail_on
+        .parse::<Severity>()
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let shared_policy = match &manifest.policy {
+        Some(path) => {
+            Some(PolicyConfig::load_from_file(path).map_err(|error| anyhow::anyhow!(error))?)
+        }
+        None => None,
+    };
+
+    let started = Instant::now();
+    let mut combined = ScanReport::new(manifest.profile, format!("fleet:{}", manifest.name));
+    let mut scorecards: Vec<AssetScorecard> = Vec::new();
+
+    if manifest.include_host {
+        let adapter = current_host_adapter();
+        let mut sub = ScanReport::new(manifest.profile, format!("host:{}", adapter.platform()));
+        merge(&mut sub, adapter.audit(manifest.profile));
+        sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        if let Some(policy) = &shared_policy {
+            policy.apply_today(&mut sub);
+        }
+        scorecards.push(AssetScorecard::from_counts(
+            format!("host:{}", adapter.platform()),
+            "host",
+            sub.counts(),
+            sub.waived.len(),
+        ));
+        combined.checks_run += sub.checks_run;
+        combined.checks_skipped += sub.checks_skipped;
+        combined.findings.extend(sub.findings);
+        combined.waived.extend(sub.waived);
+        combined.errors.extend(sub.errors);
+    }
+
+    for repo in &manifest.repos {
+        let mut sub = ScanReport::new(manifest.profile, repo.name.clone());
+        let run = audit_repo(&repo.path, manifest.profile, &RepoAuditOptions::default());
+        merge(&mut sub, run);
+        for finding in ai_stack::scan_ai_configs(std::slice::from_ref(&repo.path), manifest.profile)
+        {
+            sub.checks_run += 1;
+            sub.push(finding);
+        }
+        sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        if let Some(policy) = &shared_policy {
+            policy.apply_today(&mut sub);
+        } else if let Ok(Some(local_policy)) = PolicyConfig::discover(&repo.path) {
+            local_policy.apply_today(&mut sub);
+        }
+        scorecards.push(AssetScorecard::from_counts(
+            &repo.name,
+            "repo",
+            sub.counts(),
+            sub.waived.len(),
+        ));
+        combined.checks_run += sub.checks_run;
+        combined.checks_skipped += sub.checks_skipped;
+        combined.findings.extend(sub.findings);
+        combined.waived.extend(sub.waived);
+        combined.errors.extend(sub.errors);
+    }
+
+    if !args.offline {
+        let probe_opts = ProbeOptions::default();
+        for domain in &manifest.domains {
+            let mut sub = ScanReport::new(manifest.profile, domain.host.clone());
+            merge(
+                &mut sub,
+                audit_domain(&domain.host, manifest.profile, &probe_opts).await,
+            );
+            sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+            if let Some(policy) = &shared_policy {
+                policy.apply_today(&mut sub);
+            }
+            scorecards.push(AssetScorecard::from_counts(
+                &domain.name,
+                "domain",
+                sub.counts(),
+                sub.waived.len(),
+            ));
+            combined.checks_run += sub.checks_run;
+            combined.checks_skipped += sub.checks_skipped;
+            combined.findings.extend(sub.findings);
+            combined.waived.extend(sub.waived);
+            combined.errors.extend(sub.errors);
+        }
+    }
+
+    combined.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    combined.sort();
+    let combined = combined.sanitized();
+
+    match args.format {
+        FleetOutputFormat::Text => {
+            let mut text = render_text(&combined);
+            text.push_str("\nfleet scorecards:\n");
+            for card in &scorecards {
+                text.push_str(&format!(
+                    "  [{}] {} ({}) — crit={} high={} med={} low={} waived={}\n",
+                    card.grade,
+                    card.asset,
+                    card.kind,
+                    card.counts.critical,
+                    card.counts.high,
+                    card.counts.medium,
+                    card.counts.low,
+                    card.waived
+                ));
+            }
+            emit(&text, args.out.as_deref(), args.quiet)?;
+        }
+        FleetOutputFormat::Json => {
+            let mut value = serde_json::to_value(&combined)?;
+            value["fleet_name"] = serde_json::Value::String(manifest.name.clone());
+            value["scorecards"] = serde_json::to_value(&scorecards)?;
+            emit(
+                &serde_json::to_string_pretty(&value)?,
+                args.out.as_deref(),
+                args.quiet,
+            )?;
+        }
+        FleetOutputFormat::Sarif => {
+            let mut value = sarif::to_sarif(&combined);
+            value["runs"][0]["properties"]["scorecards"] = serde_json::to_value(&scorecards)?;
+            emit(
+                &serde_json::to_string_pretty(&value)?,
+                args.out.as_deref(),
+                args.quiet,
+            )?;
+        }
+        FleetOutputFormat::Markdown => {
+            let md = markdown::to_fleet_markdown(&combined, Some(&manifest.name), &scorecards);
+            emit(&md, args.out.as_deref(), args.quiet)?;
+        }
+        FleetOutputFormat::Pdf => {
+            let brand = match &manifest.brand {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("cannot read brand file {}", path.display()))?;
+                    pdf::BrandConfig::parse_toml(&text)
+                }
+                None => pdf::BrandConfig::default(),
+            };
+            let bytes = pdf::render_pdf(&combined, &brand)?;
+            match args.out {
+                Some(path) => {
+                    std::fs::write(&path, &bytes)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    if !args.quiet {
+                        eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
+                    }
+                }
+                None => bail!("--out is required for PDF output (binary stdout is not supported)"),
+            }
+        }
+    }
+
+    Ok(combined.has_at_or_above(fail_on))
+}
+
+fn sbom_cmd(args: SbomArgs) -> Result<bool> {
+    let bom = sbom::generate_sbom(&args.path).map_err(|error| anyhow::anyhow!(error))?;
+    let rendered = serde_json::to_string_pretty(&bom)?;
+    emit(&rendered, args.out.as_deref(), false)?;
     Ok(false)
 }

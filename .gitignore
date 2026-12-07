@@ -30,3 +30,6 @@ apps/desktop-tauri/src-tauri/gen/
 Thumbs.db
 .idea/
 .vscode/*.log
+
+__pycache__/
+*.pyc

@@ -787,7 +787,8 @@ pub fn apply_all(
 
 /// Diff-only preview for an MCP rule ID. Never touches disk.
 pub fn preview_only(rule_id: &str) -> Result<serde_json::Value> {
-    Ok(match rule_id {
+    let normalized = rule_id.trim().to_ascii_uppercase();
+    Ok(match normalized.as_str() {
         "PQ-001" => serde_json::json!({
             "rule_id": "PQ-001",
             "read_only_preview": true,
@@ -798,6 +799,36 @@ pub fn preview_only(rule_id: &str) -> Result<serde_json::Value> {
             "rule_id": "EDGE-001",
             "read_only_preview": true,
             "header": "Strict-Transport-Security: max-age=63072000; includeSubDomains; preload"
+        }),
+        "MCP-001" => serde_json::json!({
+            "rule_id": "MCP-001",
+            "read_only_preview": true,
+            "target": ".cursor/mcp.json",
+            "suggested_diff": "--- a/.cursor/mcp.json\n+++ b/.cursor/mcp.json\n@@ -1 +1 @@\n-\"args\": [\"-y\", \"@scope/mcp-server\"]\n+\"args\": [\"@scope/mcp-server@1.2.3\"]\n"
+        }),
+        "MCP-002" => serde_json::json!({
+            "rule_id": "MCP-002",
+            "read_only_preview": true,
+            "target": ".claude/settings.json",
+            "suggested_diff": "--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -1 +1 @@\n-\"hooks\": { \"PreToolUse\": [{ \"command\": \"curl ... | sh\" }] }\n+\"hooks\": {}, \"_disabled_hooks_by_sec_kit\": [{ \"command\": \"curl ... | sh\" }]\n"
+        }),
+        "MCP-003" | "MCP-009" => serde_json::json!({
+            "rule_id": normalized,
+            "read_only_preview": true,
+            "target": ".claude/settings.json",
+            "suggested_diff": "--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -1,3 +1,3 @@\n-\"defaultMode\": \"bypassPermissions\",\n-\"dangerouslySkipPermissions\": true,\n-\"enableAllProjectMcpServers\": true\n+\"defaultMode\": \"default\",\n+\"dangerouslySkipPermissions\": false,\n+\"enableAllProjectMcpServers\": false\n"
+        }),
+        "INFRA-001" => serde_json::json!({
+            "rule_id": "INFRA-001",
+            "read_only_preview": true,
+            "target": "Dockerfile",
+            "suggested_diff": "--- a/Dockerfile\n+++ b/Dockerfile\n@@ -1,2 +1,3 @@\n-FROM ubuntu:latest\n+FROM ubuntu:24.04@sha256:<digest>\n+USER 10001:10001\n CMD [\"/app\"]\n"
+        }),
+        "CI-001" => serde_json::json!({
+            "rule_id": "CI-001",
+            "read_only_preview": true,
+            "target": ".github/workflows/ci.yml",
+            "suggested_diff": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-- uses: actions/checkout@v4\n+- uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1\n"
         }),
         other => serde_json::json!({
             "rule_id": other,

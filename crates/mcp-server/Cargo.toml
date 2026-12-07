@@ -12,6 +12,7 @@ sec-kit-net-probes.workspace = true
 sec-kit-os-adapters.workspace = true
 sec-kit-remediate.workspace = true
 sec-kit-repo-audit.workspace = true
+sec-kit-report.workspace = true
 anyhow.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

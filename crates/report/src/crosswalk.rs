@@ -60,13 +60,21 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "MCP-007" => &["OWASP-AGENTIC-09"],
         "MCP-008" => &["SOC2-CC6.7"],
         "MCP-009" => &["OWASP-AGENTIC-01"],
+        "MCP-010" => &["OWASP-AGENTIC-01", "OWASP-AGENTIC-04"],
+        "MCP-011" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
 
-        // Static code
+        // Static code, supply chain, IaC, and CI
         "CODE-001" => &["SOC2-CC6.1"],
         "CODE-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
         "CODE-003" => &["SOC2-CC6.1"],
         "SUPPLY-001" => &["SOC2-CC7.1"],
         "SUPPLY-002" => &["SOC2-CC6.7", "SOC2-CC7.1"],
+        "INFRA-001" => &["SOC2-CC6.1", "SOC2-CC6.6"],
+        "INFRA-002" => &["SOC2-CC6.6", "OWASP-AGENTIC-05"],
+        "INFRA-003" => &["SOC2-CC6.1", "SOC2-CC6.6"],
+        "CI-001" => &["SOC2-CC7.1"],
+        "CI-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-04"],
+        "CI-003" => &["SOC2-CC6.1"],
         "CODE-004" => &["OWASP-AGENTIC-03"],
         "CODE-005" => &["SOC2-CC6.7"],
 

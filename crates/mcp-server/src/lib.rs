@@ -14,10 +14,12 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use sec_kit_core::{AuditRun, Finding, Profile, ScanReport, scrub};
+use sec_kit_core::{AuditRun, Finding, PolicyConfig, Profile, ScanReport, scrub};
 use sec_kit_net_probes::{ProbeOptions, audit_domain, normalize_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
+use sec_kit_remediate::{default_remediators, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack};
+use sec_kit_report::crosswalk;
 use serde::Deserialize;
 
 /// The complete tool surface. Anything not listed here must not exist.
@@ -67,8 +69,11 @@ pub struct ScanRepoParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PreviewPatchParams {
-    /// Auto-fixable rule ID (e.g., "PQ-001", "EDGE-001").
+    /// Auto-fixable rule ID (e.g., "PQ-001", "EDGE-001", "MCP-001", "MCP-002", "NET-002").
     pub rule_id: String,
+    /// Optional local repository path to compute a live, read-only unified diff against real files.
+    #[serde(default)]
+    pub repo_path: Option<String>,
 }
 
 /// Tool result type: JSON text on success, JSON-RPC error on bad input.
@@ -123,7 +128,7 @@ fn report(
     started: std::time::Instant,
 ) -> ScanReport {
     let mut report = ScanReport::new(profile, target);
-    report.findings = run.findings;
+    report.findings = crosswalk::apply_all(run.findings);
     report.checks_run = run.checks_run;
     report.checks_skipped = run.checks_skipped;
     report.errors = run.errors;
@@ -197,7 +202,14 @@ impl SecKitMcpServer {
         } else {
             format!("ai-stack:{}", params.repo_paths.join(","))
         };
-        Self::json_result(&findings_report(profile, target, findings, started))
+        let mut out = findings_report(profile, target, findings, started);
+        for path in &paths {
+            if let Ok(Some(policy)) = PolicyConfig::discover(path) {
+                policy.apply_today(&mut out);
+            }
+        }
+        out.sort();
+        Self::json_result(&out.sanitized())
     }
 
     #[tool(
@@ -224,21 +236,58 @@ impl SecKitMcpServer {
 
         let started = std::time::Instant::now();
         let run = sec_kit_repo_audit::audit_repo(&canonical, profile, &RepoAuditOptions::default());
-        Self::json_result(&report(
-            profile,
-            canonical.display().to_string(),
-            run,
-            started,
-        ))
+        let mut out = report(profile, canonical.display().to_string(), run, started);
+        if let Ok(Some(policy)) = PolicyConfig::discover(&canonical) {
+            policy.apply_today(&mut out);
+        }
+        out.sort();
+        Self::json_result(&out.sanitized())
     }
 
     #[tool(
-        description = "Preview a read-only unified diff template for an auto-fixable rule ID. Never writes to disk."
+        description = "Preview a read-only unified diff for an auto-fixable rule ID (optionally computed live against a local repo_path). Never writes to disk."
     )]
     async fn preview_patch(
         &self,
         Parameters(params): Parameters<PreviewPatchParams>,
     ) -> ToolResult {
+        if let Some(repo_path) = params.repo_path.as_deref() {
+            let candidate = PathBuf::from(repo_path);
+            let canonical = candidate
+                .canonicalize()
+                .map_err(|error| invalid_params(format!("repo_path is not accessible: {error}")))?;
+            if !canonical.is_dir() {
+                return Err(invalid_params("repo_path is not an existing directory"));
+            }
+            let mut findings = sec_kit_repo_audit::audit_repo(
+                &canonical,
+                Profile::Agency,
+                &RepoAuditOptions::default(),
+            )
+            .findings;
+            findings.extend(ai_stack::scan_ai_configs(
+                std::slice::from_ref(&canonical),
+                Profile::Agency,
+            ));
+            let matching: Vec<Finding> = findings
+                .into_iter()
+                .filter(|f| f.rule_id.eq_ignore_ascii_case(params.rule_id.trim()))
+                .collect();
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| canonical.clone());
+            let remediators = default_remediators(&home, &canonical);
+            let actions = plan_all(&remediators, &matching, Profile::Agency)
+                .map_err(|error| invalid_params(error.to_string()))?;
+            if !actions.is_empty() {
+                return Self::json_result(&serde_json::json!({
+                    "rule_id": params.rule_id.to_ascii_uppercase(),
+                    "mode": "live-preview",
+                    "actions": actions,
+                }));
+            }
+        }
         let preview = sec_kit_remediate::preview_only(&params.rule_id)
             .map_err(|error| invalid_params(error.to_string()))?;
         Self::json_result(&preview)
@@ -370,5 +419,30 @@ mod tests {
         );
         assert!(parse_profile(Some("agency"), Profile::Family).is_ok());
         assert!(parse_profile(Some("root"), Profile::Family).is_err());
+    }
+
+    #[test]
+    fn report_applies_compliance_crosswalk_tags() {
+        let mut run = AuditRun::new();
+        run.checks_run = 1;
+        run.findings.push(Finding::new(
+            "INFRA-001",
+            "Dockerfile runs as root",
+            Severity::High,
+            Domain::CodeSecurity,
+        ));
+        let out = report(
+            Profile::Pro,
+            "repo:demo".to_owned(),
+            run,
+            std::time::Instant::now(),
+        );
+        assert!(
+            out.findings[0]
+                .compliance_tags
+                .contains(&"SOC2-CC6.1".to_owned()),
+            "{:?}",
+            out.findings[0].compliance_tags
+        );
     }
 }

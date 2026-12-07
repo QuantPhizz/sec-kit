@@ -5185,6 +5185,7 @@ dependencies = [
  "sec-kit-os-adapters",
  "sec-kit-remediate",
  "sec-kit-repo-audit",
+ "sec-kit-report",
  "serde",
  "serde_json",
  "tracing",
@@ -5238,8 +5239,10 @@ dependencies = [
 name = "sec-kit-repo-audit"
 version = "0.4.0"
 dependencies = [
+ "chrono",
  "ignore",
  "sec-kit-core",
+ "serde",
  "serde_json",
 ]
 

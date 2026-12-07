@@ -4,8 +4,10 @@ use std::path::Path;
 use ignore::WalkBuilder;
 use sec_kit_core::{AuditRun, Finding, Profile};
 
+use crate::ci_workflows;
 use crate::config;
 use crate::finops;
+use crate::infra;
 use crate::rules;
 use crate::supply_chain;
 
@@ -139,6 +141,42 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
                 );
             }
             continue;
+        }
+
+        if config::is_agent_instruction_file(relative) {
+            run.checks_run += 1;
+            for finding in config::scan_agent_instructions(relative, &contents) {
+                push_capped(
+                    &mut run,
+                    finding,
+                    options.max_findings_per_rule,
+                    &mut per_rule,
+                );
+            }
+        }
+
+        if profile.includes(Profile::Pro) && infra::is_infra_file(relative) {
+            run.checks_run += 1;
+            for finding in infra::scan_file(relative, &contents) {
+                push_capped(
+                    &mut run,
+                    finding,
+                    options.max_findings_per_rule,
+                    &mut per_rule,
+                );
+            }
+        }
+
+        if profile.includes(Profile::Pro) && ci_workflows::is_workflow_file(relative) {
+            run.checks_run += 1;
+            for finding in ci_workflows::scan_file(relative, &contents) {
+                push_capped(
+                    &mut run,
+                    finding,
+                    options.max_findings_per_rule,
+                    &mut per_rule,
+                );
+            }
         }
 
         if profile.includes(Profile::Pro) && supply_chain::is_supply_chain_file(relative) {

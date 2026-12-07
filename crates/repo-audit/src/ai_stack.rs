@@ -21,6 +21,9 @@ pub fn standard_paths() -> Vec<PathBuf> {
         paths.push(home.join(".claude/settings.json"));
         paths.push(home.join(".claude.json"));
         paths.push(home.join(".cursor/mcp.json"));
+        paths.push(home.join(".codeium/windsurf/mcp_config.json"));
+        paths.push(home.join(".codex/config.toml"));
+        paths.push(home.join(".gemini/settings.json"));
         paths.push(home.join(".config/Claude/claude_desktop_config.json"));
         #[cfg(target_os = "macos")]
         {

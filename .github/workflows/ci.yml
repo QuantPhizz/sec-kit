@@ -92,5 +92,9 @@ jobs:
         working-directory: apps/desktop-tauri
         run: npm run build
 
+      - name: Run Desktop HUD DOM & CSP verification suite
+        working-directory: apps/desktop-tauri
+        run: npm test
+
       - name: Confirm no inline styles or network APIs in bundle source
         run: python3 scripts/tauri_hardening_audit.py

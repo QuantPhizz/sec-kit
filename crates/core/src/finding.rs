@@ -127,7 +127,7 @@ impl Domain {
             "PQ" => Domain::CryptoAndPq,
             "EDGE" | "DNS" => Domain::EdgeAndTls,
             "MCP" | "AI" => Domain::AiAndMcp,
-            "CODE" | "SUPPLY" => Domain::CodeSecurity,
+            "CODE" | "SUPPLY" | "INFRA" | "CI" => Domain::CodeSecurity,
             "FINOPS" => Domain::FinOpsEfficiency,
             _ => return None,
         })
