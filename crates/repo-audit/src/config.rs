@@ -404,16 +404,35 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
     }
 
     if let Some(hooks) = document.get("hooks") {
-        let commands = collect_hook_commands(hooks);
-        let risky: Vec<&String> = commands
+        let entries = collect_hook_entries(hooks, None, None);
+        const METACHARS: &[&str] = &[";", "&&", "||", "$(", "`", ">", "|"];
+        let risky: Vec<String> = entries
             .iter()
-            .filter(|command| {
-                [";", "&&", "||", "$(", "`", ">", "|"]
+            .filter_map(|entry| {
+                let found: Vec<&str> = METACHARS
                     .iter()
-                    .any(|meta| command.contains(meta))
+                    .copied()
+                    .filter(|meta| entry.command.contains(meta))
+                    .collect();
+                if found.is_empty() {
+                    return None;
+                }
+                let scope = match (&entry.event, &entry.matcher) {
+                    (Some(ev), Some(m)) if !m.is_empty() => format!("{ev}[{m}]"),
+                    (Some(ev), _) => ev.clone(),
+                    (None, Some(m)) if !m.is_empty() => format!("hook[{m}]"),
+                    _ => "hook".to_owned(),
+                };
+                let preview = compact_preview(&entry.command, 44);
+                Some(format!("{scope} ({}: \"{preview}\")", found.join(", ")))
             })
             .collect();
         if !risky.is_empty() {
+            let shown = if risky.len() <= 5 {
+                risky.join("; ")
+            } else {
+                format!("{}; (+{} more)", risky[..5].join("; "), risky.len() - 5)
+            };
             findings.push(
                 Finding::new(
                     "MCP-002",
@@ -422,7 +441,10 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
                     Domain::AiAndMcp,
                 )
                 .with_plain_summary("Hooks run automatically; compound commands increase the blast radius of a malicious repository.")
-                .with_technical_detail(format!("{} hook command(s) contain shell metacharacters", risky.len()))
+                .with_technical_detail(format!(
+                    "{} hook command(s) contain shell metacharacters: {shown}",
+                    risky.len()
+                ))
                 .with_location(location.clone())
                 .with_remediation("Use a single absolute-path binary with fixed arguments in hooks.")
                 .with_compliance_tag("agent-permissions"),
@@ -461,28 +483,58 @@ fn check_claude_settings(document: &Value, relative: &Path, findings: &mut Vec<F
     }
 }
 
-fn collect_hook_commands(value: &Value) -> Vec<String> {
-    let mut commands = Vec::new();
+struct HookEntry {
+    event: Option<String>,
+    matcher: Option<String>,
+    command: String,
+}
+
+fn collect_hook_entries(
+    value: &Value,
+    event: Option<&str>,
+    matcher: Option<&str>,
+) -> Vec<HookEntry> {
+    let mut entries = Vec::new();
     match value {
         Value::Object(map) => {
+            let local_matcher = map.get("matcher").and_then(Value::as_str).or(matcher);
             for (key, child) in map {
                 if key == "command"
                     && let Some(command) = child.as_str()
                 {
-                    commands.push(command.to_owned());
-                } else {
-                    commands.extend(collect_hook_commands(child));
+                    entries.push(HookEntry {
+                        event: event.map(str::to_owned),
+                        matcher: local_matcher.map(str::to_owned),
+                        command: command.to_owned(),
+                    });
+                } else if key != "matcher" {
+                    let next_event = if event.is_none() {
+                        Some(key.as_str())
+                    } else {
+                        event
+                    };
+                    entries.extend(collect_hook_entries(child, next_event, local_matcher));
                 }
             }
         }
         Value::Array(values) => {
             for child in values {
-                commands.extend(collect_hook_commands(child));
+                entries.extend(collect_hook_entries(child, event, matcher));
             }
         }
         _ => {}
     }
-    commands
+    entries
+}
+
+fn compact_preview(command: &str, limit: usize) -> String {
+    let single_line: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= limit {
+        single_line
+    } else {
+        let head: String = single_line.chars().take(limit.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
 }
 
 fn is_broad_permission(entry: &str) -> bool {

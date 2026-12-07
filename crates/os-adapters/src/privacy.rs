@@ -301,12 +301,43 @@ pub fn parse_macos_tcc_rows(output: &str, source: &str) -> Vec<PrivacyGrant> {
     grants
 }
 
-/// Collect macOS privacy grants without ever prompting for sudo or Full Disk Access.
-pub fn collect_macos_privacy() -> Vec<PrivacyGrant> {
+/// Result of macOS privacy inspection, including whether SIP/TCC blocked
+/// reading `TCC.db` so callers never silently report a false green.
+#[derive(Debug, Clone, Default)]
+pub struct MacOsPrivacyCollection {
+    pub grants: Vec<PrivacyGrant>,
+    pub tcc_restricted: bool,
+}
+
+/// Informational finding emitted when macOS blocks `TCC.db` reads without Full Disk Access.
+pub fn macos_tcc_notice_finding() -> Finding {
+    Finding::new(
+        "PRIV-001",
+        "macOS restricts direct Camera & Screen Recording database inspection",
+        Severity::Info,
+        Domain::OsHygiene,
+    )
+    .with_min_profile(Profile::Family)
+    .with_plain_summary(
+        "macOS protects its privacy permission database (TCC.db) from apps without Full Disk Access, so Sec-Kit cannot automatically list apps granted Camera, Microphone, or Screen Recording access.",
+    )
+    .with_technical_detail(
+        "TCC.db unreadable without Full Disk Access (~/Library/Application Support/com.apple.TCC/TCC.db and /Library/Application Support/com.apple.TCC/TCC.db)",
+    )
+    .with_remediation(
+        "Use Review Privacy Settings / Screen Recording Settings to inspect granted apps directly in System Settings > Privacy & Security, or grant Full Disk Access to sec-kit for automated TCC inventory.",
+    )
+    .with_compliance_tag("privacy-sensor")
+}
+
+/// Collect macOS privacy grants without ever prompting for sudo or Full Disk Access,
+/// reporting honestly when `TCC.db` is OS-protected.
+pub fn collect_macos_privacy_checked() -> MacOsPrivacyCollection {
     const SQLITE3: &str = "/usr/bin/sqlite3";
     const QUERY: &str = "SELECT service, client, auth_value FROM access WHERE auth_value = 2 AND service IN ('kTCCServiceCamera','kTCCServiceMicrophone','kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServiceListenEvent');";
 
     let mut grants = Vec::new();
+    let mut readable_any = false;
     let mut db_paths: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         db_paths.push((
@@ -324,13 +355,22 @@ pub fn collect_macos_privacy() -> Vec<PrivacyGrant> {
         if std::fs::File::open(&db).is_err() {
             continue;
         }
+        readable_any = true;
         let uri = format!("file:{}?mode=ro&immutable=1", db.display());
         let output = command::run(SQLITE3, &["-readonly", &uri, QUERY]);
         if output.success {
             grants.extend(parse_macos_tcc_rows(&output.stdout, source));
         }
     }
-    grants
+    MacOsPrivacyCollection {
+        grants,
+        tcc_restricted: !readable_any,
+    }
+}
+
+/// Collect macOS privacy grants without ever prompting for sudo or Full Disk Access.
+pub fn collect_macos_privacy() -> Vec<PrivacyGrant> {
+    collect_macos_privacy_checked().grants
 }
 
 // ------------------------------------------------------------- Windows parser

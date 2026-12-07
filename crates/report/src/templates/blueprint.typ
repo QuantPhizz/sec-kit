@@ -191,7 +191,7 @@
 ] else [
   #for finding in data.findings [
     #block(
-      breakable: true,
+      breakable: false,
       width: 100%,
       inset: 0.35cm,
       radius: 2pt,

@@ -170,7 +170,22 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
             SignatureState::Unsigned | SignatureState::Invalid
         ) && (is_risky_source(&entry.source) || is_risky_location(&program_lower))
         {
-            unsigned.push(format!("{} ({})", entry.name, entry.source));
+            let kind = describe_unsigned_reason(&entry.program, entry.signature);
+            unsigned.push(format!(
+                "{} (plist: {}, target: {}, reason: {})",
+                entry.name,
+                if entry.source.is_empty() {
+                    "unknown"
+                } else {
+                    entry.source.as_str()
+                },
+                if entry.program.is_empty() {
+                    "unknown"
+                } else {
+                    entry.program.as_str()
+                },
+                kind
+            ));
             unsigned_sources.push(entry.source.clone());
         }
         if is_risky_location(&program_lower) {
@@ -266,61 +281,114 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
     findings
 }
 
-/// Build findings for unattended remote-access tooling.
+/// Classify why a startup target failed `codesign` validation so users can
+/// distinguish helper shell scripts from unsigned Mach-O binaries.
+fn describe_unsigned_reason(program: &str, state: SignatureState) -> &'static str {
+    if state == SignatureState::Invalid {
+        return "invalid signature";
+    }
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".sh")
+        || lower.ends_with(".py")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".zsh")
+        || lower.ends_with(".bash")
+    {
+        return "unsigned script";
+    }
+    if !program.is_empty() {
+        let path = Path::new(program);
+        if !path.exists() {
+            return "target missing";
+        }
+        if let Ok(bytes) = std::fs::read(path)
+            && bytes.starts_with(b"#!")
+        {
+            return "unsigned script";
+        }
+    }
+    "unsigned binary"
+}
+
+/// Build findings for unattended remote-access tooling, grouping all detected
+/// plist/service sources once under each vendor name.
 pub fn remote_access_findings(
     entries: &[PersistenceEntry],
     active_services: &[String],
 ) -> Vec<Finding> {
-    let mut tools: Vec<(String, String)> = Vec::new();
+    let mut by_vendor: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut locations: Vec<String> = Vec::new();
 
     for entry in entries {
         if let Some(tool) = entry
             .remote_access
             .or_else(|| RemoteAccessTool::detect(&format!("{} {}", entry.name, entry.program)))
         {
-            tools.push((tool.as_str().to_owned(), entry.source.clone()));
+            let sources = by_vendor.entry(tool.as_str().to_owned()).or_default();
+            let src = if !entry.source.is_empty() {
+                entry.source.clone()
+            } else {
+                entry.name.clone()
+            };
+            if !sources.contains(&src) {
+                sources.push(src.clone());
+            }
+            if !entry.source.is_empty() && !locations.contains(&entry.source) {
+                locations.push(entry.source.clone());
+            }
         }
     }
     for service in active_services {
         if let Some(tool) = RemoteAccessTool::detect(service) {
-            tools.push((tool.as_str().to_owned(), service.clone()));
+            let sources = by_vendor.entry(tool.as_str().to_owned()).or_default();
+            let label = format!("active service: {service}");
+            if !sources.contains(&label) {
+                sources.push(label);
+            }
+            if !locations.contains(service) {
+                locations.push(service.clone());
+            }
         }
     }
 
-    tools.sort();
-    tools.dedup();
-
-    if tools.is_empty() {
+    if by_vendor.is_empty() {
         return Vec::new();
     }
 
-    // Deduplicate by vendor name: one tool can appear in several sources
-    // (launchd entry + running service + registry Run key).
-    let mut names: Vec<String> = Vec::new();
-    for (tool, _) in &tools {
-        if !names.iter().any(|existing| existing == tool) {
-            names.push(tool.clone());
-        }
+    let summary: Vec<String> = by_vendor
+        .into_iter()
+        .map(|(vendor, sources)| {
+            if sources.is_empty() {
+                vendor
+            } else {
+                format!("{vendor} ({})", truncate_list(&sources, 4))
+            }
+        })
+        .collect();
+
+    let mut finding = Finding::named(
+        "PERSIST-002",
+        "Unattended remote-access tool is installed",
+        Severity::High,
+    )
+    .with_min_profile(Profile::Family)
+    .with_plain_summary(
+        "Software that lets someone else control this computer is installed and starts automatically. If you did not set this up, someone may be able to watch your screen or take control without you noticing.",
+    )
+    .with_technical_detail(format!(
+        "detected remote-access tooling: {}",
+        truncate_list(&summary, 6)
+    ))
+    .with_remediation(
+        "Inspect the listed startup entry/service path and remove the remote-access tool, or require a strong password plus MFA and disable unattended access.",
+    )
+    .with_compliance_tag("SOC2-CC6.6");
+    if let Some(first_loc) = locations.first() {
+        finding = finding.with_location(first_loc.clone());
     }
-    vec![
-        Finding::named(
-            "PERSIST-002",
-            "Unattended remote-access tool is installed",
-            Severity::High,
-        )
-        .with_min_profile(Profile::Family)
-        .with_plain_summary(
-            "Software that lets someone else control this computer is installed and starts automatically. If you did not set this up, someone may be able to watch your screen or take control without you noticing.",
-        )
-        .with_technical_detail(format!(
-            "detected remote-access tooling: {}",
-            truncate_list(&names, 6)
-        ))
-        .with_remediation(
-            "Remove the remote-access tool, or require a strong password plus MFA and disable unattended access.",
-        )
-        .with_compliance_tag("SOC2-CC6.6"),
-    ]
+    vec![finding]
 }
 
 /// Build findings for browser extension posture.
@@ -460,41 +528,59 @@ pub fn is_apple_system_daemon(process: &str, port: u16) -> bool {
     (control_center && airplay_port) || name == "rapportd"
 }
 
-/// Guidance for Apple daemons, keyed to where the setting actually lives.
-fn apple_daemon_guidance(port: u16) -> &'static str {
-    match port {
-        5000 | 7000 => {
-            "This is AirPlay Receiver. If you do not use AirPlay, turn it off in System Settings → General → AirDrop & Handoff → AirPlay Receiver."
-        }
-        _ => {
-            "This is Continuity/Handoff. If you do not use it, turn it off in System Settings → General → AirDrop & Handoff."
-        }
+/// Human-readable label for known Apple daemons (`lsof` truncates `ControlCenter` to `ControlCe`).
+fn apple_daemon_group_label(process: &str, port: u16) -> (&'static str, &'static str) {
+    let name = process.trim().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "controlce" | "controlcenter" | "control center"
+    ) && matches!(port, 5000 | 7000)
+    {
+        ("ControlCenter", "AirPlay Receiver")
+    } else {
+        ("rapportd", "Continuity/Handoff")
     }
 }
 
 /// Canonical `NET-002` producer.
 ///
 /// Emits at most two findings: one informational finding for Apple system
-/// daemons, and one medium/high finding for third-party services. Listeners are
-/// deduplicated by `(process, port)` and never also reported per-port elsewhere.
+/// daemons (grouped cleanly per process), and one medium/high finding for
+/// third-party services.
 pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut system_daemons: Vec<String> = Vec::new();
+    let mut system_groups: std::collections::BTreeMap<(&'static str, &'static str), Vec<u16>> =
+        std::collections::BTreeMap::new();
+    let mut system_count = 0usize;
     let mut third_party: Vec<(u16, String)> = Vec::new();
 
     for port in dedupe_listeners(ports) {
         if !port.all_interfaces() || AI_DEV_PORTS.contains(&port.port) {
             continue;
         }
-        let rendered = render_listener(&port);
         if is_apple_system_daemon(&port.process, port.port) {
-            system_daemons.push(format!("{rendered} — {}", apple_daemon_guidance(port.port)));
+            let key = apple_daemon_group_label(&port.process, port.port);
+            system_groups.entry(key).or_default().push(port.port);
+            system_count += 1;
         } else {
-            third_party.push((port.port, rendered));
+            third_party.push((port.port, render_listener(&port)));
         }
     }
 
-    if !system_daemons.is_empty() {
+    if !system_groups.is_empty() {
+        let grouped: Vec<String> = system_groups
+            .into_iter()
+            .map(|((proc_name, role), mut pnums)| {
+                pnums.sort_unstable();
+                pnums.dedup();
+                let ports_str = pnums
+                    .iter()
+                    .map(|p| format!("*:{p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{proc_name} ({ports_str} — {role})")
+            })
+            .collect();
         findings.push(
             Finding::named(
                 "NET-002",
@@ -506,12 +592,11 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
                 "A service that came with your Mac accepts connections from other devices on your network. This is normal for AirPlay and Continuity, and you can turn it off if you do not use those features.",
             )
             .with_technical_detail(format!(
-                "{} built-in listener(s): {}",
-                system_daemons.len(),
-                truncate_list(&system_daemons, 4)
+                "{system_count} built-in listener(s): {}",
+                grouped.join("; ")
             ))
             .with_remediation(
-                "No action needed unless you want to reduce exposure: turn off AirPlay Receiver in System Settings → General → AirDrop & Handoff.",
+                "No action needed unless you want to reduce exposure: turn off AirPlay Receiver or Handoff in System Settings → General → AirDrop & Handoff.",
             )
             .with_compliance_tag("SOC2-CC6.6"),
         );
@@ -644,7 +729,10 @@ pub fn dns_integrity_findings(
             .with_plain_summary(
                 "Your DNS lookups travel unencrypted, so your internet provider or anyone on the network can see which sites you visit.",
             )
-            .with_technical_detail("system resolver does not advertise DNS-over-HTTPS".to_owned())
+            .with_technical_detail(
+                "checked active OS network services; no system-wide DNS-over-HTTPS profile advertised (browser-level DoH or VPN/NextDNS tunnels may still protect lookups)"
+                    .to_owned(),
+            )
             .with_remediation(
                 "Enable encrypted DNS (DNS-over-HTTPS) in system network settings or your browser.",
             )

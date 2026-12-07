@@ -195,10 +195,17 @@ pub fn audit_host(adapter: &MacOsAdapter) -> AuditRun {
         adapter.encrypted_dns(),
         &host::hosts_overrides_at(std::path::Path::new("/etc/hosts")),
     ));
-    run.findings.extend(crate::privacy::findings_from_grants(
-        &crate::privacy::collect_macos_privacy(),
-    ));
-    run.checks_run += 2;
+    let privacy = crate::privacy::collect_macos_privacy_checked();
+    run.findings
+        .extend(crate::privacy::findings_from_grants(&privacy.grants));
+    if privacy.tcc_restricted {
+        run.checks_skipped += 1;
+        run.findings
+            .push(crate::privacy::macos_tcc_notice_finding());
+    } else {
+        run.checks_run += 1;
+    }
+    run.checks_run += 1;
     run
 }
 
@@ -249,7 +256,8 @@ fn check_sip(run: &mut AuditRun) {
 
 fn check_firewall(run: &mut AuditRun) {
     let global = command::run(SOCKETFILTERFW, &["--getglobalstate"]);
-    if let Some(false) = from_output(run, &global, parse_firewall_global) {
+    let global_enabled = from_output(run, &global, parse_firewall_global);
+    if global_enabled == Some(false) {
         run.findings.push(
             Finding::new(
                 "OS-002",
@@ -258,16 +266,15 @@ fn check_firewall(run: &mut AuditRun) {
                 Domain::EdgeAndTls,
             )
             .with_plain_summary("Inbound connections are not filtered by the application firewall.")
-            .with_technical_detail("socketfilterfw reports the firewall is disabled")
+            .with_technical_detail("socketfilterfw: firewall=disabled")
             .with_remediation("Enable the firewall in System Settings > Network > Firewall.")
             .with_compliance_tag("ingress"),
         );
     }
 
     let stealth = command::run(SOCKETFILTERFW, &["--getstealthmode"]);
-    if let Some(enabled) = from_output(run, &stealth, parse_stealth_mode)
-        && !enabled
-    {
+    let stealth_enabled = from_output(run, &stealth, parse_stealth_mode);
+    if stealth_enabled == Some(false) {
         run.findings.push(
             Finding::new(
                 "OS-002",
@@ -276,6 +283,14 @@ fn check_firewall(run: &mut AuditRun) {
                 Domain::EdgeAndTls,
             )
             .with_plain_summary("The host answers probe traffic instead of silently dropping it.")
+            .with_technical_detail(format!(
+                "socketfilterfw: firewall={}, stealth=disabled",
+                if global_enabled == Some(true) {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ))
             .with_remediation("Enable stealth mode in the firewall options.")
             .with_compliance_tag("ingress"),
         );
@@ -295,6 +310,19 @@ fn check_firewall(run: &mut AuditRun) {
             .with_plain_summary(
                 "Block-all mode is off, so signed Apple services may accept inbound connections.",
             )
+            .with_technical_detail(format!(
+                "socketfilterfw: firewall={}, stealth={}, block-all=disabled",
+                if global_enabled == Some(true) {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                match stealth_enabled {
+                    Some(true) => "enabled",
+                    Some(false) => "disabled",
+                    None => "unknown",
+                }
+            ))
             .with_remediation(
                 "Enable block-all mode unless a specific inbound service is required.",
             )

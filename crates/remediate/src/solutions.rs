@@ -517,11 +517,15 @@ pub fn generate_edge_dns_fixes(report: &ScanReport) -> Vec<FixSnippet> {
 }
 
 /// Generate a drop-in GitHub Actions SARIF security gate workflow (`.github/workflows/sec-kit.yml`).
+///
+/// Installs to `$HOME/.local/bin` (no `sudo` required), verifies `SHA256SUMS.txt`
+/// before extracting, and pins `SEC_KIT_TAG` cleanly so pre-releases or forks work out of the box.
 pub fn generate_github_actions_gate(profile: Profile) -> String {
     let profile_str = match profile {
         Profile::Family => "starter",
         other => other.as_str(),
     };
+    let version = env!("CARGO_PKG_VERSION");
     format!(
         r#"name: Sec-Kit Security Gate
 
@@ -537,6 +541,12 @@ permissions:
   contents: read
   security-events: write
 
+env:
+  # Pin a specific release tag (e.g. v{version} or v{version}-rc.2) so downloads are
+  # reproducible and do not 404 when only pre-releases are published.
+  SEC_KIT_REPO: QuantPhizz/sec-kit
+  SEC_KIT_TAG: v{version}-rc.2
+
 jobs:
   sec-kit-audit:
     name: Sec-Kit ({profile_str})
@@ -544,14 +554,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install sec-kit CLI
+      - name: Install and verify sec-kit CLI
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/QuantPhizz/sec-kit/releases/latest/download/sec-kit-linux-x64-cli.tar.gz \
-            -o /tmp/sec-kit.tar.gz
-          tar -xzf /tmp/sec-kit.tar.gz -C /usr/local/bin
-          chmod +x /usr/local/bin/sec-kit
-          sec-kit --version
+          BIN_DIR="$HOME/.local/bin"
+          TMP_DIR="$(mktemp -d)"
+          mkdir -p "$BIN_DIR"
+          BASE_URL="https://github.com/${{SEC_KIT_REPO}}/releases/download/${{SEC_KIT_TAG}}"
+          curl -fsSL "${{BASE_URL}}/sec-kit-linux-x64-cli.tar.gz" -o "$TMP_DIR/sec-kit-linux-x64-cli.tar.gz"
+          curl -fsSL "${{BASE_URL}}/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+          (cd "$TMP_DIR" && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          tar -xzf "$TMP_DIR/sec-kit-linux-x64-cli.tar.gz" -C "$BIN_DIR"
+          chmod +x "$BIN_DIR/sec-kit"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/sec-kit" --version
+          rm -rf "$TMP_DIR"
 
       - name: Run read-only security & FinOps audit (SARIF)
         id: audit
@@ -650,5 +667,8 @@ mod tests {
         let yml = generate_github_actions_gate(Profile::Agency);
         assert!(yml.contains("--profile agency"));
         assert!(yml.contains("upload-sarif@v3"));
+        assert!(yml.contains("sha256sum -c --ignore-missing SHA256SUMS.txt"));
+        assert!(yml.contains("$HOME/.local/bin"));
+        assert!(!yml.contains("/usr/local/bin"));
     }
 }
