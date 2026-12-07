@@ -250,15 +250,19 @@ fn scan_terraform(relative: &Path, contents: &str, findings: &mut Vec<Finding>) 
         let lower = compact.to_ascii_lowercase();
 
         if lower.contains("\"action\":\"*\"")
-            || lower.contains("actions=[\"*\"]")
             || lower.contains("\"action\":[\"*\"]")
+            || lower.contains("actions=[\"*\"]")
+            || lower.contains("action=[\"*\"]")
+            || lower.contains("action=\"*\"")
         {
             saw_wildcard_action = true;
             wildcard_line = line_no;
         }
         if lower.contains("\"resource\":\"*\"")
-            || lower.contains("resources=[\"*\"]")
             || lower.contains("\"resource\":[\"*\"]")
+            || lower.contains("resources=[\"*\"]")
+            || lower.contains("resource=[\"*\"]")
+            || lower.contains("resource=\"*\"")
         {
             saw_wildcard_resource = true;
         }
@@ -266,18 +270,28 @@ fn scan_terraform(relative: &Path, contents: &str, findings: &mut Vec<Finding>) 
         if (lower.contains("0.0.0.0/0") || lower.contains("::/0"))
             && (lower.contains("cidr_blocks") || lower.contains("ipv6_cidr_blocks"))
         {
-            // Check surrounding context lines for sensitive admin/DB ports.
+            // Check surrounding context lines for sensitive admin/DB ports (whitespace-normalized for aligned HCL).
             let lines: Vec<&str> = contents.lines().collect();
             let start = idx.saturating_sub(6);
             let end = (idx + 6).min(lines.len());
-            let window = lines[start..end].join("\n").to_ascii_lowercase();
-            let sensitive_port = ["22", "3389", "5432", "3306", "6379", "27017", "0"]
-                .iter()
-                .any(|p| {
-                    window.contains(&format!("from_port = {p}"))
-                        || window.contains(&format!("to_port = {p}"))
-                        || window.contains(&format!("from_port={p}"))
-                });
+            let sensitive_port = lines[start..end].iter().any(|ctx| {
+                let norm: String = ctx
+                    .split('#')
+                    .next()
+                    .unwrap_or(ctx)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                ["22", "3389", "5432", "3306", "6379", "27017", "0"]
+                    .iter()
+                    .any(|p| {
+                        norm == format!("from_port={p}")
+                            || norm == format!("to_port={p}")
+                            || norm == format!("from_port={p},")
+                            || norm == format!("to_port={p},")
+                    })
+            });
             if sensitive_port {
                 findings.push(
                     Finding::new(
@@ -369,6 +383,29 @@ data "aws_iam_policy_document" "admin" {
 }
 "#;
         let findings = scan_file(Path::new("infra/main.tf"), tf);
+        assert_eq!(
+            findings.iter().filter(|f| f.rule_id == "INFRA-003").count(),
+            2,
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn flags_multi_space_aligned_hcl_iam_and_ports() {
+        let tf = r#"
+resource "aws_security_group_rule" "aligned_ssh" {
+  from_port   = 22
+  to_port     = 22
+  cidr_blocks = ["0.0.0.0/0"]
+}
+locals {
+  policy = {
+    Action   = ["*"]
+    Resource = ["*"]
+  }
+}
+"#;
+        let findings = scan_file(Path::new("infra/aligned.tf"), tf);
         assert_eq!(
             findings.iter().filter(|f| f.rule_id == "INFRA-003").count(),
             2,
