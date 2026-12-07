@@ -91,7 +91,7 @@ class SecKit < Formula
 
   test do
     assert_match version.to_s, shell_output("#{{bin}}/sec-kit --version")
-    assert_match "FILEVAULT", shell_output("#{{bin}}/sec-kit checks") if OS.mac?
+    assert_match "OS-001", shell_output("#{{bin}}/sec-kit checks")
   end
 end
 '''

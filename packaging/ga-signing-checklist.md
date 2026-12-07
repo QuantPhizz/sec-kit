@@ -12,12 +12,13 @@ Per `.github/workflows/release.yml`, stable `vX.Y.Z` tags enforce `allow_unsigne
 ### macOS (Apple Developer ID + Notarization)
 - [ ] `APPLE_CERTIFICATE` (base64 `.p12` Developer ID Application certificate)
 - [ ] `APPLE_CERTIFICATE_PASSWORD`
+- [ ] `KEYCHAIN_PASSWORD` (ephemeral CI keychain password used by `security create-keychain`)
 - [ ] `APPLE_SIGNING_IDENTITY` (`Developer ID Application: <Org> (<TEAMID>)`)
-- [ ] `APPLE_ID` / `APPLE_PASSWORD` (app-specific password) / `APPLE_TEAM_ID` (or App Store Connect API key equivalents configured in `release.yml`)
+- [ ] `APPLE_ID` / `APPLE_PASSWORD` (app-specific password) / `APPLE_TEAM_ID`
 
 ### Windows (Azure Trusted Signing)
-- [ ] `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (or OIDC federated credential)
-- [ ] `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`
+- [ ] `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
+- [ ] `AZURE_CODE_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`
 
 ### Linux (Keyless Sigstore Cosign)
 - [x] Keyless Sigstore OIDC signing via `id-token: write` is already wired in `.github/workflows/release.yml` (no static private key required).
@@ -32,4 +33,5 @@ Run `scripts/release_checklist.sh` (without `--allow-unsigned` for GA) on zero-t
 1. Confirm `Cargo.toml` workspace version, `apps/desktop-tauri/package.json`, `apps/desktop-tauri/src-tauri/tauri.conf.json`, and `packs/mcpb/manifest.json` match the target version.
 2. Run local gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --no-fail-fast`, `python3 scripts/tauri_hardening_audit.py`, and `npm run build` in `apps/desktop-tauri`.
 3. Push annotated tag `git tag -a vX.Y.Z -m "sec-kit vX.Y.Z" && git push origin main vX.Y.Z`.
-4. Publish generated `packaging/homebrew` tap & `packaging/winget` PR from `sec-kit-package-manifests.tar.gz`.
+4. Verify the Actions Release workflow creates the **draft** release (`draft: true` safety gate in `.github/workflows/release.yml`), download and run `scripts/release_checklist.sh` (without `--allow-unsigned`) against the signed artifacts, then publish: `gh release edit vX.Y.Z --draft=false`.
+5. Publish generated `packaging/homebrew` tap & `packaging/winget` PR from `sec-kit-package-manifests.tar.gz`.
