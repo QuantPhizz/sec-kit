@@ -75,7 +75,20 @@ impl SnapshotTransaction {
     }
 
     /// Capture the pre-image of `target` before mutation and return its backup path.
+    ///
+    /// If `target` was already captured earlier in this same transaction (for example
+    /// when two remediators touch `.env` sequentially), keeps the original pre-image
+    /// bytes and hash so `undo` always restores the true pre-transaction state.
     pub fn capture(&mut self, target: &Path) -> Result<PathBuf> {
+        if let Some(existing) = self
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.target_path == target)
+        {
+            return Ok(self.directory.join(&existing.backup_filename));
+        }
+
         let pre = fs::read(target).with_context(|| format!("cannot read {}", target.display()))?;
         let pre_sha256 = sha256_hex(&pre);
         let posix_mode = file_mode(target);
@@ -112,6 +125,24 @@ impl SnapshotTransaction {
             .context("record_post called without a matching capture")?;
         entry.post_sha256 = post_sha256;
         Ok(())
+    }
+
+    /// Restore every captured target to its pre-transaction bytes and delete
+    /// this uncommitted snapshot directory. Used by `apply_all` on partial failure.
+    pub fn rollback_in_flight(self) {
+        for entry in self.manifest.entries.iter().rev() {
+            let backup_path = self.directory.join(&entry.backup_filename);
+            if let Ok(original) = fs::read(&backup_path) {
+                let _ = atomic_write_owner_only(&entry.target_path, &original);
+                #[cfg(unix)]
+                if let Some(mode) = entry.posix_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&entry.target_path, fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.directory);
     }
 
     /// Persist the manifest inside the snapshot directory.

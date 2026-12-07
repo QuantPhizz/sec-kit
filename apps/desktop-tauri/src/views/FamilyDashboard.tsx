@@ -62,7 +62,7 @@ export const SHIELD_CARDS: ShieldCard[] = [
     id: "startup",
     label: "Startup & ClickFix Check",
     detail: "Nothing unfamiliar launches when you turn the computer on.",
-    ruleIds: ["PERSIST-001", "PERSIST-004"],
+    ruleIds: ["PERSIST-001"],
   },
   {
     id: "extensions",

@@ -151,27 +151,10 @@ impl BrandInput {
             cfg.engagement_id = scrub(self.engagement_id.trim()).text;
         }
         if !self.primary_color.trim().is_empty() {
-            cfg = pdf::BrandConfig::parse_toml(&format!(
-                "agency_name = \"{}\"\nclient_name = \"{}\"\nengagement_id = \"{}\"\nprimary_color = \"{}\"\naccent_color = \"{}\"\n",
-                cfg.agency_name,
-                cfg.client_name,
-                cfg.engagement_id,
-                self.primary_color.trim(),
-                if self.accent_color.trim().is_empty() {
-                    cfg.accent_color.as_str()
-                } else {
-                    self.accent_color.trim()
-                }
-            ));
-        } else if !self.accent_color.trim().is_empty() {
-            cfg = pdf::BrandConfig::parse_toml(&format!(
-                "agency_name = \"{}\"\nclient_name = \"{}\"\nengagement_id = \"{}\"\nprimary_color = \"{}\"\naccent_color = \"{}\"\n",
-                cfg.agency_name,
-                cfg.client_name,
-                cfg.engagement_id,
-                cfg.primary_color,
-                self.accent_color.trim()
-            ));
+            cfg.primary_color = pdf::sanitize_hex_color(&self.primary_color, &cfg.primary_color);
+        }
+        if !self.accent_color.trim().is_empty() {
+            cfg.accent_color = pdf::sanitize_hex_color(&self.accent_color, &cfg.accent_color);
         }
         cfg
     }
@@ -874,7 +857,7 @@ async fn check_latest_release() -> UpdateCheckResult {
         }
     };
 
-    let api_url = "https://api.github.com/repos/QuantPhizz/sec-kit/releases?per_page=1";
+    let api_url = "https://api.github.com/repos/QuantPhizz/sec-kit/releases?per_page=10";
     let resp = match client.get(api_url).send().await {
         Ok(r) if r.status().is_success() => r,
         _ => {
@@ -910,14 +893,17 @@ async fn check_latest_release() -> UpdateCheckResult {
         };
     };
 
-    let Some(latest) = releases.first() else {
+    // Only notify on published stable releases (ignore drafts and `-rc.*` prereleases).
+    let Some(latest) = releases.iter().find(|r| {
+        !r["draft"].as_bool().unwrap_or(false) && !r["prerelease"].as_bool().unwrap_or(false)
+    }) else {
         return UpdateCheckResult {
-            current_version: current,
+            current_version: current.clone(),
             latest_version: None,
             update_available: false,
             has_checksums: false,
             release_url,
-            message: "You are on the latest available release.".to_owned(),
+            message: format!("Up to date on v{current} (no newer stable release published)."),
         };
     };
 
@@ -933,7 +919,7 @@ async fn check_latest_release() -> UpdateCheckResult {
         arr.iter()
             .any(|a| a["name"].as_str() == Some("SHA256SUMS.txt"))
     });
-    let update_available = !tag.is_empty() && tag != current;
+    let update_available = is_newer_semver(tag, &current);
     let message = if update_available {
         format!(
             "Version {tag} is available ({}). Verify SHA256SUMS.txt or run `brew upgrade sec-kit` / `winget upgrade QuantPhizz.SecKit`.",
@@ -961,10 +947,54 @@ async fn check_latest_release() -> UpdateCheckResult {
     }
 }
 
+/// Strict stable `major.minor.patch` comparison (`candidate > current`).
+/// Rejects prerelease tags containing `-` so `-rc.*` never overrides a stable release.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    if candidate.contains('-') {
+        return false;
+    }
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let base = s.trim().trim_start_matches('v').split('-').next()?;
+        let mut parts = base.split('.');
+        let maj = parts.next()?.parse::<u64>().ok()?;
+        let min = parts.next()?.parse::<u64>().ok()?;
+        let pat = parts.next()?.parse::<u64>().ok()?;
+        Some((maj, min, pat))
+    };
+    match (parse(candidate), parse(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sec_kit_core::{Domain, Finding, Severity};
+
+    #[test]
+    fn semver_update_check_ignores_prereleases_and_same_version() {
+        assert!(!is_newer_semver("0.3.0-rc.1", "0.3.0"));
+        assert!(!is_newer_semver("0.3.0", "0.3.0"));
+        assert!(!is_newer_semver("0.2.9", "0.3.0"));
+        assert!(is_newer_semver("0.3.1", "0.3.0"));
+        assert!(is_newer_semver("1.0.0", "0.3.0"));
+    }
+
+    #[test]
+    fn brand_input_preserves_hex_colors_and_special_characters() {
+        let cfg = BrandInput {
+            agency_name: "Acme \"Red\" #1 Security".to_owned(),
+            client_name: "Northwind".to_owned(),
+            engagement_id: "ENG-2026-01".to_owned(),
+            primary_color: "#1e293b".to_owned(),
+            accent_color: "#dc2626".to_owned(),
+        }
+        .into_brand_config();
+        assert_eq!(cfg.agency_name, "Acme \"Red\" #1 Security");
+        assert_eq!(cfg.primary_color, "#1E293B");
+        assert_eq!(cfg.accent_color, "#DC2626");
+    }
 
     fn temp_workspace(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(

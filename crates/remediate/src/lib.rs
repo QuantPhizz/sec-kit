@@ -706,13 +706,13 @@ pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remedia
     list
 }
 
-/// Plan every applicable action for a finding set.
+/// Plan every applicable action for a finding set, deduplicated by `(action_id, target_path)`.
 pub fn plan_all(
     remediators: &[Box<dyn Remediator + '_>],
     findings: &[Finding],
     profile: Profile,
 ) -> Result<Vec<PlannedAction>> {
-    let mut actions = Vec::new();
+    let mut actions: Vec<PlannedAction> = Vec::new();
     for finding in findings {
         if !profile.includes(finding.min_profile) {
             continue;
@@ -730,7 +730,12 @@ pub fn plan_all(
                 {
                     continue;
                 }
-                if !action.is_noop() {
+                if !action.is_noop()
+                    && !actions.iter().any(|existing| {
+                        existing.action_id == action.action_id
+                            && existing.target_path == action.target_path
+                    })
+                {
                     actions.push(action);
                 }
             }
@@ -739,7 +744,10 @@ pub fn plan_all(
     Ok(actions)
 }
 
-/// Apply planned actions inside one snapshot transaction.
+/// Apply planned actions atomically inside one snapshot transaction.
+///
+/// If any action fails mid-transaction, every file already written in this
+/// transaction is rolled back to its original pre-image bytes before returning.
 pub fn apply_all(
     remediators: &[Box<dyn Remediator + '_>],
     actions: &[PlannedAction],
@@ -753,11 +761,17 @@ pub fn apply_all(
         .collect();
     let mut tx = SnapshotTransaction::begin(action_ids)?;
     for action in actions {
-        let remediator = remediators
+        let Some(remediator) = remediators
             .iter()
             .find(|candidate| candidate.id() == action.action_id)
-            .with_context(|| format!("no remediator for action {}", action.action_id))?;
-        remediator.apply(action, &mut tx)?;
+        else {
+            tx.rollback_in_flight();
+            bail!("no remediator for action {}", action.action_id);
+        };
+        if let Err(err) = remediator.apply(action, &mut tx) {
+            tx.rollback_in_flight();
+            return Err(err);
+        }
     }
     tx.commit()
 }
@@ -966,5 +980,105 @@ mod tests {
             .collect();
         assert_eq!(map["OPENAI_API_KEY"], "sk-proj-testvalue1234567890");
         assert_eq!(map["APP_ENV"], "development");
+    }
+
+    #[test]
+    fn plan_all_deduplicates_identical_action_and_target() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "sec-kit-dedup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let env_path = sandbox.join(".env");
+        std::fs::write(&env_path, "OLLAMA_HOST=0.0.0.0:11434\n").unwrap();
+
+        let remediators: Vec<Box<dyn Remediator>> = vec![Box::new(
+            solutions::LocalAiBindLockRemediator::new(&env_path),
+        )];
+        let f1 = finding("NET-002", true);
+        let f2 = finding("NET-002", true);
+        let actions = plan_all(&remediators, &[f1, f2], Profile::Starter).unwrap();
+        assert_eq!(actions.len(), 1);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn multi_action_same_file_snapshot_undoes_cleanly_and_rolls_back_on_partial_failure() {
+        struct FailingKeyStore;
+        impl KeyStore for FailingKeyStore {
+            fn set(&self, _service: &str, _account: &str, _secret: &str) -> Result<()> {
+                bail!("simulated keychain failure")
+            }
+            fn get(&self, _service: &str, _account: &str) -> Result<Zeroizing<String>> {
+                bail!("simulated keychain failure")
+            }
+        }
+
+        let sandbox = std::env::temp_dir().join(format!(
+            "sec-kit-atomic-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let env_path = sandbox.join(".env");
+        let original = "OLLAMA_HOST=0.0.0.0:11434\nOPENAI_API_KEY=sk-proj-testvalue1234567890\n";
+        std::fs::write(&env_path, original).unwrap();
+
+        // 1. Partial failure (action 1 writes .env, action 2 fails): .env MUST be rolled back.
+        let failing_store = FailingKeyStore;
+        let failing_remediators: Vec<Box<dyn Remediator + '_>> = vec![
+            Box::new(solutions::LocalAiBindLockRemediator::new(&env_path)),
+            Box::new(KeychainMigrator::new(&env_path, &failing_store, "demo")),
+        ];
+        let f_net = finding("NET-002", true);
+        let f_sec = finding("SECRET-001", true);
+        let planned = plan_all(
+            &failing_remediators,
+            &[f_net.clone(), f_sec.clone()],
+            Profile::Starter,
+        )
+        .unwrap();
+        assert_eq!(planned.len(), 2);
+        assert!(apply_all(&failing_remediators, &planned).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&env_path).unwrap(),
+            original,
+            "partial failure must roll back earlier writes atomically"
+        );
+
+        // 2. Both succeed in one transaction -> single snapshot entry -> undo restores original byte-for-byte.
+        let ok_store = MemoryKeyStore::default();
+        let ok_remediators: Vec<Box<dyn Remediator + '_>> = vec![
+            Box::new(solutions::LocalAiBindLockRemediator::new(&env_path)),
+            Box::new(KeychainMigrator::new(&env_path, &ok_store, "demo")),
+        ];
+        let snap_root = sandbox.join("snaps");
+        let mut tx = SnapshotTransaction::begin_at(&snap_root, vec!["both".to_owned()]).unwrap();
+        for action in &planned {
+            let rem = ok_remediators
+                .iter()
+                .find(|r| r.id() == action.action_id)
+                .unwrap();
+            rem.apply(action, &mut tx).unwrap();
+        }
+        assert_eq!(
+            tx.entries().len(),
+            1,
+            "same file must have one snapshot entry"
+        );
+        let snap_id = tx.snapshot_id().to_owned();
+        tx.commit().unwrap();
+
+        let mutated = std::fs::read_to_string(&env_path).unwrap();
+        assert!(mutated.contains("127.0.0.1:11434"));
+        assert!(mutated.contains("sec-kit://keychain/OPENAI_API_KEY"));
+
+        snapshot::undo_at(&snap_root, &snap_id, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&env_path).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

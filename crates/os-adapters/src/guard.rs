@@ -149,10 +149,18 @@ pub fn status_at(home: &Path) -> GuardStatus {
     }
 }
 
-/// Enable the opt-in weekly local guard.
+/// Enable the opt-in weekly local guard (and register with launchd on macOS).
 pub fn enable_weekly() -> Result<GuardStatus> {
     let home = home_dir().context("cannot determine home directory")?;
-    enable_weekly_at(&home, &default_binary_path())
+    let status = enable_weekly_at(&home, &default_binary_path())?;
+    #[cfg(target_os = "macos")]
+    {
+        let plist = home.join(format!("Library/LaunchAgents/{MACOS_LABEL}.plist"));
+        let plist_str = plist.display().to_string();
+        let _ = crate::command::run("/bin/launchctl", &["unload", "-w", &plist_str]);
+        let _ = crate::command::run("/bin/launchctl", &["load", "-w", &plist_str]);
+    }
+    Ok(status)
 }
 
 pub fn enable_weekly_at(home: &Path, binary_path: &str) -> Result<GuardStatus> {
@@ -211,9 +219,17 @@ pub fn enable_weekly_at(home: &Path, binary_path: &str) -> Result<GuardStatus> {
     Ok(status_at(home))
 }
 
-/// Disable and clean up the local weekly guard.
+/// Disable and clean up the local weekly guard (unloading from launchd on macOS).
 pub fn disable() -> Result<GuardStatus> {
     let home = home_dir().context("cannot determine home directory")?;
+    #[cfg(target_os = "macos")]
+    {
+        let plist = home.join(format!("Library/LaunchAgents/{MACOS_LABEL}.plist"));
+        if plist.is_file() {
+            let plist_str = plist.display().to_string();
+            let _ = crate::command::run("/bin/launchctl", &["unload", "-w", &plist_str]);
+        }
+    }
     disable_at(&home)
 }
 

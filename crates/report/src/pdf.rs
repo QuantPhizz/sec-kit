@@ -46,7 +46,7 @@ impl BrandConfig {
     pub fn parse_toml(text: &str) -> Self {
         let mut config = Self::default();
         for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
+            let line = strip_toml_comment(line).trim();
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
@@ -56,18 +56,43 @@ impl BrandConfig {
                 "client_name" => config.client_name = value,
                 "engagement_id" => config.engagement_id = value,
                 "primary_color" => {
-                    config.primary_color =
-                        validate_color(&value).unwrap_or_else(|()| "#0F172A".to_owned())
+                    config.primary_color = sanitize_hex_color(&value, "#0F172A");
                 }
                 "accent_color" => {
-                    config.accent_color =
-                        validate_color(&value).unwrap_or_else(|()| "#2563EB".to_owned())
+                    config.accent_color = sanitize_hex_color(&value, "#2563EB");
                 }
                 _ => {}
             }
         }
         config
     }
+}
+
+/// Strip `#` comments only outside single- or double-quoted values so hex colors
+/// such as `accent_color = "#DC2626" # brand red` survive intact.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Validate a 6-digit `#RRGGBB` hex color, returning `fallback` when invalid.
+pub fn sanitize_hex_color(value: &str, fallback: &str) -> String {
+    validate_color(value.trim()).unwrap_or_else(|()| fallback.to_owned())
 }
 
 fn validate_color(value: &str) -> std::result::Result<String, ()> {
@@ -694,5 +719,21 @@ mod tests {
         let b = render_proof_pdf(&before, &after, &brand).unwrap();
         assert!(a.starts_with(b"%PDF-"));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn brand_toml_preserves_quoted_hex_colors_and_strips_trailing_comments() {
+        let toml = r##"
+# Header comment
+agency_name = "Red Team #1" # inline comment
+client_name = "Northwind"
+engagement_id = "ENG-2026-042"
+primary_color = "#1e293b" # slate
+accent_color = "#dc2626" # crimson
+"##;
+        let cfg = BrandConfig::parse_toml(toml);
+        assert_eq!(cfg.agency_name, "Red Team #1");
+        assert_eq!(cfg.primary_color, "#1E293B");
+        assert_eq!(cfg.accent_color, "#DC2626");
     }
 }

@@ -157,7 +157,9 @@ const STAGING_MARKERS: &[&str] = &[
 pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut unsigned: Vec<String> = Vec::new();
+    let mut unsigned_sources: Vec<String> = Vec::new();
     let mut staged: Vec<String> = Vec::new();
+    let mut staged_sources: Vec<String> = Vec::new();
     let mut argv_secrets: Vec<String> = Vec::new();
 
     for entry in entries {
@@ -169,59 +171,73 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
         ) && (is_risky_source(&entry.source) || is_risky_location(&program_lower))
         {
             unsigned.push(format!("{} ({})", entry.name, entry.source));
+            unsigned_sources.push(entry.source.clone());
         }
         if is_risky_location(&program_lower) {
             staged.push(format!("{} → {}", entry.name, entry.program));
+            staged_sources.push(entry.source.clone());
         }
         if secret_flag(&entry.arguments) {
             argv_secrets.push(entry.name.clone());
         }
     }
 
+    let pick_source = |sources: &[String]| -> Option<String> {
+        sources
+            .iter()
+            .find(|s| s.contains("Library/LaunchAgents/") && s.ends_with(".plist"))
+            .or_else(|| sources.first())
+            .cloned()
+    };
+
     if !unsigned.is_empty() {
-        findings.push(
-            Finding::named(
-                "PERSIST-001",
-                "Unsigned or invalidly signed startup item",
-                Severity::High,
-            )
-            .with_min_profile(Profile::Family)
-            .with_plain_summary(
-                "Something starts automatically when this computer boots, but its publisher could not be verified. This is how adware and infostealers survive a reboot.",
-            )
-            .with_technical_detail(format!(
-                "{} startup item(s) failed signature validation: {}",
-                unsigned.len(),
-                truncate_list(&unsigned, 6)
-            ))
-            .with_remediation(
-                "Remove the startup item unless you recognise the publisher, then re-run the audit.",
-            )
-            .with_compliance_tag("SOC2-CC6.8"),
-        );
+        let mut finding = Finding::named(
+            "PERSIST-001",
+            "Unsigned or invalidly signed startup item",
+            Severity::High,
+        )
+        .with_min_profile(Profile::Family)
+        .with_plain_summary(
+            "Something starts automatically when this computer boots, but its publisher could not be verified. This is how adware and infostealers survive a reboot.",
+        )
+        .with_technical_detail(format!(
+            "{} startup item(s) failed signature validation: {}",
+            unsigned.len(),
+            truncate_list(&unsigned, 6)
+        ))
+        .with_remediation(
+            "Remove the startup item unless you recognise the publisher, then re-run the audit.",
+        )
+        .with_compliance_tag("SOC2-CC6.8");
+        if let Some(loc) = pick_source(&unsigned_sources) {
+            finding = finding.with_location(loc);
+        }
+        findings.push(finding);
     }
 
     if !staged.is_empty() {
-        findings.push(
-            Finding::named(
-                "PERSIST-001",
-                "Startup item launches from a temporary or cache directory",
-                Severity::High,
-            )
-            .with_min_profile(Profile::Family)
-            .with_plain_summary(
-                "A program that starts automatically lives in a temporary folder. Legitimate software installs to a stable location; malware often runs from temp directories because they are easy to write to.",
-            )
-            .with_technical_detail(format!(
-                "{} startup item(s) staged in writable locations: {}",
-                staged.len(),
-                truncate_list(&staged, 6)
-            ))
-            .with_remediation(
-                "Delete the startup entry and the staged binary, then scan for additional persistence.",
-            )
-            .with_compliance_tag("SOC2-CC6.8"),
-        );
+        let mut finding = Finding::named(
+            "PERSIST-001",
+            "Startup item launches from a temporary or cache directory",
+            Severity::High,
+        )
+        .with_min_profile(Profile::Family)
+        .with_plain_summary(
+            "A program that starts automatically lives in a temporary folder. Legitimate software installs to a stable location; malware often runs from temp directories because they are easy to write to.",
+        )
+        .with_technical_detail(format!(
+            "{} startup item(s) staged in writable locations: {}",
+            staged.len(),
+            truncate_list(&staged, 6)
+        ))
+        .with_remediation(
+            "Delete the startup entry and the staged binary, then scan for additional persistence.",
+        )
+        .with_compliance_tag("SOC2-CC6.8");
+        if let Some(loc) = pick_source(&staged_sources) {
+            finding = finding.with_location(loc);
+        }
+        findings.push(finding);
     }
 
     if !argv_secrets.is_empty() {

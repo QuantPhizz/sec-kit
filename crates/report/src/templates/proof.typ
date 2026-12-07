@@ -162,7 +162,7 @@
   )
 ]
 
-#v(1fr)
+#v(0.5cm)
 #block(fill: rgb("#F1F5F9"), inset: 0.45cm, radius: 3pt, width: 100%)[
   #text(size: 8pt, fill: muted)[
     Generated offline by the deterministic sec-kit audit engine. All evidence paths,

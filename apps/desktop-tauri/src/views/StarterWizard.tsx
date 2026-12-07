@@ -38,9 +38,14 @@ const MCP_RULES = [
   "MCP-009",
 ];
 const SECRET_RULES = ["SECRET-001", "SECRET-002"];
+const STARTER_EXTRA_RULES = ["NET-001", "NET-002", "PERSIST-001"];
 
 function isAiRule(ruleId: string): boolean {
-  return MCP_RULES.includes(ruleId) || SECRET_RULES.includes(ruleId);
+  return (
+    MCP_RULES.includes(ruleId) ||
+    SECRET_RULES.includes(ruleId) ||
+    STARTER_EXTRA_RULES.includes(ruleId)
+  );
 }
 
 export default function StarterWizard({
@@ -80,7 +85,7 @@ export default function StarterWizard({
     try {
       const planned = await previewRemediation({
         profile: "starter",
-        findingIds: aiFindings.map((finding) => finding.rule_id),
+        findingIds: [],
         ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
       setActions(planned);

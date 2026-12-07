@@ -187,7 +187,7 @@ impl Remediator for McpRootHardener {
     }
 
     fn can_handle(&self, finding: &Finding) -> bool {
-        finding.rule_id == "MCP-003"
+        finding.rule_id == "MCP-004"
     }
 
     fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
