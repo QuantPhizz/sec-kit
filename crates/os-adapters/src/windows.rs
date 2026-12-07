@@ -162,6 +162,10 @@ impl OsAdapter for WindowsAdapter {
         parse_reg_dword(&output.combined(), "EnableAutoDoh").map(|value| value == 2)
     }
 
+    fn list_browser_extensions(&self) -> Vec<(String, String, String, Vec<String>)> {
+        crate::extensions::discover_extensions_for_current_os()
+    }
+
     fn audit(&self, _profile: Profile) -> AuditRun {
         audit_host(self)
     }
@@ -253,6 +257,11 @@ pub fn audit_host(adapter: &WindowsAdapter) -> AuditRun {
             r"C:\Windows\System32\drivers\etc\hosts",
         )),
     ));
+    run.findings
+        .extend(crate::extensions::native_messaging_findings(
+            &crate::extensions::discover_native_messaging_for_current_os(),
+            true,
+        ));
     run.findings.extend(crate::privacy::findings_from_grants(
         &crate::privacy::collect_windows_privacy(),
     ));

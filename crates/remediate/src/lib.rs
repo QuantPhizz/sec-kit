@@ -703,6 +703,15 @@ pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remedia
             mcp_cfg, workspace,
         )));
     }
+    for ai_cfg in solutions::discover_ai_config_files(home, Some(workspace)) {
+        list.push(Box::new(solutions::McpRunnerConsentHardener::new(
+            ai_cfg.clone(),
+        )));
+        list.push(Box::new(solutions::McpHookHardener::new(ai_cfg.clone())));
+        list.push(Box::new(solutions::McpPermissionGuardRemediator::new(
+            ai_cfg,
+        )));
+    }
     list
 }
 

@@ -78,6 +78,8 @@ export default function SolutionsPanel({
   const [insights, setInsights] = useState<PostureInsights | null>(null);
   const [activeSnippetId, setActiveSnippetId] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const [driftView, setDriftView] = useState<"split" | "new" | "resolved">("split");
+  const [showDriftDiff, setShowDriftDiff] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -231,6 +233,18 @@ export default function SolutionsPanel({
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2">
+          {insights?.drift !== null &&
+            insights?.drift !== undefined &&
+            ((insights.drift.new_findings?.length ?? 0) > 0 ||
+              (insights.drift.resolved_findings?.length ?? 0) > 0) && (
+              <button
+                type="button"
+                className="btn-quiet text-xs"
+                onClick={() => setShowDriftDiff((prev) => !prev)}
+              >
+                {showDriftDiff ? "Hide Drift Diff" : "Inspect Side-by-Side Drift Diff"}
+              </button>
+            )}
           <button
             type="button"
             className="btn-quiet text-xs"
@@ -250,6 +264,117 @@ export default function SolutionsPanel({
             </button>
           )}
         </div>
+
+        {showDriftDiff && insights?.drift !== null && insights?.drift !== undefined && (
+          <div className="mt-4 rounded-xl border border-shield-line bg-shield-bg p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-shield-text">
+                Baseline → Current Drift Diff
+                {insights.drift.baseline_at ? (
+                  <span className="ml-2 font-normal text-shield-muted">
+                    (vs. {insights.drift.baseline_at})
+                  </span>
+                ) : null}
+              </p>
+              <div className="flex gap-1">
+                {(["split", "new", "resolved"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setDriftView(tab)}
+                    className={
+                      driftView === tab
+                        ? "rounded-md bg-shield-accent px-2.5 py-1 text-xs font-semibold text-white"
+                        : "rounded-md border border-shield-line px-2.5 py-1 text-xs text-shield-muted hover:text-shield-text"
+                    }
+                  >
+                    {tab === "split"
+                      ? "Side-by-Side"
+                      : tab === "new"
+                        ? `New (${insights.drift?.new_count ?? 0})`
+                        : `Resolved (${insights.drift?.resolved_count ?? 0})`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div
+              className={
+                driftView === "split" ? "mt-3 grid gap-3 md:grid-cols-2" : "mt-3 grid gap-3"
+              }
+            >
+              {(driftView === "split" || driftView === "new") && (
+                <div className="rounded-lg border border-red-900/50 bg-red-950/20 p-2.5">
+                  <p className="text-xs font-semibold text-red-200">
+                    New Regressions ({insights.drift.new_count})
+                  </p>
+                  {(insights.drift.new_findings?.length ?? 0) === 0 ? (
+                    <p className="mt-1.5 text-xs text-shield-muted">
+                      No new regressions since the previous scan.
+                    </p>
+                  ) : (
+                    <ul className="mt-2 space-y-1.5">
+                      {(insights.drift.new_findings ?? []).map((f, idx) => (
+                        <li
+                          key={`${f.rule_id}-${f.location ?? idx}`}
+                          className="rounded border border-red-900/40 bg-shield-bg/70 px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold text-red-200">
+                              + {f.rule_id}
+                            </span>
+                            <span className="uppercase text-shield-muted">{f.severity}</span>
+                          </div>
+                          <p className="mt-0.5 text-shield-text">{f.title}</p>
+                          {f.location && (
+                            <p className="mt-0.5 font-mono text-shield-muted">
+                              {shortenPath(f.location, 48)}
+                            </p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {(driftView === "split" || driftView === "resolved") && (
+                <div className="rounded-lg border border-green-900/50 bg-green-950/20 p-2.5">
+                  <p className="text-xs font-semibold text-green-200">
+                    Resolved Since Baseline ({insights.drift.resolved_count})
+                  </p>
+                  {(insights.drift.resolved_findings?.length ?? 0) === 0 ? (
+                    <p className="mt-1.5 text-xs text-shield-muted">
+                      No baseline findings closed yet.
+                    </p>
+                  ) : (
+                    <ul className="mt-2 space-y-1.5">
+                      {(insights.drift.resolved_findings ?? []).map((f, idx) => (
+                        <li
+                          key={`${f.rule_id}-${f.location ?? idx}`}
+                          className="rounded border border-green-900/40 bg-shield-bg/70 px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold text-green-200">
+                              − {f.rule_id}
+                            </span>
+                            <span className="uppercase text-shield-muted">{f.severity}</span>
+                          </div>
+                          <p className="mt-0.5 text-shield-text">{f.title}</p>
+                          {f.location && (
+                            <p className="mt-0.5 font-mono text-shield-muted">
+                              {shortenPath(f.location, 48)}
+                            </p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {notice !== null && (
           <p className="mt-3 rounded-lg border border-shield-good bg-green-950/30 p-2.5 text-xs text-green-200">

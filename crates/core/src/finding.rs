@@ -121,13 +121,13 @@ impl Domain {
     pub fn from_rule_id(rule_id: &str) -> Option<Self> {
         let prefix = rule_id.split('-').next()?;
         Some(match prefix {
-            "OS" | "NET" => Domain::OsHygiene,
-            "PERSIST" => Domain::Persistence,
+            "OS" | "NET" | "PRIV" | "POLICY" => Domain::OsHygiene,
+            "PERSIST" | "EXT" => Domain::Persistence,
             "SECRET" => Domain::SecretsAtRest,
             "PQ" => Domain::CryptoAndPq,
             "EDGE" | "DNS" => Domain::EdgeAndTls,
             "MCP" | "AI" => Domain::AiAndMcp,
-            "CODE" => Domain::CodeSecurity,
+            "CODE" | "SUPPLY" => Domain::CodeSecurity,
             "FINOPS" => Domain::FinOpsEfficiency,
             _ => return None,
         })

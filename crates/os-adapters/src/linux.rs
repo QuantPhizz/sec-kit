@@ -157,6 +157,10 @@ impl OsAdapter for LinuxAdapter {
         Some(combined.contains("dns_over_tls=true") || combined.contains("dns="))
     }
 
+    fn list_browser_extensions(&self) -> Vec<(String, String, String, Vec<String>)> {
+        crate::extensions::discover_extensions_for_current_os()
+    }
+
     fn audit(&self, _profile: Profile) -> AuditRun {
         audit_host(self)
     }
@@ -223,6 +227,11 @@ pub fn audit_host(adapter: &LinuxAdapter) -> AuditRun {
         adapter.encrypted_dns(),
         &host::hosts_overrides_at(std::path::Path::new("/etc/hosts")),
     ));
+    run.findings
+        .extend(crate::extensions::native_messaging_findings(
+            &crate::extensions::discover_native_messaging_for_current_os(),
+            true,
+        ));
     run.findings.extend(crate::privacy::findings_from_grants(
         &crate::privacy::collect_linux_privacy(),
     ));

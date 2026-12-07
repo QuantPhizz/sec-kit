@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use sec_kit_core::{AuditRun, Profile, ScanConfig, ScanReport, Severity};
+use sec_kit_core::{
+    AuditRun, POLICY_FILENAME, PolicyConfig, Profile, ScanConfig, ScanReport, Severity, Waiver,
+};
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_remediate::{apply_all, default_remediators, plan_all, snapshot};
@@ -44,6 +46,8 @@ enum Command {
     },
     /// Emit a drop-in GitHub Actions SARIF PR security gate workflow.
     CiGate(CiGateArgs),
+    /// Add an audited, expiring risk waiver to `.sec-kit.toml`.
+    Waive(WaiveArgs),
     /// Render a saved scan report as JSON, SARIF, or PDF.
     Report(ReportArgs),
     /// List the read-only checks this build can run.
@@ -72,6 +76,9 @@ struct ScanArgs {
     /// Compare against a previous JSON report and report drift.
     #[arg(long)]
     baseline: Option<PathBuf>,
+    /// Explicit `.sec-kit.toml` policy file (auto-discovered in `--path` roots by default).
+    #[arg(long)]
+    policy: Option<PathBuf>,
     /// Output format.
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
@@ -174,6 +181,28 @@ struct CiGateArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Debug, clap::Args)]
+struct WaiveArgs {
+    /// Rule ID to waive (e.g., `NET-002`, `PERSIST-002`, `CODE-002`).
+    #[arg(long)]
+    rule: String,
+    /// Optional wildcard glob matched against location, title, or detail.
+    #[arg(long)]
+    location: Option<String>,
+    /// Audited justification shown in JSON, SARIF suppressions, and PDF reports.
+    #[arg(long)]
+    reason: String,
+    /// Responsible owner or team handle.
+    #[arg(long)]
+    owner: String,
+    /// Expiry date (`YYYY-MM-DD`); expired waivers automatically re-activate + emit `POLICY-001`.
+    #[arg(long)]
+    expires: String,
+    /// Repository directory containing `.sec-kit.toml` (defaults to current directory).
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
@@ -230,6 +259,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Run(_) => unreachable!("handled in main"),
         Command::Guard { action } => guard_cmd(action),
         Command::CiGate(args) => ci_gate_cmd(args),
+        Command::Waive(args) => waive_cmd(args),
         Command::Report(args) => report(args),
         Command::Checks => {
             print_checks();
@@ -316,6 +346,24 @@ async fn scan(args: ScanArgs) -> Result<bool> {
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+
+    // Apply explicit `--policy` or auto-discovered `<repo>/.sec-kit.toml` waivers.
+    if let Some(policy_path) = &args.policy {
+        let policy =
+            PolicyConfig::load_from_file(policy_path).map_err(|error| anyhow::anyhow!(error))?;
+        policy.apply_today(&mut report);
+    } else {
+        for path in &config.target_paths {
+            match PolicyConfig::discover(path) {
+                Ok(Some(policy)) => {
+                    policy.apply_today(&mut report);
+                }
+                Ok(None) => {}
+                Err(error) => report.push_error(error),
+            }
+        }
+    }
+
     report.sort();
     let report = report.sanitized();
 
@@ -606,6 +654,23 @@ fn render_text(report: &ScanReport) -> String {
         }
     }
 
+    if !report.waived.is_empty() {
+        out.push_str(&format!(
+            "\n{} waived (active unexpired .sec-kit.toml waivers):\n",
+            report.waived.len()
+        ));
+        for waived in &report.waived {
+            out.push_str(&format!(
+                "  [WAIVED] {} — {} (owner: {}, expires: {}): {}\n",
+                waived.finding.rule_id,
+                waived.finding.title,
+                waived.owner,
+                waived.expires_on,
+                waived.reason
+            ));
+        }
+    }
+
     if !report.errors.is_empty() {
         out.push_str(&format!("\n{} error(s):\n", report.errors.len()));
         for error in &report.errors {
@@ -633,8 +698,12 @@ fn print_checks() {
         "PERSIST-  persistence         PERSIST-001 unsigned/temp startup, PERSIST-002 remote-access tool,"
     );
     println!(
-        "                             PERSIST-003 browser extension, PERSIST-004 hosts override"
+        "                             PERSIST-003 Chromium/Firefox extension, PERSIST-004 hosts override"
     );
+    println!(
+        "EXT-      browser bridge      EXT-002 risky native messaging host (temp/missing binary or wildcard origin)"
+    );
+    println!("POLICY-   risk waivers        POLICY-001 expired .sec-kit.toml waiver");
     println!(
         "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener" // sec-kit:ignore
     );
@@ -653,9 +722,15 @@ fn print_checks() {
     );
     println!("MCP-      AI & MCP safety     MCP-001..009");
     println!("CODE-     static code         CODE-001..010");
+    println!(
+        "SUPPLY-   supply chain        SUPPLY-001 risky npm install hooks, SUPPLY-002 plaintext/unpinned deps"
+    );
     println!("FINOPS-   cost leaks          FINOPS-001..004 (agency profile)");
     println!();
     println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot> | snapshots");
+    println!(
+        "Policy waivers (Spec 07): sec-kit waive --rule <ID> --reason <TEXT> --owner <NAME> --expires YYYY-MM-DD"
+    );
     println!("Keychain runtime (Spec 06): sec-kit run [--env-file .env] -- <command> [args...]");
 }
 
@@ -751,5 +826,35 @@ fn ci_gate_cmd(args: CiGateArgs) -> Result<bool> {
     let profile = parse_profile(&args.profile)?;
     let workflow = sec_kit_remediate::solutions::generate_github_actions_gate(profile);
     emit(&workflow, args.out.as_deref(), false)?;
+    Ok(false)
+}
+
+fn waive_cmd(args: WaiveArgs) -> Result<bool> {
+    if !args.path.is_dir() {
+        bail!("--path is not a directory: {}", args.path.display());
+    }
+    let waiver = Waiver {
+        rule_id: args.rule,
+        location_glob: args.location,
+        reason: args.reason,
+        owner: args.owner,
+        expires_on: args.expires,
+    };
+    let policy_path = args.path.join(POLICY_FILENAME);
+    let existing = if policy_path.is_file() {
+        std::fs::read_to_string(&policy_path)
+            .with_context(|| format!("cannot read {}", policy_path.display()))?
+    } else {
+        "# sec-kit audited risk acceptances (auto-expire on expires_on)\n".to_owned()
+    };
+    let updated =
+        PolicyConfig::append_waiver_toml(&existing, &waiver).map_err(|e| anyhow::anyhow!(e))?;
+    snapshot::atomic_write_owner_only(&policy_path, updated.as_bytes())?;
+    println!(
+        "Recorded waiver for {} (expires {}) in {}",
+        waiver.rule_id,
+        waiver.expires_on,
+        policy_path.display()
+    );
     Ok(false)
 }

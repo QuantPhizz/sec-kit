@@ -7,6 +7,7 @@ use sec_kit_core::{AuditRun, Finding, Profile};
 use crate::config;
 use crate::finops;
 use crate::rules;
+use crate::supply_chain;
 
 /// Limits that keep a repository audit bounded on large trees.
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +139,18 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
                 );
             }
             continue;
+        }
+
+        if profile.includes(Profile::Pro) && supply_chain::is_supply_chain_file(relative) {
+            run.checks_run += 1;
+            for finding in supply_chain::scan_file(relative, &contents) {
+                push_capped(
+                    &mut run,
+                    finding,
+                    options.max_findings_per_rule,
+                    &mut per_rule,
+                );
+            }
         }
 
         if !is_scannable(relative) {

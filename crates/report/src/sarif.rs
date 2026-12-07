@@ -16,7 +16,11 @@ pub fn to_sarif(report: &ScanReport) -> Value {
 
     let mut rules: Vec<Value> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
-    for finding in &report.findings {
+    for finding in report
+        .findings
+        .iter()
+        .chain(report.waived.iter().map(|w| &w.finding))
+    {
         if seen.contains(&finding.rule_id.as_str()) {
             continue;
         }
@@ -36,45 +40,55 @@ pub fn to_sarif(report: &ScanReport) -> Value {
         }));
     }
 
-    let results: Vec<Value> = report
-        .findings
-        .iter()
-        .map(|finding| {
-            let (uri, line) = split_location(finding.location.as_deref(), &report.target);
-            let mut result = json!({
-                "ruleId": finding.rule_id,
-                "level": finding.severity.sarif_level(),
-                "message": {
-                    "text": if finding.plain_summary.is_empty() {
-                        finding.title.clone()
-                    } else {
-                        format!("{} — {}", finding.title, finding.plain_summary)
-                    }
-                },
-                "partialFingerprints": {
-                    "primaryLocationLineHash": fingerprint(finding)
-                },
-                "properties": {
-                    "severity": finding.severity.as_str(),
-                    "domain": finding.domain.as_str(),
-                    "autoFixable": finding.auto_fixable,
-                    "evidence": finding.technical_detail,
-                    "remediation": finding.remediation,
+    let build_result = |finding: &sec_kit_core::Finding| {
+        let (uri, line) = split_location(finding.location.as_deref(), &report.target);
+        let mut result = json!({
+            "ruleId": finding.rule_id,
+            "level": finding.severity.sarif_level(),
+            "message": {
+                "text": if finding.plain_summary.is_empty() {
+                    finding.title.clone()
+                } else {
+                    format!("{} — {}", finding.title, finding.plain_summary)
                 }
-            });
-
-            if let Some(uri) = uri {
-                let mut physical = json!({
-                    "artifactLocation": { "uri": uri },
-                });
-                if let Some(line) = line {
-                    physical["region"] = json!({ "startLine": line });
-                }
-                result["locations"] = json!([{ "physicalLocation": physical }]);
+            },
+            "partialFingerprints": {
+                "primaryLocationLineHash": fingerprint(finding)
+            },
+            "properties": {
+                "severity": finding.severity.as_str(),
+                "domain": finding.domain.as_str(),
+                "autoFixable": finding.auto_fixable,
+                "evidence": finding.technical_detail,
+                "remediation": finding.remediation,
             }
-            result
-        })
-        .collect();
+        });
+
+        if let Some(uri) = uri {
+            let mut physical = json!({
+                "artifactLocation": { "uri": uri },
+            });
+            if let Some(line) = line {
+                physical["region"] = json!({ "startLine": line });
+            }
+            result["locations"] = json!([{ "physicalLocation": physical }]);
+        }
+        result
+    };
+
+    let mut results: Vec<Value> = report.findings.iter().map(&build_result).collect();
+    for waived in &report.waived {
+        let mut result = build_result(&waived.finding);
+        result["suppressions"] = json!([{
+            "kind": "inSource",
+            "status": "accepted",
+            "justification": format!(
+                "{} (owner: {}, expires: {})",
+                waived.reason, waived.owner, waived.expires_on
+            )
+        }]);
+        results.push(result);
+    }
 
     json!({
         "$schema": SARIF_SCHEMA,
@@ -99,6 +113,7 @@ pub fn to_sarif(report: &ScanReport) -> Value {
                 "schemaVersion": report.schema_version,
                 "checksRun": report.checks_run,
                 "checksSkipped": report.checks_skipped,
+                "waivedCount": report.waived.len(),
             }
         }]
     })
@@ -273,5 +288,31 @@ mod tests {
         assert_eq!(level_for(Severity::Medium), "warning");
         assert_eq!(level_for(Severity::Low), "note");
         assert_eq!(level_for(Severity::Info), "note");
+    }
+
+    #[test]
+    fn waived_findings_emit_sarif_suppressions() {
+        let mut r = report();
+        r.waived.push(sec_kit_core::WaivedFinding {
+            finding: Finding::named("NET-002", "Local listener", Severity::Low)
+                .with_location("host:macos"),
+            reason: "Expected Apple Continuity service".to_owned(),
+            owner: "sec-ops".to_owned(),
+            expires_on: "2027-06-01".to_owned(),
+        });
+        let sarif = to_sarif(&r);
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let waived = results
+            .iter()
+            .find(|item| item["ruleId"] == "NET-002")
+            .unwrap();
+        assert_eq!(waived["suppressions"][0]["kind"], "inSource");
+        assert_eq!(waived["suppressions"][0]["status"], "accepted");
+        assert!(
+            waived["suppressions"][0]["justification"]
+                .as_str()
+                .unwrap()
+                .contains("sec-ops")
+        );
     }
 }

@@ -7,13 +7,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use sec_kit_core::{AuditRun, Profile, ScanReport, scrub};
+use sec_kit_core::{AuditRun, Finding, PolicyConfig, Profile, ScanReport, scrub};
 use sec_kit_net_probes::{ProbeOptions, audit_domain, normalize_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_os_adapters::guard::{self, GuardStatus};
 use sec_kit_remediate::snapshot::{self, SnapshotManifest};
 use sec_kit_remediate::solutions::{
-    self, FixSnippet, LocalAiBindLockRemediator, McpRootHardener, StartupQuarantineRemediator,
+    self, FixSnippet, LocalAiBindLockRemediator, McpHookHardener, McpPermissionGuardRemediator,
+    McpRootHardener, McpRunnerConsentHardener, StartupQuarantineRemediator,
 };
 use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
@@ -218,14 +219,21 @@ pub struct PostureInsightsRequest {
     pub current_report: Option<ScanReport>,
 }
 
-/// Compact drift summary between the current scan and the previous recorded scan.
+/// Compact drift summary between the current scan and the previous recorded scan,
+/// including sanitized finding lists for the interactive side-by-side Drift Diff HUD.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriftSummary {
     pub previous_grade: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_at: Option<String>,
     pub new_count: usize,
     pub resolved_count: usize,
     pub unchanged_count: usize,
     pub has_baseline_for_proof: bool,
+    #[serde(default)]
+    pub new_findings: Vec<Finding>,
+    #[serde(default)]
+    pub resolved_findings: Vec<Finding>,
 }
 
 /// Aggregated Wave 5B/5C insights for the desktop HUD.
@@ -362,6 +370,15 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+    for root in &repo_roots {
+        match PolicyConfig::discover(root) {
+            Ok(Some(policy)) => {
+                policy.apply_today(&mut report);
+            }
+            Ok(None) => {}
+            Err(error) => report.push_error(error),
+        }
+    }
     report.sort();
     // Redaction boundary: nothing leaves this module unsanitized.
     let sanitized = report.sanitized();
@@ -571,6 +588,11 @@ fn remediators_for<'a>(
         for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
             remediators.push(Box::new(McpRootHardener::new(mcp_cfg, workspace)));
         }
+    }
+    for ai_cfg in solutions::discover_ai_config_files(home, workspace) {
+        remediators.push(Box::new(McpRunnerConsentHardener::new(ai_cfg.clone())));
+        remediators.push(Box::new(McpHookHardener::new(ai_cfg.clone())));
+        remediators.push(Box::new(McpPermissionGuardRemediator::new(ai_cfg)));
     }
     remediators.push(Box::new(StartupQuarantineRemediator::new(home)));
     remediators.push(Box::new(sec_kit_remediate::SshPqHardener::new(home)));
@@ -782,10 +804,28 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
             let (new_count, resolved_count, unchanged_count) = d.counts();
             DriftSummary {
                 previous_grade: pdf::grade_for(&previous.counts()).to_owned(),
+                baseline_at: Some(
+                    previous
+                        .generated_at
+                        .format("%Y-%m-%d %H:%M UTC")
+                        .to_string(),
+                ),
                 new_count,
                 resolved_count,
                 unchanged_count,
                 has_baseline_for_proof: base.is_some(),
+                new_findings: d
+                    .new_findings
+                    .into_iter()
+                    .take(50)
+                    .map(|f| f.sanitized())
+                    .collect(),
+                resolved_findings: d
+                    .resolved_findings
+                    .into_iter()
+                    .take(50)
+                    .map(|f| f.sanitized())
+                    .collect(),
             }
         })
     } else {

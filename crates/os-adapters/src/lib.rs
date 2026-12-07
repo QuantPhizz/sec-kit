@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod command;
+pub mod extensions;
 pub mod guard;
 pub mod host;
 pub mod linux;

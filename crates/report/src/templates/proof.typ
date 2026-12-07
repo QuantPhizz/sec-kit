@@ -162,6 +162,32 @@
   )
 ]
 
+#if data.waived.len() > 0 [
+  #v(0.35cm)
+  #heading(level: 1)[#text(size: 12pt, weight: "bold", fill: primary)[Active Risk Waivers (`.sec-kit.toml`)]]
+  #v(0.15cm)
+  #table(
+    columns: (auto, 1fr, auto, auto),
+    stroke: rule-stroke,
+    inset: 0.14cm,
+    align: (left, left, left, left),
+    table.header(
+      text(size: 7.5pt, weight: "bold")[Rule],
+      text(size: 7.5pt, weight: "bold")[Justification],
+      text(size: 7.5pt, weight: "bold")[Owner],
+      text(size: 7.5pt, weight: "bold")[Expires],
+    ),
+    ..data.waived
+      .map(w => (
+        box(text(size: 7.5pt)[#w.rule_id]),
+        text(size: 7.5pt)[#w.reason],
+        text(size: 7.5pt, fill: muted)[#w.owner],
+        box(text(size: 7.5pt, fill: muted)[#w.expires_on]),
+      ))
+      .flatten(),
+  )
+]
+
 #v(0.35cm)
 #block(breakable: false, fill: rgb("#F1F5F9"), inset: 0.35cm, radius: 3pt, width: 100%)[
   #text(size: 7.5pt, fill: muted)[

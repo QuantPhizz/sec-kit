@@ -230,3 +230,32 @@
     #v(0.3cm)
   ]
 ]
+
+#if data.waived.len() > 0 [
+  #v(0.5cm)
+  #heading(level: 1)[#text(size: 14pt, weight: "bold", fill: primary)[Waived / Risk-Accepted Findings]]
+  #text(size: 8.5pt, fill: muted)[Active unexpired waivers from `.sec-kit.toml`. Each waiver expires automatically on its review date.]
+  #v(0.25cm)
+  #table(
+    columns: (auto, 1fr, auto, auto, 4.5cm),
+    stroke: rule-stroke,
+    inset: 0.16cm,
+    align: (left, left, left, left, left),
+    table.header(
+      text(size: 8pt, weight: "bold")[Rule],
+      text(size: 8pt, weight: "bold")[Finding],
+      text(size: 8pt, weight: "bold")[Owner],
+      text(size: 8pt, weight: "bold")[Expires],
+      text(size: 8pt, weight: "bold")[Justification],
+    ),
+    ..data.waived
+      .map(w => (
+        box(text(size: 8pt)[#w.rule_id]),
+        text(size: 8pt)[#w.title],
+        text(size: 7.5pt, fill: muted)[#w.owner],
+        box(text(size: 7.5pt, fill: muted)[#w.expires_on]),
+        text(size: 7.5pt)[#w.reason],
+      ))
+      .flatten(),
+  )
+]

@@ -5,6 +5,7 @@ pub mod config;
 pub mod finops;
 pub mod rules;
 pub mod scan;
+pub mod supply_chain;
 
 pub use scan::{RepoAuditOptions, audit_repo};
 

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::SCHEMA_VERSION;
 use crate::finding::{Finding, Severity};
+use crate::policy::WaivedFinding;
 use crate::profile::Profile;
 
 /// Engine identity embedded in every report.
@@ -60,6 +61,8 @@ pub struct ScanReport {
     pub checks_run: usize,
     pub checks_skipped: usize,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<WaivedFinding>,
     #[serde(default)]
     pub errors: Vec<String>,
 }
@@ -76,6 +79,7 @@ impl ScanReport {
             checks_run: 0,
             checks_skipped: 0,
             findings: Vec::new(),
+            waived: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -125,6 +129,7 @@ impl ScanReport {
         let mut clean = self.clone();
         clean.target = crate::redact::scrub(&self.target).text;
         clean.findings = self.findings.iter().map(Finding::sanitized).collect();
+        clean.waived = self.waived.iter().map(WaivedFinding::sanitized).collect();
         clean.errors = self
             .errors
             .iter()

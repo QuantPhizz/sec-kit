@@ -66,9 +66,9 @@ export const SHIELD_CARDS: ShieldCard[] = [
   },
   {
     id: "extensions",
-    label: "Browser Extensions",
-    detail: "No add-on can read everything you type or browse.",
-    ruleIds: ["PERSIST-003"],
+    label: "Browser Extensions & Bridges",
+    detail: "No add-on or native browser helper can read everything you type or escape the browser.",
+    ruleIds: ["PERSIST-003", "EXT-001", "EXT-002"],
   },
   {
     id: "remote",

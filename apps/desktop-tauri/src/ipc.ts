@@ -34,6 +34,13 @@ export interface Finding {
   compliance_tags: string[];
 }
 
+export interface WaivedFinding {
+  finding: Finding;
+  reason: string;
+  owner: string;
+  expires_on: string;
+}
+
 export interface ScanReport {
   schema_version: string;
   tool: { name: string; version: string };
@@ -44,6 +51,7 @@ export interface ScanReport {
   checks_run: number;
   checks_skipped: number;
   findings: Finding[];
+  waived?: WaivedFinding[];
   errors: string[];
 }
 
@@ -109,10 +117,13 @@ export interface HistoryPoint {
 
 export interface DriftSummary {
   previous_grade: string;
+  baseline_at?: string | null;
   new_count: number;
   resolved_count: number;
   unchanged_count: number;
   has_baseline_for_proof: boolean;
+  new_findings?: Finding[];
+  resolved_findings?: Finding[];
 }
 
 export interface FixSnippet {

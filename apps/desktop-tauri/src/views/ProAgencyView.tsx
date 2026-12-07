@@ -826,6 +826,47 @@ export default function ProAgencyView({
           </ul>
         )}
       </div>
+
+      {report !== null && (report.waived?.length ?? 0) > 0 && (
+        <div className="card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-semibold">
+                Waived / Risk-Accepted Findings ({report.waived?.length ?? 0})
+              </h3>
+              <p className="mt-0.5 text-xs text-shield-muted">
+                Active unexpired waivers loaded from{" "}
+                <span className="font-mono">.sec-kit.toml</span>. Expired waivers automatically
+                re-activate and raise <span className="font-mono">POLICY-001</span>.
+              </p>
+            </div>
+          </div>
+          <ul className="mt-3 space-y-2">
+            {(report.waived ?? []).map((item, idx) => (
+              <li
+                key={`${item.finding.rule_id}-${idx}`}
+                className="rounded-lg border border-shield-line bg-shield-bg p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-shield-line/50 px-2 py-0.5 font-mono font-semibold text-shield-text">
+                      WAIVED
+                    </span>
+                    <span className="font-mono font-semibold text-shield-text">
+                      {item.finding.rule_id}
+                    </span>
+                    <span className="text-shield-text">{item.finding.title}</span>
+                  </div>
+                  <span className="font-mono text-shield-muted">
+                    owner: {item.owner} · expires: {item.expires_on}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-shield-muted">Reason: {item.reason}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </section>
   );
 }

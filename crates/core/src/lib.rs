@@ -6,6 +6,7 @@
 pub mod check;
 pub mod config;
 pub mod finding;
+pub mod policy;
 pub mod profile;
 pub mod redact;
 pub mod report;
@@ -13,6 +14,7 @@ pub mod report;
 pub use check::{AuditCheck, AuditRun, CheckContext, CheckOutcome, run_checks};
 pub use config::ScanConfig;
 pub use finding::{Domain, Finding, Severity};
+pub use policy::{POLICY_FILENAME, PolicyApplyOutcome, PolicyConfig, WaivedFinding, Waiver};
 pub use profile::Profile;
 pub use redact::{Redaction, is_sensitive_key, scrub, scrub_sensitive};
 pub use report::{ScanReport, SeverityCounts, ToolInfo};

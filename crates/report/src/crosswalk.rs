@@ -20,12 +20,14 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "OS-010" => &["SOC2-CC6.1"],
         "OS-011" => &["SOC2-CC7.1", "SOC2-CC7.2"],
         "OS-012" => &["SOC2-CC6.6"],
+        "POLICY-001" => &["SOC2-CC6.1"],
 
         // Persistence and local exposure
         "PERSIST-001" => &["SOC2-CC7.1", "OWASP-AGENTIC-05"],
         "PERSIST-002" => &["SOC2-CC6.6"],
         "PERSIST-003" => &["OWASP-AGENTIC-05"],
         "PERSIST-004" => &["SOC2-CC6.8"],
+        "EXT-001" | "EXT-002" => &["OWASP-AGENTIC-05"],
         "NET-001" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
         "NET-002" => &["SOC2-CC6.6"],
 
@@ -63,6 +65,8 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "CODE-001" => &["SOC2-CC6.1"],
         "CODE-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
         "CODE-003" => &["SOC2-CC6.1"],
+        "SUPPLY-001" => &["SOC2-CC7.1"],
+        "SUPPLY-002" => &["SOC2-CC6.7", "SOC2-CC7.1"],
         "CODE-004" => &["OWASP-AGENTIC-03"],
         "CODE-005" => &["SOC2-CC6.7"],
 

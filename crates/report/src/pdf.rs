@@ -232,6 +232,20 @@ pub fn render_proof_pdf(
         })
         .collect();
 
+    let waived: Vec<serde_json::Value> = current
+        .waived
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "rule_id": w.finding.rule_id,
+                "title": w.finding.title,
+                "owner": w.owner,
+                "expires_on": w.expires_on,
+                "reason": w.reason,
+            })
+        })
+        .collect();
+
     let payload = serde_json::json!({
         "agency_name": brand.agency_name,
         "client_name": brand.client_name,
@@ -252,6 +266,7 @@ pub fn render_proof_pdf(
         "new_count": new_count,
         "resolved": resolved,
         "remaining": remaining,
+        "waived": waived,
     });
 
     compile_typst_pdf(PROOF_TEMPLATE, &payload)
@@ -366,6 +381,21 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
         })
         .collect();
 
+    let waived: Vec<serde_json::Value> = report
+        .waived
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "rule_id": w.finding.rule_id,
+                "title": w.finding.title,
+                "severity_label": w.finding.severity.as_str().to_uppercase(),
+                "owner": w.owner,
+                "expires_on": w.expires_on,
+                "reason": w.reason,
+            })
+        })
+        .collect();
+
     serde_json::json!({
         "agency_name": brand.agency_name,
         "client_name": brand.client_name,
@@ -390,6 +420,7 @@ fn build_payload(report: &ScanReport, brand: &BrandConfig) -> serde_json::Value 
             "total": counts.total(),
         },
         "findings": findings,
+        "waived": waived,
         "crosswalk": crosswalk,
         "top_actions": top_actions,
     })
@@ -735,5 +766,23 @@ accent_color = "#dc2626" # crimson
         assert_eq!(cfg.agency_name, "Red Team #1");
         assert_eq!(cfg.primary_color, "#1E293B");
         assert_eq!(cfg.accent_color, "#DC2626");
+    }
+
+    #[test]
+    fn blueprint_and_proof_pdf_render_waived_findings_cleanly() {
+        let mut before = ScanReport::new(Profile::Agency, "repo:/w");
+        before.push(Finding::named("MCP-003", "Bypass mode", Severity::Critical));
+        let mut after = ScanReport::new(Profile::Agency, "repo:/w");
+        after.waived.push(sec_kit_core::WaivedFinding {
+            finding: Finding::named("NET-002", "Local port", Severity::Low),
+            reason: "Approved dev daemon".to_owned(),
+            owner: "platform-sec".to_owned(),
+            expires_on: "2027-06-01".to_owned(),
+        });
+        let brand = BrandConfig::default();
+        let blueprint = render_pdf(&after, &brand).unwrap();
+        let proof = render_proof_pdf(&before, &after, &brand).unwrap();
+        assert!(blueprint.starts_with(b"%PDF-"));
+        assert!(proof.starts_with(b"%PDF-"));
     }
 }
