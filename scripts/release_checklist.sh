@@ -158,7 +158,19 @@ esac
 
 echo
 echo "-- .mcpb bundle --"
-MCPB=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*.mcpb' | head -1)
+case "$(uname -s)" in
+  Darwin) MCPB_PAT='*darwin*.mcpb' ;;
+  Linux)
+    case "$(uname -m)" in
+      aarch64 | arm64) MCPB_PAT='*linux-arm64*.mcpb' ;;
+      *) MCPB_PAT='*linux-x64*.mcpb' ;;
+    esac
+    ;;
+  MINGW* | MSYS* | CYGWIN*) MCPB_PAT='*windows*.mcpb' ;;
+  *) MCPB_PAT='*.mcpb' ;;
+esac
+MCPB=$(find "$ARTIFACT_DIR" -maxdepth 1 -name "$MCPB_PAT" | head -1)
+[ -n "$MCPB" ] || MCPB=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*.mcpb' | head -1)
 if [ -n "$MCPB" ]; then
   if command -v python3 >/dev/null 2>&1; then
     if python3 - "$MCPB" <<'PY'
@@ -193,7 +205,18 @@ CLI_BIN=""
 if command -v sec-kit >/dev/null 2>&1; then
   CLI_BIN="$(command -v sec-kit)"
 else
-  CLI_TAR=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*cli*.tar.gz' | head -1)
+  case "$(uname -s)" in
+    Darwin) CLI_PAT='*darwin*cli*.tar.gz' ;;
+    Linux)
+      case "$(uname -m)" in
+        aarch64 | arm64) CLI_PAT='*linux-arm64*cli*.tar.gz' ;;
+        *) CLI_PAT='*linux-x64*cli*.tar.gz' ;;
+      esac
+      ;;
+    *) CLI_PAT='*cli*.tar.gz' ;;
+  esac
+  CLI_TAR=$(find "$ARTIFACT_DIR" -maxdepth 1 -name "$CLI_PAT" | head -1)
+  [ -n "$CLI_TAR" ] || CLI_TAR=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*cli*.tar.gz' | head -1)
   if [ -n "$CLI_TAR" ]; then
     tar -xzf "$CLI_TAR" -C "$SMOKE_TMP"
     if [ -x "$SMOKE_TMP/sec-kit" ]; then
