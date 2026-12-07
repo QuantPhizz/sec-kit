@@ -545,7 +545,7 @@ env:
   # Pin a specific release tag (e.g. v{version} or v{version}-rc.2) so downloads are
   # reproducible and do not 404 when only pre-releases are published.
   SEC_KIT_REPO: QuantPhizz/sec-kit
-  SEC_KIT_TAG: v{version}-rc.2
+  SEC_KIT_TAG: v{version}-rc.1
 
 jobs:
   sec-kit-audit:

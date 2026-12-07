@@ -1,4 +1,4 @@
-# Sec-Kit Security Shield — User Guide (`v0.3.0`)
+# Sec-Kit Security Shield — User Guide (`v0.4.0`)
 
 Sec-Kit is a local-only security checkup, Camera & Screen privacy, Post-Quantum readiness, AI/MCP safety, and FinOps audit suite for macOS, Windows, and Linux. One unified Rust engine powers four additive tiers—from **Family Shield** for everyday home computers up to **Pro Kit** and **Agency Audit** for developers and security teams—without sending your data to the cloud.
 

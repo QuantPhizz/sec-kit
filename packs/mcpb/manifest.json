@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "sec-kit",
   "display_name": "sec-kit Security & PQ Audit",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Read-only host hygiene, Post-Quantum TLS/DNS, AI/MCP config, and repository security auditor.",
   "author": {
     "name": "sec-kit"
