@@ -28,8 +28,8 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     Write-Host "[WARN] node not found (only needed for Milestone 3 Tauri frontend)" -ForegroundColor Yellow
 }
 
-Write-Host "`nChecking handoff & harness files:"
-foreach ($h in @("AGENT_HANDOFF.md", "AGENTS.md", "CLAUDE.md", "BUILD_STATUS.md", ".cursor\rules\sec-kit.mdc", ".github\workflows\ci.yml")) {
+Write-Host "`nChecking core repository & CI files:"
+foreach ($h in @("Cargo.toml", "README.md", "SECURITY.md", ".github\workflows\ci.yml", ".github\workflows\release.yml", "scripts\tauri_hardening_audit.py")) {
     if ((Test-Path $h) -and ((Get-Item $h).Length -gt 0)) {
         Write-Host "[OK]   $h" -ForegroundColor Green
     } else {
@@ -43,7 +43,10 @@ $specs = @(
     "02_milestone1_core_net_os_repo_spec.md",
     "03_milestone1_mcp_server_and_mcpb_spec.md",
     "04_milestone2_cross_os_remediate_and_pdf_spec.md",
-    "05_milestone3_tauri_desktop_and_signing_spec.md"
+    "05_milestone3_tauri_desktop_and_signing_spec.md",
+    "06_milestone5_solutions_and_privacy_spec.md",
+    "07_milestone6_policy_mcp_supplychain_drift_spec.md",
+    "08_milestone7_fleet_mcp_iac_sbom_e2e_spec.md"
 )
 
 Write-Host "`nChecking specification files in docs/specs/:"
@@ -58,8 +61,8 @@ foreach ($s in $specs) {
 }
 
 if (-not $fail) {
-    Write-Host "`nREADY: Set `$env:CARGO_BUILD_JOBS=2 and launch your agent with PROMPTS.md." -ForegroundColor Green
+    Write-Host "`nREADY: All prerequisites, CI workflows, and specs are in place." -ForegroundColor Green
 } else {
-    Write-Host "`nACTION NEEDED: Fix the [MISS]/[FAIL] items above before launching the build agent." -ForegroundColor Red
+    Write-Host "`nACTION NEEDED: Fix the [MISS]/[FAIL] items above." -ForegroundColor Red
     exit 1
 }

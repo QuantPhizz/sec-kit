@@ -3,8 +3,8 @@
 Use this checklist when promoting a verified release candidate (`vX.Y.Z-rc.N`) to a commercially signed, notarized GA release (`vX.Y.Z`).
 
 ## 1. Repository Visibility & CI Quota
-- [ ] Confirm `QuantPhizz/sec-kit` visibility is **Public** (unlocks free macOS/Windows/Linux Actions minutes, SLSA Level 2 provenance attestations, and unauthenticated `brew` / `winget` downloads) — OR confirm Actions billing limit covers full cross-OS matrix builds.
-- [ ] Decide whether to keep or archive internal agent harness docs (`AGENTS.md`, `AGENT_HANDOFF.md`, `BUILD_STATUS.md`, `CLAUDE.md`, `PROMPTS.md`) before flipping Public (if removed, update `scripts/preflight.sh` and `scripts/preflight.ps1` accordingly).
+- [x] `QuantPhizz/sec-kit` is **Public** (free macOS/Windows/Linux Actions minutes, SLSA Level 2 provenance attestations, and unauthenticated `brew` / `winget` downloads active).
+- [x] Internal agent harness docs (`AGENTS.md`, `AGENT_HANDOFF.md`, `BUILD_STATUS.md`, `CLAUDE.md`, `PROMPTS.md`, `.cursor/rules/sec-kit.mdc`) removed from the public root and `scripts/preflight.{sh,ps1}` updated.
 
 ## 2. Commercial Signing Secrets (GitHub Actions → Settings → Secrets)
 Per `.github/workflows/release.yml`, stable `vX.Y.Z` tags enforce `allow_unsigned=false` and require:
