@@ -12,7 +12,7 @@ description = "Safe, reversible remediation engine for sec-kit"
 [dependencies]
 sec-kit-core.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 hex.workspace = true
 keyring.workspace = true
 serde.workspace = true

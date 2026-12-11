@@ -526,7 +526,7 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
             let baseline = match request.baseline_report {
                 Some(explicit) => explicit.sanitized(),
                 None => {
-                    let cur_ts = report.generated_at.to_rfc3339();
+                    let cur_ts = report.generated_at.to_string();
                     let (_, base) =
                         history::load_previous_and_baseline(report.profile, Some(&cur_ts))
                             .unwrap_or((None, None));
@@ -796,7 +796,7 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
     let current = request.current_report.map(|r| r.sanitized());
 
     let drift_summary = if let Some(ref cur) = current {
-        let cur_ts = cur.generated_at.to_rfc3339();
+        let cur_ts = cur.generated_at.to_string();
         let (prev, base) = history::load_previous_and_baseline(request.profile, Some(&cur_ts))
             .unwrap_or((None, None));
         prev.map(|previous| {
@@ -807,7 +807,7 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
                 baseline_at: Some(
                     previous
                         .generated_at
-                        .format("%Y-%m-%d %H:%M UTC")
+                        .strftime("%Y-%m-%d %H:%M UTC")
                         .to_string(),
                 ),
                 new_count,

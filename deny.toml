@@ -50,12 +50,6 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant, via Tauri's D-Bus layer on Linux; no unmaintained-replacement available upstream yet" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names, same Tauri D-Bus layer" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, same Tauri D-Bus layer" },
-
-  # --- unmaintained, direct dependency ----------------------------------------------------------
-  # This one is NOT typst: it arrives through `rmcp`, the MCP SDK used by `sec-kit-mcp-server`.
-  # chrono has no maintained replacement with an identical API, so the action is to track rmcp
-  # upstream and drop MCP into its own feature if it does not move.
-  { id = "RUSTSEC-2026-0543", reason = "chrono, via rmcp (MCP SDK); tracked upstream, see docs/supply-chain.md" },
 ]
 
 [licenses]

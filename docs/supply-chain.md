@@ -52,10 +52,24 @@ Two distinct chains, with different owners:
 | --- | --- | --- |
 | `yaml-rust`, `unsafe-libyaml`, `paste`, `bincode`, `ttf-parser`, `rustybuzz` | `typst` PDF stack | Remove with the typst upgrade; see below |
 | `zvariant`, `zbus_names`, `zvariant_derive` | Tauri D-Bus layer (Linux) | Upstream; no maintained replacement available |
-| `chrono` | **`rmcp`** (MCP SDK), a direct dependency of `sec-kit-mcp-server` | Track `rmcp`; if it does not move, split MCP behind a feature |
 
-`chrono` is the one that is *not* a PDF problem and deserves its own attention, because the MCP
-server is a core surface rather than an optional renderer.
+### Resolved: `chrono` (RUSTSEC-2026-0543)
+
+`chrono` was reached two ways and both are now closed, so the ignore is gone and the advisory is a
+live gate again.
+
+- **Via `rmcp`:** `rmcp` 3.13 moved its timestamp surface to `jiff`, with `chrono` left behind a
+  default feature. `sec-kit` does not need that surface, so the workspace pins
+  `default-features = false`. This is the durable fix; enabling an `rmcp` feature that re-adds
+  `chrono` would reintroduce the advisory and fail the gate.
+- **Directly:** the workspace depended on `chrono` in `core`, `report`, `repo-audit` and
+  `remediate`. All call sites were migrated to `jiff`, so no crate depends on `chrono` anymore.
+
+The migration was behaviour-preserving: RFC 3339 output and the on-disk report schema are unchanged.
+Two regression tests pin that — `generated_at_wire_format_is_stable` in `sec-kit-core` and
+`same_instant_accepts_legacy_offset_and_current_zulu` in `sec-kit-report`. The second covers the one
+real edge: history entries written before the migration carry a `+00:00` offset while current output
+uses `Z`, so drift comparison parses timestamps instead of comparing them as text.
 
 ## The structural fix
 

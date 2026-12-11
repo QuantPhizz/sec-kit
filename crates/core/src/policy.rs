@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use chrono::{NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 
 use crate::finding::{Domain, Finding, Severity};
@@ -38,7 +38,7 @@ pub struct Waiver {
 
 impl Waiver {
     /// Validate required fields and ISO-8601 expiry date.
-    pub fn validate(&self) -> Result<NaiveDate, String> {
+    pub fn validate(&self) -> Result<Date, String> {
         if self.rule_id.trim().is_empty() {
             return Err("waiver `rule_id` must not be empty".to_owned());
         }
@@ -48,7 +48,7 @@ impl Waiver {
         if self.owner.trim().is_empty() {
             return Err(format!("waiver for `{}` requires an `owner`", self.rule_id));
         }
-        NaiveDate::parse_from_str(self.expires_on.trim(), "%Y-%m-%d").map_err(|_| {
+        Date::strptime("%Y-%m-%d", self.expires_on.trim()).map_err(|_| {
             format!(
                 "waiver for `{}` has invalid `expires_on` date `{}` (expected YYYY-MM-DD)",
                 self.rule_id, self.expires_on
@@ -186,11 +186,16 @@ impl PolicyConfig {
 
     /// Apply this policy against `report` using today's UTC date.
     pub fn apply_today(&self, report: &mut ScanReport) -> PolicyApplyOutcome {
-        self.apply(report, Utc::now().date_naive())
+        self.apply(
+            report,
+            Timestamp::now()
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .date(),
+        )
     }
 
     /// Apply this policy against `report` using an explicit `today` date (deterministic tests).
-    pub fn apply(&self, report: &mut ScanReport, today: NaiveDate) -> PolicyApplyOutcome {
+    pub fn apply(&self, report: &mut ScanReport, today: Date) -> PolicyApplyOutcome {
         let mut active: Vec<&Waiver> = Vec::new();
         let mut expired: Vec<&Waiver> = Vec::new();
 
@@ -469,7 +474,7 @@ expires_on = "not-a-date"
                 .with_location("legacy/token.js:12"),
         );
 
-        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let today = Date::new(2026, 12, 7).unwrap();
         let outcome = policy.apply(&mut report, today);
 
         assert_eq!(outcome.waived_count, 1);

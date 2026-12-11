@@ -35,12 +35,17 @@ sec-kit-report = { path = "crates/report" }
 sec-kit-mcp-server = { path = "crates/mcp-server" }
 
 anyhow = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+# `jiff` replaces `chrono` (RUSTSEC-2026-0543, unmaintained). Only UTC is used, so the time zone
+# database features are all off; `std` provides the clock and `serde` the RFC 3339 wire format.
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 hickory-resolver = "0.26"
 ignore = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "charset", "http2"] }
-rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+# Default features include `chrono`, which carries RUSTSEC-2026-0543. We do not need rmcp's
+# timestamp surface, so the default set is disabled explicitly and only the transports we use are
+# enabled. Adding a feature here re-introduces whatever that feature pulls in.
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "macros"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
