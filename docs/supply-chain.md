@@ -71,21 +71,20 @@ Two regression tests pin that — `generated_at_wire_format_is_stable` in `sec-k
 real edge: history entries written before the migration carry a `+00:00` offset while current output
 uses `Z`, so drift comparison parses timestamps instead of comparing them as text.
 
-## The structural fix
+## Feature-gated PDF engine (`pdf`)
 
-Every PDF-related exception above disappears if PDF generation becomes an **optional feature** of
-`sec-kit-report`. Today `typst` is a hard dependency of `crates/report`, which is a hard dependency of
-the CLI, the desktop app and the MCP server — so every binary links a full document typesetting
-engine and its font stack to produce PDFs that most runs never generate.
+`sec-kit-report` gates `typst`, `typst-layout` and `typst-pdf` behind an **optional** `pdf` feature
+(`default = []`).
 
-Making `pdf` a non-default feature would:
-
-- remove `typst`, `hayagriva`, `citationberg` and the six unmaintained crates from the default build;
-- remove both quick-xml advisories from the default build;
-- cut a large amount of binary size and compile time.
-
-This is the highest-value supply-chain work remaining, and it is a refactor across four crates rather
-than a configuration change — which is why it is not done here.
+- `sec-kit-report` (default) and `sec-kit-mcp-server` no longer compile or link `typst`,
+  `hayagriva`, `citationberg` or the six unmaintained Typst-stack crates, cutting compile time and
+  binary size for non-PDF builds.
+- `sec-kit-cli` and `sec-kit-desktop` enable `pdf` by default (`default = ["pdf"]`) so user-facing
+  Blueprint and Proof PDF exports work out of the box, and support `--no-default-features` builds
+  without Typst.
+- Because `cargo deny --all-features check` inspects the entire workspace feature graph, the
+  `quick-xml` and Typst unmaintained exceptions remain in `deny.toml` as long as `cli` and
+  `desktop` opt into `pdf`.
 
 ## Verification
 

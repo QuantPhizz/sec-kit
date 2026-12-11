@@ -12,7 +12,9 @@ use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_remediate::{apply_all, default_remediators, plan_all, snapshot};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo, sbom};
-use sec_kit_report::{crosswalk, drift as drift_report, markdown, pdf, sarif};
+#[cfg(feature = "pdf")]
+use sec_kit_report::pdf;
+use sec_kit_report::{crosswalk, drift as drift_report, markdown, sarif};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -584,31 +586,41 @@ fn report(args: ReportArgs) -> Result<bool> {
             emit(&text, args.out.as_deref(), false)?;
         }
         ReportFormat::Pdf | ReportFormat::ProofPdf => {
-            let brand = match &args.brand_config {
-                Some(path) => {
-                    let text = std::fs::read_to_string(path)
-                        .with_context(|| format!("cannot read {}", path.display()))?;
-                    pdf::BrandConfig::parse_toml(&text)
+            #[cfg(not(feature = "pdf"))]
+            {
+                let _ = &args;
+                bail!("PDF export requires building sec-kit-cli with the `pdf` feature");
+            }
+            #[cfg(feature = "pdf")]
+            {
+                let brand = match &args.brand_config {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(path)
+                            .with_context(|| format!("cannot read {}", path.display()))?;
+                        pdf::BrandConfig::parse_toml(&text)
+                    }
+                    None => pdf::BrandConfig::default(),
+                };
+                let bytes = if matches!(args.format, ReportFormat::ProofPdf) {
+                    let baseline_path = args
+                        .baseline
+                        .as_deref()
+                        .context("--baseline <OLD.json> is required for --format proof-pdf")?;
+                    let baseline = drift_report::load_baseline(baseline_path)?;
+                    pdf::render_proof_pdf(&baseline, &report, &brand)?
+                } else {
+                    pdf::render_pdf(&report, &brand)?
+                };
+                match args.out {
+                    Some(path) => {
+                        std::fs::write(&path, &bytes)
+                            .with_context(|| format!("cannot write {}", path.display()))?;
+                        eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
+                    }
+                    None => {
+                        bail!("--out is required for PDF output (binary stdout is not supported)")
+                    }
                 }
-                None => pdf::BrandConfig::default(),
-            };
-            let bytes = if matches!(args.format, ReportFormat::ProofPdf) {
-                let baseline_path = args
-                    .baseline
-                    .as_deref()
-                    .context("--baseline <OLD.json> is required for --format proof-pdf")?;
-                let baseline = drift_report::load_baseline(baseline_path)?;
-                pdf::render_proof_pdf(&baseline, &report, &brand)?
-            } else {
-                pdf::render_pdf(&report, &brand)?
-            };
-            match args.out {
-                Some(path) => {
-                    std::fs::write(&path, &bytes)
-                        .with_context(|| format!("cannot write {}", path.display()))?;
-                    eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
-                }
-                None => bail!("--out is required for PDF output (binary stdout is not supported)"),
             }
         }
     }
@@ -1063,24 +1075,35 @@ async fn fleet_cmd(args: FleetArgs) -> Result<bool> {
             emit(&md, args.out.as_deref(), args.quiet)?;
         }
         FleetOutputFormat::Pdf => {
-            let brand = match &manifest.brand {
-                Some(path) => {
-                    let text = std::fs::read_to_string(path)
-                        .with_context(|| format!("cannot read brand file {}", path.display()))?;
-                    pdf::BrandConfig::parse_toml(&text)
-                }
-                None => pdf::BrandConfig::default(),
-            };
-            let bytes = pdf::render_pdf(&combined, &brand)?;
-            match args.out {
-                Some(path) => {
-                    std::fs::write(&path, &bytes)
-                        .with_context(|| format!("cannot write {}", path.display()))?;
-                    if !args.quiet {
-                        eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
+            #[cfg(not(feature = "pdf"))]
+            {
+                let _ = (&manifest, &combined);
+                bail!("PDF export requires building sec-kit-cli with the `pdf` feature");
+            }
+            #[cfg(feature = "pdf")]
+            {
+                let brand = match &manifest.brand {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(path).with_context(|| {
+                            format!("cannot read brand file {}", path.display())
+                        })?;
+                        pdf::BrandConfig::parse_toml(&text)
+                    }
+                    None => pdf::BrandConfig::default(),
+                };
+                let bytes = pdf::render_pdf(&combined, &brand)?;
+                match args.out {
+                    Some(path) => {
+                        std::fs::write(&path, &bytes)
+                            .with_context(|| format!("cannot write {}", path.display()))?;
+                        if !args.quiet {
+                            eprintln!("wrote {} ({} bytes)", path.display(), bytes.len());
+                        }
+                    }
+                    None => {
+                        bail!("--out is required for PDF output (binary stdout is not supported)")
                     }
                 }
-                None => bail!("--out is required for PDF output (binary stdout is not supported)"),
             }
         }
     }

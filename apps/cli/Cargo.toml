@@ -13,6 +13,10 @@ description = "sec-kit command line interface"
 name = "sec-kit"
 path = "src/main.rs"
 
+[features]
+default = ["pdf"]
+pdf = ["sec-kit-report/pdf"]
+
 [dependencies]
 sec-kit-core.workspace = true
 sec-kit-mcp-server.workspace = true

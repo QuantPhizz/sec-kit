@@ -9,6 +9,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "JSON, SARIF, drift, and Typst PDF reporting for sec-kit"
 
+[features]
+default = []
+pdf = ["dep:typst", "dep:typst-layout", "dep:typst-pdf"]
+
 [dependencies]
 sec-kit-core.workspace = true
 anyhow.workspace = true
@@ -17,9 +21,9 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-typst.workspace = true
-typst-layout = "0.15"
-typst-pdf.workspace = true
+typst = { workspace = true, optional = true }
+typst-layout = { version = "0.15", optional = true }
+typst-pdf = { workspace = true, optional = true }
 
 [dev-dependencies]
 

@@ -451,20 +451,7 @@ pub fn profile_label(profile: sec_kit_core::Profile) -> &'static str {
     }
 }
 
-/// Posture grade derived from severity distribution.
-pub fn grade_for(counts: &sec_kit_core::SeverityCounts) -> &'static str {
-    if counts.critical > 0 {
-        "F"
-    } else if counts.high >= 3 {
-        "D"
-    } else if counts.high > 0 {
-        "C"
-    } else if counts.medium > 0 {
-        "B"
-    } else {
-        "A"
-    }
-}
+pub use crate::grade_for;
 
 /// Render a JSON value as a native Typst literal.
 ///
