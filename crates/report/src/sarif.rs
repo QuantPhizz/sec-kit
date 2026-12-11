@@ -104,7 +104,7 @@ pub fn to_sarif(report: &ScanReport) -> Value {
             },
             "invocations": [{
                 "executionSuccessful": true,
-                "startTimeUtc": report.generated_at.to_rfc3339(),
+                "startTimeUtc": report.generated_at.to_string(),
             }],
             "results": results,
             "properties": {

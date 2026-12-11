@@ -1,4 +1,7 @@
 [package]
+# Internal to this workspace and never published. Declaring it is also what lets cargo-deny treat
+# the path dependencies below as workspace-internal rather than as public wildcards.
+publish = false
 name = "sec-kit-desktop"
 version.workspace = true
 edition.workspace = true
@@ -30,3 +33,6 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2"
+
+[lints]
+workspace = true

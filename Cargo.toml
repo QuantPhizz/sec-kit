@@ -11,6 +11,20 @@ authors = ["sec-kit contributors"]
 repository = "https://github.com/QuantPhizz/sec-kit"
 description = "Clean-room cybersecurity hardening, PQ readiness, AI/MCP safety, and FinOps audit toolkit"
 
+# Lints applied to every workspace member; each crate opts in with `[lints] workspace = true`.
+#
+# `undocumented_unsafe_blocks` is the one that matters here: sec-kit calls Win32 and libc directly, and
+# an `unsafe` block without a SAFETY comment is un-auditable by definition. The 36 blocks in the tree
+# are already documented; this keeps them that way, because a new undocumented one now fails the build
+# on the Windows CI leg where those blocks actually compile.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[workspace.lints.rust]
+# An `unsafe fn` whose body is implicitly unsafe is a 2024-edition footgun; require an explicit block.
+# This is a rustc lint, not a clippy one.
+unsafe_op_in_unsafe_fn = "deny"
+
 [workspace.dependencies]
 sec-kit-core = { path = "crates/core" }
 sec-kit-net-probes = { path = "crates/net-probes" }
@@ -21,12 +35,17 @@ sec-kit-report = { path = "crates/report" }
 sec-kit-mcp-server = { path = "crates/mcp-server" }
 
 anyhow = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+# `jiff` replaces `chrono` (RUSTSEC-2026-0543, unmaintained). Only UTC is used, so the time zone
+# database features are all off; `std` provides the clock and `serde` the RFC 3339 wire format.
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 hickory-resolver = "0.26"
 ignore = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "charset", "http2"] }
-rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+# Default features include `chrono`, which carries RUSTSEC-2026-0543. We do not need rmcp's
+# timestamp surface, so the default set is disabled explicitly and only the transports we use are
+# enabled. Adding a feature here re-introduces whatever that feature pulls in.
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "macros"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }

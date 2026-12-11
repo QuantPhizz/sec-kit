@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -45,7 +45,7 @@ impl SnapshotTransaction {
     pub fn begin_at(root: &Path, actions: Vec<String>) -> Result<Self> {
         let snapshot_id = format!(
             "{}-{}",
-            Utc::now().format("%Y%m%dT%H%M%SZ"),
+            Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
             random_suffix()
         );
         let directory = root.join(&snapshot_id);
@@ -55,7 +55,7 @@ impl SnapshotTransaction {
             directory,
             manifest: SnapshotManifest {
                 snapshot_id,
-                created_at: Utc::now().to_rfc3339(),
+                created_at: Timestamp::now().to_string(),
                 actions_applied: actions,
                 entries: Vec::new(),
             },

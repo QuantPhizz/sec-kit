@@ -39,7 +39,7 @@ pub fn to_fleet_markdown(
     let _ = writeln!(
         out,
         "- **Generated:** `{}`  |  **Tool:** `{} {}`  |  **Checks Run:** {}",
-        clean.generated_at.format("%Y-%m-%d %H:%M UTC"),
+        clean.generated_at.strftime("%Y-%m-%d %H:%M UTC"),
         clean.tool.name,
         clean.tool.version,
         clean.checks_run

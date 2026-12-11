@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use jiff::Timestamp;
 use sec_kit_core::{Profile, ScanReport};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +37,7 @@ impl HistoryPoint {
         let counts = report.counts();
         Self {
             id,
-            generated_at: report.generated_at.to_rfc3339(),
+            generated_at: report.generated_at.to_string(),
             profile: report.profile,
             target: report.target.clone(),
             grade: grade_for(&counts).to_owned(),
@@ -78,7 +79,7 @@ pub fn record_scan_at(root: &Path, report: &ScanReport) -> Result<HistoryPoint> 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
 
-    let ts = clean.generated_at.format("%Y%m%dT%H%M%S%.3fZ");
+    let ts = clean.generated_at.strftime("%Y%m%dT%H%M%S%.3fZ");
     let id = format!("{ts}-{}", clean.profile.as_str());
     let path = dir.join(format!("{id}.json"));
     let bytes = serde_json::to_vec_pretty(&clean)?;
@@ -108,6 +109,20 @@ pub fn load_points_at(root: &Path, profile: Profile) -> Result<Vec<HistoryPoint>
         .collect())
 }
 
+/// Compare a recorded instant against a stored timestamp by value rather than by text.
+///
+/// History entries written before the `jiff` migration store `+00:00` offsets, while current output
+/// uses the canonical `Z` suffix. Both denote the same instant, so a string comparison would treat
+/// every pre-existing entry as distinct and report spurious drift on the first run after upgrade.
+/// Unparseable input is treated as "different" so a corrupt record is still surfaced as a baseline
+/// rather than silently dropped.
+fn is_same_instant(recorded: Timestamp, current: &str) -> bool {
+    current
+        .parse::<Timestamp>()
+        .map(|parsed| parsed == recorded)
+        .unwrap_or(false)
+}
+
 /// Load the previous scan report for drift comparison (second-most-recent if
 /// `current` was just recorded, or most-recent otherwise) and the earliest
 /// baseline report for Before -> After Remediation Proof PDFs.
@@ -129,7 +144,7 @@ pub fn load_previous_and_baseline_at(
         .map(|(_, rep)| rep)
         .filter(|rep| {
             current_generated_at
-                .map(|cur| rep.generated_at.to_rfc3339() != cur)
+                .map(|cur| !is_same_instant(rep.generated_at, cur))
                 .unwrap_or(true)
         })
         .collect();
@@ -188,6 +203,19 @@ mod tests {
     use super::*;
     use sec_kit_core::{Domain, Finding, Severity};
 
+    /// Entries recorded before the `jiff` migration store `+00:00` offsets while current output
+    /// uses `Z`. They denote the same instant, so the drift filter must treat them as equal;
+    /// otherwise the first scan after an upgrade reports every stored finding as new.
+    #[test]
+    fn same_instant_accepts_legacy_offset_and_current_zulu() {
+        let recorded: Timestamp = "2026-12-11T10:18:30Z".parse().unwrap();
+        assert!(is_same_instant(recorded, "2026-12-11T10:18:30Z"));
+        assert!(is_same_instant(recorded, "2026-12-11T10:18:30+00:00"));
+        assert!(!is_same_instant(recorded, "2026-12-11T10:18:31Z"));
+        // Unparseable input is reported as different so the record is kept as a baseline.
+        assert!(!is_same_instant(recorded, "not-a-timestamp"));
+    }
+
     #[test]
     fn records_scrubs_and_returns_baseline_and_previous() {
         let root = std::env::temp_dir().join(format!(
@@ -212,7 +240,10 @@ mod tests {
         assert!(!p1.target.contains("alice"));
 
         let mut second = ScanReport::new(Profile::Pro, "repo:/Users/alice/app");
-        second.generated_at = first.generated_at + chrono::Duration::seconds(5);
+        second.generated_at = first
+            .generated_at
+            .checked_add(jiff::SignedDuration::from_secs(5))
+            .unwrap();
         let p2 = record_scan_at(&root, &second).unwrap();
         assert_eq!(p2.grade, "A");
 

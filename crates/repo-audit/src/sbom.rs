@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::Utc;
 use ignore::WalkBuilder;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -104,7 +104,7 @@ pub fn generate_sbom(root: &Path) -> Result<CycloneDxBom, String> {
         spec_version: "1.5".to_owned(),
         version: 1,
         metadata: serde_json::json!({
-            "timestamp": Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "tools": [{
                 "vendor": "sec-kit",
                 "name": "sec-kit",

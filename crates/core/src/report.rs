@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::SCHEMA_VERSION;
@@ -56,7 +56,7 @@ pub struct ScanReport {
     pub tool: ToolInfo,
     pub profile: Profile,
     pub target: String,
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub duration_ms: u64,
     pub checks_run: usize,
     pub checks_skipped: usize,
@@ -74,7 +74,7 @@ impl ScanReport {
             tool: ToolInfo::default(),
             profile,
             target: target.into(),
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             duration_ms: 0,
             checks_run: 0,
             checks_skipped: 0,
@@ -201,5 +201,22 @@ mod tests {
         let json = serde_json::to_string(&clean).unwrap();
         assert!(!json.contains("ghp_"));
         assert!(!json.contains("alice"));
+    }
+
+    /// The report timestamp is part of the on-disk schema and of every stored baseline, so its wire
+    /// format is pinned. `chrono` emitted RFC 3339 with a `Z` suffix; history and drift comparison
+    /// read these values back, so a format change would silently invalidate existing baselines.
+    #[test]
+    fn generated_at_wire_format_is_stable() {
+        let ts: Timestamp = "2026-12-11T10:18:30Z".parse().unwrap();
+        assert_eq!(
+            serde_json::to_string(&ts).unwrap(),
+            "\"2026-12-11T10:18:30Z\""
+        );
+
+        // Reports written before the migration used a numeric offset for the same instant. They
+        // must still deserialize to the same value, or old baselines stop comparing equal.
+        let legacy: Timestamp = "2026-12-11T10:18:30+00:00".parse().unwrap();
+        assert_eq!(legacy, ts);
     }
 }

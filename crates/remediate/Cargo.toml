@@ -1,4 +1,7 @@
 [package]
+# Internal to this workspace and never published. Declaring it is also what lets cargo-deny treat
+# the path dependencies below as workspace-internal rather than as public wildcards.
+publish = false
 name = "sec-kit-remediate"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +12,7 @@ description = "Safe, reversible remediation engine for sec-kit"
 [dependencies]
 sec-kit-core.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 hex.workspace = true
 keyring.workspace = true
 serde.workspace = true
@@ -19,3 +22,6 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[lints]
+workspace = true
