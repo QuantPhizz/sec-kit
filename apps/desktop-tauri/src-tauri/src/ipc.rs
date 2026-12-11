@@ -18,7 +18,9 @@ use sec_kit_remediate::solutions::{
 };
 use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
-use sec_kit_report::{crosswalk, drift, history, pdf};
+#[cfg(feature = "pdf")]
+use sec_kit_report::pdf;
+use sec_kit_report::{crosswalk, drift, grade_for, history};
 use serde::{Deserialize, Serialize};
 
 /// Sanitized, serializable error. Never carries OS stack traces or file bodies.
@@ -139,6 +141,7 @@ pub struct BrandInput {
     pub accent_color: String,
 }
 
+#[cfg(feature = "pdf")]
 impl BrandInput {
     fn into_brand_config(self) -> pdf::BrandConfig {
         let mut cfg = pdf::BrandConfig::default();
@@ -514,15 +517,23 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
 
     // Defensive re-sanitization: the payload crossed a process boundary.
     let report = request.report.sanitized();
-    let brand = request
-        .brand
-        .map(BrandInput::into_brand_config)
-        .unwrap_or_default();
     let bytes = match request.format {
         ReportFormat::Json => serde_json::to_vec_pretty(&report)
             .map_err(|error| UiError::internal(format!("cannot serialize report: {error}")))?,
-        ReportFormat::Pdf => pdf::render_pdf(&report, &brand).map_err(UiError::from)?,
+        #[cfg(feature = "pdf")]
+        ReportFormat::Pdf => {
+            let brand = request
+                .brand
+                .map(BrandInput::into_brand_config)
+                .unwrap_or_default();
+            pdf::render_pdf(&report, &brand).map_err(UiError::from)?
+        }
+        #[cfg(feature = "pdf")]
         ReportFormat::ProofPdf => {
+            let brand = request
+                .brand
+                .map(BrandInput::into_brand_config)
+                .unwrap_or_default();
             let baseline = match request.baseline_report {
                 Some(explicit) => explicit.sanitized(),
                 None => {
@@ -534,6 +545,13 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
                 }
             };
             pdf::render_proof_pdf(&baseline, &report, &brand).map_err(UiError::from)?
+        }
+        #[cfg(not(feature = "pdf"))]
+        ReportFormat::Pdf | ReportFormat::ProofPdf => {
+            let _ = (&request.brand, &request.baseline_report);
+            return Err(UiError::internal(
+                "PDF export requires building sec-kit-desktop with the `pdf` feature",
+            ));
         }
         ReportFormat::CiWorkflow => {
             solutions::generate_github_actions_gate(report.profile).into_bytes()
@@ -803,7 +821,7 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
             let d = drift::drift(cur, &previous);
             let (new_count, resolved_count, unchanged_count) = d.counts();
             DriftSummary {
-                previous_grade: pdf::grade_for(&previous.counts()).to_owned(),
+                previous_grade: grade_for(&previous.counts()).to_owned(),
                 baseline_at: Some(
                     previous
                         .generated_at
@@ -1024,6 +1042,7 @@ mod tests {
         assert!(is_newer_semver("1.0.0", "0.3.0"));
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn brand_input_preserves_hex_colors_and_special_characters() {
         let cfg = BrandInput {
@@ -1224,6 +1243,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn export_pdf_produces_magic_bytes() {
         let workspace = temp_workspace("pdf");

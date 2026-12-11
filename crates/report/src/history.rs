@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use sec_kit_core::{Profile, ScanReport};
 use serde::{Deserialize, Serialize};
 
-use crate::pdf::grade_for;
+use crate::grade_for;
 
 const MAX_ENTRIES_PER_PROFILE: usize = 25;
 
