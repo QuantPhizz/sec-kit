@@ -1,4 +1,7 @@
 [package]
+# Internal to this workspace and never published. Declaring it is also what lets cargo-deny treat
+# the path dependencies below as workspace-internal rather than as public wildcards.
+publish = false
 name = "sec-kit-report"
 version.workspace = true
 edition.workspace = true
@@ -19,3 +22,6 @@ typst-layout = "0.15"
 typst-pdf.workspace = true
 
 [dev-dependencies]
+
+[lints]
+workspace = true

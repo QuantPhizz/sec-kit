@@ -1,0 +1,121 @@
+# cargo-deny policy — sec-kit
+#
+# A security product must not ship un-audited dependencies. This file is the release gate: CI runs
+# `cargo deny check` on every push and a failure blocks the build.
+#
+# Categories, and why each is set the way it is:
+#
+#   advisories — vulnerabilities in the RustSec database. Denied. This is the whole point.
+#   licenses   — every crate must be under a license we can ship. The allow-list below is derived
+#                from the ACTUAL dependency tree, not from a template, so it is not aspirational.
+#   bans       — duplicate versions warn (778 crates guarantees some), wildcard and git
+#                dependencies are denied outright.
+#   sources    — crates.io only. A dependency pulled from a git URL is unreviewable and unreproducible.
+
+[graph]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+
+# Every entry below is a decision with a reason, not a silencer. New advisories still fail the build.
+#
+# Review cadence: revisit all of these when `typst` publishes a release that drops `hayagriva`'s
+# `citationberg` (which pins `quick-xml` 0.38) or migrates its font stack. The structural fix is to
+# make PDF generation an optional feature of `sec-kit-report` so the default binary does not link it
+# at all — see docs/supply-chain.md.
+ignore = [
+  # --- quick-xml, reachable only through typst's citation/bibliography parser -------------------
+  # REACHABILITY: not reachable from untrusted input today. `crates/report/src/pdf.rs` builds a
+  # `typst::World` "backed entirely by in-memory, embedded resources" — the XML these advisories
+  # concern is never parsed from a scanned repository, a user file, or the network. A future change
+  # that feeds caller-supplied CSL/bibliography XML into typst WOULD make these exploitable, and must
+  # remove these ignores in the same PR.
+  { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml 0.38, via typst->hayagriva->citationberg; parser sees only embedded resources (see reachability note)" },
+  { id = "RUSTSEC-2026-0195", reason = "unbounded namespace-declaration allocation in quick-xml 0.38 NsReader, same chain and same reachability note" },
+
+  # --- unmaintained, all inside the typst PDF stack ---------------------------------------------
+  { id = "RUSTSEC-2024-0320", reason = "yaml-rust, via typst->serde_yaml; PDF stack only, no untrusted YAML is parsed" },
+  { id = "RUSTSEC-2024-0436", reason = "paste, via typst->hayagriva->biblatex; macro-only crate, no runtime code path" },
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml, via typst->serde_yaml; same stack as above" },
+  { id = "RUSTSEC-2025-0141", reason = "bincode, via typst->syntect; serialization happens against embedded data only" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser, via typst font loading of the embedded font set" },
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz, via typst text shaping of embedded fonts" },
+
+  # --- unmaintained, desktop/D-Bus stack --------------------------------------------------------
+  { id = "RUSTSEC-2026-0370", reason = "zvariant, via Tauri's D-Bus layer on Linux; no unmaintained-replacement available upstream yet" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names, same Tauri D-Bus layer" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, same Tauri D-Bus layer" },
+
+  # --- unmaintained, direct dependency ----------------------------------------------------------
+  # This one is NOT typst: it arrives through `rmcp`, the MCP SDK used by `sec-kit-mcp-server`.
+  # chrono has no maintained replacement with an identical API, so the action is to track rmcp
+  # upstream and drop MCP into its own feature if it does not move.
+  { id = "RUSTSEC-2026-0543", reason = "chrono, via rmcp (MCP SDK); tracked upstream, see docs/supply-chain.md" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+    # webpki-roots / webpki-root-certs: Mozilla's CA bundle, released under the Community Data License
+    # Agreement (permissive). Data, not code, but cargo-deny still evaluates it.
+    "CDLA-Permissive-2.0",
+    # MPL-2.0 is file-level copyleft: linking it into a proprietary binary is permitted, but
+    # MODIFICATIONS to MPL-licensed files must be published. We ship `cssparser`, `selectors` and
+    # `dom_query` unmodified (transitively via Tauri), so the obligation is not triggered. Any future
+    # patch to an MPL crate must be published under MPL-2.0 to stay compliant.
+    "MPL-2.0",
+]
+# 0.8 tolerates a package whose `license` field is a dual-license string cargo-deny cannot fully
+# resolve, while still refusing an ambiguous one.
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+# This is a private product, so a workspace crate without a license field is not a problem.
+# Public forks should set this to false.
+ignore = true
+
+[bans]
+# 778 transitive crates will contain duplicates; failing on them would make the gate noise nobody
+# reads. Reported so the count can be watched, not enforced.
+multiple-versions = "warn"
+# A wildcard dependency means "whatever is newest at build time" — unacceptable for a reproducible
+# security build.
+wildcards = "deny"
+# A wildcard that names a path is an internal workspace crate (`path = "crates/core"`), which has no
+# registry version to pin. A wildcard from the registry is still denied: that is the case that means
+# "whatever is newest at build time".
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = [
+    # Anti-pattern crates that have safer replacements. Kept short deliberately: a long deny list
+    # becomes a maintenance burden and gets blanket-ignored.
+    { name = "openssl", reason = "use rustls; avoid linking a system TLS library with its own CVE stream" },
+]
+
+[sources]
+# A git dependency is not content-addressed by a registry and cannot be audited by version.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

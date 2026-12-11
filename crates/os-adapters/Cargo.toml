@@ -1,4 +1,7 @@
 [package]
+# Internal to this workspace and never published. Declaring it is also what lets cargo-deny treat
+# the path dependencies below as workspace-internal rather than as public wildcards.
+publish = false
 name = "sec-kit-os-adapters"
 version.workspace = true
 edition.workspace = true
@@ -14,3 +17,6 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+
+[lints]
+workspace = true

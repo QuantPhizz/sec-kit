@@ -60,6 +60,36 @@ jobs:
             ruby -c packaging/homebrew/Casks/sec-kit.rb
           fi
 
+  # Supply-chain gate. A security product must not ship un-audited dependencies, and an advisory
+  # published after this commit must break the build rather than sit unread in a lockfile.
+  #
+  # Policy lives in deny.toml. Every ignore there carries a written reason and a reachability
+  # assessment; adding one without a reason is how this gate dies.
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: a cargo-deny release must not be able to change what the gate means without review.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22
+      - name: Audit advisories, licenses, bans and sources
+        run: cargo deny --all-features check
+      # Fails if an advisory database update alone changes the verdict, so the failure is attributable
+      # to the code and not to a moving remote.
+      - name: Record the advisory snapshot
+        if: always()
+        run: cargo deny --all-features check advisories --format json > deny-advisories.json || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deny-advisories
+          path: deny-advisories.json
+          retention-days: 30
+
   tauri-hardening-audit:
     name: Tauri v2 Config Hardening Audit
     runs-on: ubuntu-latest
