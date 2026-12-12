@@ -5,6 +5,7 @@
 
 pub mod dns;
 pub mod headers;
+pub mod local_ai;
 pub mod target;
 pub mod tls;
 
@@ -12,6 +13,9 @@ use std::time::Duration;
 
 use sec_kit_core::{AuditRun, Profile, Severity};
 
+pub use local_ai::{
+    AI_RUNTIMES, ProbeOutcome, local_ai_findings, probe_loopback, runtime_for_port,
+};
 pub use target::{TargetError, normalize_domain};
 
 /// Timeout and port configuration shared by all probes.

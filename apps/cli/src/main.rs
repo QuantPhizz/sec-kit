@@ -671,12 +671,14 @@ fn apply(args: ApplyArgs) -> Result<bool> {
     }
 
     // Pre-apply sanitized baseline, captured before any file is touched.
+    // Both scans share one option set with active probing disabled: the grade
+    // delta must reflect the fix, not a runtime that restarted mid-command.
     let before = if args.verify {
         Some(remediation_scan(
             profile,
             Some(&workspace),
             ScanSurface::Cli,
-            &RemediationScanOptions::default(),
+            &RemediationScanOptions::offline(),
         ))
     } else {
         None
@@ -697,7 +699,7 @@ fn apply(args: ApplyArgs) -> Result<bool> {
             profile,
             Some(&workspace),
             ScanSurface::Cli,
-            &RemediationScanOptions::default(),
+            &RemediationScanOptions::offline(),
         );
         let before = before.sanitized();
         let after = after.sanitized();

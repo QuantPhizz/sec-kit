@@ -427,9 +427,7 @@ pub fn parse_instructions(contents: &str) -> Vec<Instruction> {
             Some((_, buffer)) => {
                 buffer.push(' ');
                 buffer.push_str(body);
-                if !continued
-                    && let Some((start, full)) = pending.take()
-                {
+                if !continued && let Some((start, full)) = pending.take() {
                     push_instruction(&mut instructions, start, &full);
                 }
             }

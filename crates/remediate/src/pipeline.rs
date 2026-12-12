@@ -39,6 +39,9 @@ pub struct RemediationScanOptions {
     pub apply_policy: bool,
     /// Apply the compliance crosswalk to every finding before returning.
     pub apply_crosswalk: bool,
+    /// Run the bounded loopback probe for `MCP-012`. Never enabled for
+    /// `Profile::Family` or an offline-only run.
+    pub probe_local_ai: bool,
 }
 
 impl Default for RemediationScanOptions {
@@ -47,6 +50,17 @@ impl Default for RemediationScanOptions {
             include_host: true,
             apply_policy: true,
             apply_crosswalk: true,
+            probe_local_ai: true,
+        }
+    }
+}
+
+impl RemediationScanOptions {
+    /// Offline variant: no active local probing.
+    pub fn offline() -> Self {
+        Self {
+            probe_local_ai: false,
+            ..Self::default()
         }
     }
 }
@@ -72,6 +86,15 @@ pub fn remediation_scan(
         let mut host = AuditRun::new();
         host.merge(sec_kit_os_adapters::current().audit(profile));
         absorb(&mut report, host);
+
+        // MCP-012: passive socket-table read always runs; the active loopback
+        // probe is gated on `probe_local_ai` so family/offline never touches a
+        // socket. Wildcard binds are reported from the table alone.
+        if !matches!(profile, Profile::Family) {
+            report
+                .findings
+                .extend(local_ai_surface(profile, options.probe_local_ai));
+        }
     }
 
     if let Some(workspace) = workspace {
@@ -137,6 +160,58 @@ pub fn remediation_findings(
         .cloned()
         .collect();
     (report, actionable)
+}
+
+/// `MCP-012` host surface: wildcard binds from the socket table (no I/O) plus,
+/// only when explicitly allowed, a bounded loopback probe per AI port.
+fn local_ai_surface(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding> {
+    let listeners = sec_kit_os_adapters::current().list_listening_ports();
+    let mut wildcard: Vec<(u16, String)> = Vec::new();
+    let mut candidates: Vec<u16> = Vec::new();
+
+    for listener in &listeners {
+        let Some(runtime) = sec_kit_net_probes::runtime_for_port(listener.port) else {
+            continue;
+        };
+        if is_wildcard_address(&listener.address) {
+            wildcard.push((listener.port, listener.address.clone()));
+        } else if is_loopback_address(&listener.address) {
+            candidates.push(runtime.port);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    let mut loopback_results: Vec<(u16, sec_kit_net_probes::ProbeOutcome)> = Vec::new();
+    if probe && !candidates.is_empty() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            runtime.block_on(async {
+                for port in candidates {
+                    let path = sec_kit_net_probes::runtime_for_port(port)
+                        .map(|r| r.inventory_path)
+                        .unwrap_or("/");
+                    let outcome = sec_kit_net_probes::probe_loopback(port, path).await;
+                    loopback_results.push((port, outcome));
+                }
+            });
+        }
+    }
+
+    let _ = profile;
+    sec_kit_net_probes::local_ai_findings(&wildcard, &loopback_results)
+}
+
+fn is_wildcard_address(address: &str) -> bool {
+    let trimmed = address.trim().trim_matches(['[', ']']);
+    trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "*" || trimmed.is_empty()
+}
+
+fn is_loopback_address(address: &str) -> bool {
+    let trimmed = address.trim().trim_matches(['[', ']']);
+    trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.starts_with("127.")
 }
 
 fn absorb(report: &mut ScanReport, run: AuditRun) {
@@ -259,6 +334,7 @@ mod tests {
                 include_host: false,
                 apply_policy: false,
                 apply_crosswalk: true,
+                probe_local_ai: false,
             },
         );
         assert!(report.findings.is_empty());

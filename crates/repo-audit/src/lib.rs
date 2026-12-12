@@ -1,5 +1,6 @@
 //! Repository audit: AI/MCP configuration, secrets, crypto, auth, sandbox.
 
+pub mod agentic;
 pub mod ai_stack;
 pub mod ci_workflows;
 pub mod config;

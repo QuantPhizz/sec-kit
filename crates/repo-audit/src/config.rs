@@ -316,6 +316,43 @@ fn check_mcp_servers(document: &Value, relative: &Path, findings: &mut Vec<Findi
     }
 }
 
+/// URL-valued `args` entries, excluding any package-registry value.
+///
+/// `npx --registry http://index` is a package index, not an MCP transport, so
+/// MCP-013 owns it. Claiming it here too would double-report one concern as both
+/// a plaintext transport and an unverified registry.
+fn registry_excluded_urls(server: &serde_json::Map<String, Value>) -> Vec<&str> {
+    let args: Vec<&str> = server
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut urls = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index];
+        if let Some(value) = arg.strip_prefix("--registry=") {
+            // `--registry=<url>`: the value is inside this element.
+            let _ = value;
+            index += 1;
+            continue;
+        }
+        if arg == "--registry" {
+            // The next element is the registry URL; skip it.
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            urls.push(arg);
+        }
+        index += 1;
+    }
+    urls
+}
+
 fn check_transport_urls(document: &Value, relative: &Path, findings: &mut Vec<Finding>) {
     let Some(servers) = document
         .get("mcpServers")
@@ -332,15 +369,7 @@ fn check_transport_urls(document: &Value, relative: &Path, findings: &mut Vec<Fi
         let urls: Vec<&str> = ["url", "serverUrl", "sseUrl", "httpUrl"]
             .into_iter()
             .filter_map(|key| server.get(key).and_then(Value::as_str))
-            .chain(
-                server
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter(|arg| arg.starts_with("http://") || arg.starts_with("https://")),
-            )
+            .chain(registry_excluded_urls(server))
             .collect();
         let has_auth_config = server
             .get("headers")

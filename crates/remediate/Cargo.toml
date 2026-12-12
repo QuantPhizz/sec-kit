@@ -11,6 +11,7 @@ description = "Safe, reversible remediation engine for sec-kit"
 
 [dependencies]
 sec-kit-core.workspace = true
+sec-kit-net-probes.workspace = true
 sec-kit-os-adapters.workspace = true
 sec-kit-repo-audit.workspace = true
 sec-kit-report.workspace = true
@@ -21,6 +22,7 @@ keyring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
