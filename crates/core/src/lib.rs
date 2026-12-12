@@ -11,6 +11,7 @@ pub mod policy;
 pub mod profile;
 pub mod redact;
 pub mod report;
+pub mod tls;
 
 pub use check::{AuditCheck, AuditRun, CheckContext, CheckOutcome, run_checks};
 pub use config::ScanConfig;
@@ -25,6 +26,7 @@ pub use redact::{
     scrub_sensitive, shannon_entropy_bits_per_char,
 };
 pub use report::{ScanReport, SeverityCounts, ToolInfo};
+pub use tls::{TLS_VERIFICATION_FLIPS, flip_tls_verification, has_flippable_tls_literal};
 
 /// Schema version emitted by JSON/SARIF/MCP surfaces.
 pub const SCHEMA_VERSION: &str = "1.0";

@@ -21,6 +21,10 @@ pub struct SnapshotEntry {
     pub pre_sha256: String,
     pub post_sha256: String,
     pub posix_mode: Option<u32>,
+    /// Mode observed after `apply`. Non-`None` values let `undo` detect mode
+    /// drift and restore `posix_mode` even when file bytes never changed.
+    #[serde(default)]
+    pub post_posix_mode: Option<u32>,
     /// True when the target existed before this transaction. When false, `undo`
     /// deletes the newly created file instead of restoring backup bytes.
     #[serde(default = "default_true")]
@@ -116,6 +120,7 @@ impl SnapshotTransaction {
             // Filled in by `record_post` after a successful write.
             post_sha256: String::new(),
             posix_mode,
+            post_posix_mode: None,
             existed_before: true,
         });
         Ok(backup_path)
@@ -141,6 +146,7 @@ impl SnapshotTransaction {
                 pre_sha256: String::new(),
                 post_sha256: String::new(),
                 posix_mode: None,
+                post_posix_mode: None,
                 existed_before: false,
             });
         }
@@ -159,6 +165,7 @@ impl SnapshotTransaction {
             .find(|entry| entry.target_path == target)
             .context("record_post called without a matching capture")?;
         entry.post_sha256 = post_sha256;
+        entry.post_posix_mode = file_mode(target);
         Ok(())
     }
 
@@ -311,6 +318,23 @@ pub fn undo_at(root: &Path, snapshot_id: &str, force: bool) -> Result<UndoOutcom
         {
             fs::create_dir_all(parent).ok();
         }
+
+        // Mode-only transactions leave the bytes untouched, so restoring them is
+        // a permission change, not a rewrite. Detect that case explicitly so a
+        // chmod-only fix never rewrites a file the user may have edited.
+        if entry.pre_sha256 == entry.post_sha256 {
+            let drifted = entry
+                .post_posix_mode
+                .is_some_and(|post| file_mode(&entry.target_path) == Some(post));
+            if drifted || entry.target_path.exists() {
+                if let Some(mode) = entry.posix_mode {
+                    set_mode(&entry.target_path, mode)?;
+                }
+                restored.push(entry.target_path.clone());
+                continue;
+            }
+        }
+
         atomic_write_owner_only(&entry.target_path, &bytes)?;
         if let Some(mode) = entry.posix_mode {
             set_mode(&entry.target_path, mode)?;
@@ -449,7 +473,7 @@ fn random_suffix() -> String {
 }
 
 #[cfg(unix)]
-fn file_mode(path: &Path) -> Option<u32> {
+pub fn file_mode(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
         .ok()
@@ -457,19 +481,19 @@ fn file_mode(path: &Path) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn file_mode(_path: &Path) -> Option<u32> {
+pub fn file_mode(_path: &Path) -> Option<u32> {
     None
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
+pub fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 

@@ -163,7 +163,9 @@ fn scan_dockerfile(relative: &Path, contents: &str, findings: &mut Vec<Finding>)
                     .with_location(relative.display().to_string())
                     .with_remediation(
                         "Create a dedicated unprivileged user and add `USER nonroot` before ENTRYPOINT/CMD.",
-                    ),
+                    )
+                    // Deterministic: insert one `USER` line before ENTRYPOINT/CMD.
+                    .auto_fixable(),
                 );
             }
             Some((line_no, user)) if is_root_user(&user) => {
@@ -180,7 +182,9 @@ fn scan_dockerfile(relative: &Path, contents: &str, findings: &mut Vec<Finding>)
                     .with_location(format!("{}:{line_no}", relative.display()))
                     .with_remediation(
                         "Switch to a non-root numeric UID or named user in the final stage.",
-                    ),
+                    )
+                    // Deterministic: rewrite the single `USER root` line.
+                    .auto_fixable(),
                 );
             }
             _ => {}

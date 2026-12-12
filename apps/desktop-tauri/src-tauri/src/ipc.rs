@@ -1142,6 +1142,7 @@ mod tests {
                 pre_sha256: "00".to_owned(),
                 post_sha256: "11".to_owned(),
                 posix_mode: Some(0o600),
+                post_posix_mode: None,
                 existed_before: true,
             }],
         };

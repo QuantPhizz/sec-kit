@@ -429,6 +429,63 @@ mod tests {
     }
 
     #[test]
+    fn preview_patch_is_read_only_and_covers_the_new_repo_remediators() {
+        let workspace =
+            std::env::temp_dir().join(format!("sec-kit-mcp-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let workflows = workspace.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let workflow = workflows.join("ci.yml");
+        let original = "name: ci\non: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n";
+        std::fs::write(&workflow, original).unwrap();
+
+        let remediators = sec_kit_remediate::default_remediators(&workspace, &workspace);
+        let ids: Vec<&str> = remediators.iter().map(|r| r.id()).collect();
+        for expected in [
+            "action-sha-pinning",
+            "dockerfile-hardener",
+            "tls-verify-fix",
+            "config-permission-hardener",
+            "gitignore-env-hardener",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "missing remediator {expected}: {ids:?}"
+            );
+        }
+
+        let finding = Finding::new(
+            "CI-001",
+            "mutable tag",
+            Severity::Medium,
+            Domain::CodeSecurity,
+        )
+        .with_technical_detail("1 unpinned action(s): actions/checkout@v4")
+        .with_location(".github/workflows/ci.yml:7")
+        .auto_fixable();
+
+        let actions = plan_all(
+            &remediators,
+            std::slice::from_ref(&finding),
+            Profile::Agency,
+        )
+        .expect("planning should succeed");
+        assert!(
+            actions.iter().any(|a| a.action_id == "action-sha-pinning"),
+            "preview_patch must surface the pinning diff: {actions:?}"
+        );
+
+        // The whole point: a preview never mutates the workspace.
+        assert_eq!(
+            std::fs::read_to_string(&workflow).unwrap(),
+            original,
+            "preview_patch must not write to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
     fn server_info_identifies_sec_kit() {
         let info = SecKitMcpServer::new().get_info();
         assert_eq!(info.server_info.name, "sec-kit");

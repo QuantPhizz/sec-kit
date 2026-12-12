@@ -1,5 +1,6 @@
 //! Deterministic, reversible hardening actions (Spec 04 §3.4).
 
+pub mod code_fixes;
 pub mod diff;
 pub mod pipeline;
 pub mod snapshot;
@@ -834,6 +835,14 @@ pub fn default_remediators_with_store<'a>(
             workspace.display().to_string(),
         )));
         list.push(Box::new(GitignoreEnvHardener::new(workspace)));
+        list.push(Box::new(code_fixes::ActionShaPinningRemediator::new(
+            workspace,
+        )));
+        list.push(Box::new(code_fixes::DockerfileHardener::new(workspace)));
+        list.push(Box::new(code_fixes::TlsVerifyFixRemediator::new(workspace)));
+        list.push(Box::new(code_fixes::ConfigPermissionHardener::new(
+            workspace,
+        )));
         list.push(Box::new(solutions::LocalAiBindLockRemediator::new(
             workspace.join(".env"),
         )));

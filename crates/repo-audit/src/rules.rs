@@ -147,6 +147,8 @@ struct Hit {
     line: usize,
     snippet: String,
     count: usize,
+    /// True when at least one matched line has a deterministic literal fix.
+    auto_fixable: bool,
 }
 
 /// Scan one text file for static rules and literal credentials.
@@ -180,6 +182,7 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
                         line: line_number,
                         snippet: detail.clone(),
                         count: 1,
+                        auto_fixable: false,
                     });
                 }
             }
@@ -199,13 +202,18 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
             } else {
                 truncate(line.trim(), 160)
             };
+            let fixable = sec_kit_core::has_flippable_tls_literal(line);
             hits.entry(rule.id)
-                .and_modify(|hit| hit.count += 1)
+                .and_modify(|hit| {
+                    hit.count += 1;
+                    hit.auto_fixable |= fixable;
+                })
                 .or_insert(Hit {
                     rule,
                     line: line_number,
                     snippet,
                     count: 1,
+                    auto_fixable: fixable,
                 });
         }
 
@@ -218,6 +226,7 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
                 line: line_number,
                 snippet: format!("literal value assigned to `{key}`"),
                 count: 1,
+                auto_fixable: false,
             });
         }
     }
@@ -251,7 +260,11 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
             if hit.rule.id == "SECRET-001" || hit.rule.id == "SECRET-003" {
                 finding = finding.with_compliance_tag("rotate-immediately");
             }
-            if hit.rule.id == "SECRET-003" && is_env_file(relative) {
+            // Only `.env` findings have a deterministic keychain/gitignore fix;
+            // a token embedded in source code needs a human edit.
+            let env_secret =
+                matches!(hit.rule.id, "SECRET-001" | "SECRET-003") && is_env_file(relative);
+            if env_secret || (hit.rule.id == "PQ-009" && hit.auto_fixable) {
                 finding = finding.auto_fixable();
             }
             finding
@@ -548,6 +561,53 @@ mod tests {
             assert!(!rendered.contains("3X8K9P2M4"), "{rendered}");
             assert!(!rendered.contains("51AbCdEf"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn pq_009_is_auto_fixable_only_for_rewritable_literals() {
+        let flippable = scan_text(
+            Path::new("client.rs"),
+            "let c = reqwest::Client::builder().danger_accept_invalid_certs(true).build();\n",
+        );
+        let hit = flippable
+            .iter()
+            .find(|f| f.rule_id == "PQ-009")
+            .expect("PQ-009 should fire");
+        assert!(
+            hit.auto_fixable,
+            "a literal flip has a deterministic remediator"
+        );
+
+        // Forms that need judgement must stay manual.
+        for source in [
+            "NODE_TLS_REJECT_UNAUTHORIZED=0\n",
+            "ctx = ssl.create_default_context(); ctx.verify_mode = ssl.CERT_NONE\n",
+        ] {
+            let findings = scan_text(Path::new("client.py"), source);
+            for finding in findings.iter().filter(|f| f.rule_id == "PQ-009") {
+                assert!(
+                    !finding.auto_fixable,
+                    "`{source}` must not be marked auto-fixable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secret_003_in_source_code_is_not_auto_fixable() {
+        let source = format!(
+            "const K: &str = \"sk-proj-{}\";\n",
+            "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+        );
+        let findings = scan_text(Path::new("src/config.rs"), &source);
+        let hit = findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET-003")
+            .expect("provider token should be found");
+        assert!(
+            !hit.auto_fixable,
+            "an in-source token needs a human edit, not an automatic rewrite"
+        );
     }
 
     #[test]

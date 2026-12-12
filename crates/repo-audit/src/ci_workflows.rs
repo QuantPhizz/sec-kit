@@ -175,7 +175,10 @@ pub fn scan_file(relative: &Path, contents: &str) -> Vec<Finding> {
             .with_location(format!("{}:{first_unpinned_line}", relative.display()))
             .with_remediation(
                 "Pin `uses:` references to an immutable 40-character commit SHA with a `# vX.Y.Z` version comment.",
-            ),
+            )
+            // Deterministic for refs in the audited pin table; unknown refs are
+            // still rewritten to manual pins by the remediator, never guessed.
+            .auto_fixable(),
         );
     }
 
