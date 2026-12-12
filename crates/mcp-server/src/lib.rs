@@ -405,6 +405,30 @@ mod tests {
     }
 
     #[test]
+    fn json_result_scrubs_every_new_provider_token_kind() {
+        let tokens = vec![
+            format!("{}{}", "sk-proj-", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"),
+            format!("{}{}", "sk-ant-", "api03_AbCdEfGhIjKlMnOpQrStUvWx"),
+            format!("{}{}", "ghp_", "AbCdEf1234567890GhIjKlMnOpQrStUv"),
+            format!("{}{}", "github_pat_", "11ABCDEFG0123456789_abcdefghij"),
+            format!("{}{}", "AKIA", "3X8K9P2M4Q7R5T1V"),
+            format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz1234"),
+            format!("{}{}", "SG.", "AbCdEf1234567890GhIjKl."),
+            format!("{}{}", "npm_", "aBcDeFgHiJkLmNoPqRsTuVwX"),
+            format!("{}{}", "cf_", "AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"),
+        ];
+        let value = serde_json::json!({
+            "technical_detail": tokens.join(" "),
+            "location": "/Users/alice/app/.env:3",
+        });
+        let text = SecKitMcpServer::json_result(&value).unwrap();
+        for token in &tokens {
+            assert!(!text.contains(token), "mcp output leaked {token}");
+        }
+        assert!(!text.contains("alice"));
+    }
+
+    #[test]
     fn server_info_identifies_sec_kit() {
         let info = SecKitMcpServer::new().get_info();
         assert_eq!(info.server_info.name, "sec-kit");

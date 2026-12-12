@@ -197,16 +197,12 @@ impl Remediator for SshPqHardener {
         if current == updated {
             return Ok(());
         }
-        if target.exists() {
-            tx.capture(target)?;
-        }
+        tx.capture_or_create(target)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         atomic_write_owner_only(target, updated.as_bytes())?;
-        if target.exists() {
-            tx.record_post(target)?;
-        }
+        tx.record_post(target)?;
         Ok(())
     }
 }
@@ -318,13 +314,9 @@ impl Remediator for GitSshSignHardener {
         if current == updated {
             return Ok(());
         }
-        if target.exists() {
-            tx.capture(target)?;
-        }
+        tx.capture_or_create(target)?;
         atomic_write_owner_only(target, updated.as_bytes())?;
-        if target.exists() {
-            tx.record_post(target)?;
-        }
+        tx.record_post(target)?;
         Ok(())
     }
 }
@@ -529,7 +521,10 @@ impl Remediator for KeychainMigrator<'_> {
     }
 
     fn can_handle(&self, finding: &Finding) -> bool {
-        finding.rule_id == "SECRET-001"
+        matches!(
+            finding.rule_id.as_str(),
+            "SECRET-001" | "SECRET-003" | "SECRET-004"
+        )
     }
 
     fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
@@ -605,12 +600,17 @@ pub fn redact_env_secrets(contents: &str) -> (String, Vec<(String, String)>) {
             .trim()
             .to_owned();
         let value = raw_value.trim().trim_matches('"').trim_matches('\'');
-        let is_secret = SECRET_KEYS.contains(&key.as_str()) || key.ends_with("_API_KEY");
-        let looks_real = value.len() >= 16
-            && !is_comment
+        let has_known_token = sec_kit_core::match_secret_token_kind(value.as_bytes()).is_some();
+        let is_secret = has_known_token
+            || SECRET_KEYS.contains(&key.as_str())
+            || key.ends_with("_API_KEY")
+            || sec_kit_core::is_sensitive_key(&key);
+        let looks_real = !is_comment
+            && !value.is_empty()
             && !value.contains("${")
             && !value.starts_with("sec-kit://")
-            && !value.to_ascii_lowercase().contains("your");
+            && !is_env_placeholder(value)
+            && (has_known_token || value.len() >= 12);
 
         if is_secret && looks_real {
             out.push_str(&format!("{key}=sec-kit://keychain/{key}\n"));
@@ -622,6 +622,139 @@ pub fn redact_env_secrets(contents: &str) -> (String, Vec<(String, String)>) {
     }
 
     (out, moved)
+}
+
+fn is_env_placeholder(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "example",
+        "changeme",
+        "replace",
+        "placeholder",
+        "your",
+        "dummy",
+        "sample",
+        "todo",
+        "<token>",
+        "<secret>",
+        "<api",
+        "xxxx",
+        "redacted",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+// --------------------------------------------------- .gitignore .env hardener
+
+/// Ensures `.env` and `.env.*` (preserving `!.env.example`) are ignored by `.gitignore`.
+pub struct GitignoreEnvHardener {
+    pub workspace: PathBuf,
+}
+
+impl GitignoreEnvHardener {
+    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+        }
+    }
+
+    fn target(&self) -> PathBuf {
+        self.workspace.join(".gitignore")
+    }
+}
+
+/// Idempotently append `.env` / `.env.*` / `!.env.example` rules to `.gitignore`.
+pub fn ensure_env_gitignored(contents: &str) -> String {
+    let existing: Vec<&str> = contents.lines().map(str::trim).collect();
+    let has_env = existing
+        .iter()
+        .any(|line| *line == ".env" || *line == "/.env");
+    let has_env_glob = existing
+        .iter()
+        .any(|line| *line == ".env.*" || *line == "/.env.*");
+    let has_example_negation = existing
+        .iter()
+        .any(|line| *line == "!.env.example" || *line == "!.env.template");
+
+    if has_env && has_env_glob {
+        return contents.to_owned();
+    }
+
+    let mut out = contents.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str("# Environment secrets (added by sec-kit)\n");
+    if !has_env {
+        out.push_str(".env\n");
+    }
+    if !has_env_glob {
+        out.push_str(".env.*\n");
+    }
+    if !has_example_negation {
+        out.push_str("!.env.example\n");
+    }
+    out
+}
+
+impl Remediator for GitignoreEnvHardener {
+    fn id(&self) -> &'static str {
+        "gitignore-env-hardener"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Starter
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        finding.rule_id == "SECRET-004"
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) {
+            return Ok(None);
+        }
+        let target = self.target();
+        let current = std::fs::read_to_string(&target).unwrap_or_default();
+        let updated = ensure_env_gitignored(&current);
+        if updated == current {
+            return Ok(None);
+        }
+        let diff = unified_diff(&current, &updated, &display_path(&target), 3);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: self.min_profile(),
+            description: "Add `.env` and `.env.*` (keeping `!.env.example`) to `.gitignore`"
+                .to_owned(),
+            target_path: Some(target),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("gitignore action has no target path")?;
+        let current = std::fs::read_to_string(target).unwrap_or_default();
+        let updated = ensure_env_gitignored(&current);
+        if updated == current {
+            return Ok(());
+        }
+        tx.capture_or_create(target)?;
+        atomic_write_owner_only(target, updated.as_bytes())?;
+        tx.record_post(target)?;
+        Ok(())
+    }
 }
 
 /// Parse an `.env` file and resolve any `sec-kit://keychain/<ACCOUNT>` (or
@@ -683,27 +816,33 @@ pub(crate) fn display_path(path: &Path) -> String {
     text
 }
 
-/// Default remediator set for a profile.
-pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remediator>> {
-    let mut list: Vec<Box<dyn Remediator>> = vec![
-        Box::new(KeychainMigrator::new(
+/// Default remediator set for a session, with an injectable [`KeyStore`].
+///
+/// Shared by CLI, Desktop IPC, and MCP `preview_patch` so all three surfaces
+/// expose the exact same remediation set.
+pub fn default_remediators_with_store<'a>(
+    home: &Path,
+    workspace: Option<&Path>,
+    store: &'a dyn KeyStore,
+) -> Vec<Box<dyn Remediator + 'a>> {
+    let mut list: Vec<Box<dyn Remediator + 'a>> = Vec::new();
+    if let Some(workspace) = workspace {
+        list.push(Box::new(KeychainMigrator::new(
             workspace.join(".env"),
-            &OsKeychain,
+            store,
             workspace.display().to_string(),
-        )),
-        Box::new(solutions::LocalAiBindLockRemediator::new(
-            workspace.join(".env"),
-        )),
-        Box::new(solutions::StartupQuarantineRemediator::new(home)),
-        Box::new(SshPqHardener::new(home)),
-        Box::new(GitSshSignHardener::new(home)),
-    ];
-    for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
-        list.push(Box::new(solutions::McpRootHardener::new(
-            mcp_cfg, workspace,
         )));
+        list.push(Box::new(GitignoreEnvHardener::new(workspace)));
+        list.push(Box::new(solutions::LocalAiBindLockRemediator::new(
+            workspace.join(".env"),
+        )));
+        for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
+            list.push(Box::new(solutions::McpRootHardener::new(
+                mcp_cfg, workspace,
+            )));
+        }
     }
-    for ai_cfg in solutions::discover_ai_config_files(home, Some(workspace)) {
+    for ai_cfg in solutions::discover_ai_config_files(home, workspace) {
         list.push(Box::new(solutions::McpRunnerConsentHardener::new(
             ai_cfg.clone(),
         )));
@@ -712,7 +851,15 @@ pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remedia
             ai_cfg,
         )));
     }
+    list.push(Box::new(solutions::StartupQuarantineRemediator::new(home)));
+    list.push(Box::new(SshPqHardener::new(home)));
+    list.push(Box::new(GitSshSignHardener::new(home)));
     list
+}
+
+/// Default remediator set for a workspace using the OS keychain.
+pub fn default_remediators(home: &Path, workspace: &Path) -> Vec<Box<dyn Remediator>> {
+    default_remediators_with_store(home, Some(workspace), &OsKeychain)
 }
 
 /// Plan every applicable action for a finding set, deduplicated by `(action_id, target_path)`.
@@ -761,6 +908,15 @@ pub fn apply_all(
     remediators: &[Box<dyn Remediator + '_>],
     actions: &[PlannedAction],
 ) -> Result<PathBuf> {
+    apply_all_at(&snapshot::default_root(), remediators, actions)
+}
+
+/// Apply planned actions atomically under an explicit snapshot root (used by tests).
+pub fn apply_all_at(
+    snapshot_root: &Path,
+    remediators: &[Box<dyn Remediator + '_>],
+    actions: &[PlannedAction],
+) -> Result<PathBuf> {
     if actions.is_empty() {
         bail!("no actions to apply");
     }
@@ -768,7 +924,7 @@ pub fn apply_all(
         .iter()
         .map(|action| action.action_id.clone())
         .collect();
-    let mut tx = SnapshotTransaction::begin(action_ids)?;
+    let mut tx = SnapshotTransaction::begin_at(snapshot_root, action_ids)?;
     for action in actions {
         let Some(remediator) = remediators
             .iter()
@@ -794,6 +950,18 @@ pub fn preview_only(rule_id: &str) -> Result<serde_json::Value> {
             "read_only_preview": true,
             "target": "~/.ssh/config",
             "suggested_block": format!("Host *\n  KexAlgorithms {PQ_KEX}\n  HashKnownHosts yes\n  AddKeysToAgent yes\n")
+        }),
+        "SECRET-003" => serde_json::json!({
+            "rule_id": "SECRET-003",
+            "read_only_preview": true,
+            "target": ".env",
+            "suggested_diff": "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-OPENAI_API_KEY=<redacted>\n+OPENAI_API_KEY=sec-kit://keychain/OPENAI_API_KEY\n"
+        }),
+        "SECRET-004" => serde_json::json!({
+            "rule_id": "SECRET-004",
+            "read_only_preview": true,
+            "target": ".gitignore",
+            "suggested_diff": "--- a/.gitignore\n+++ b/.gitignore\n@@ -0,0 +1,4 @@\n+# Environment secrets (added by sec-kit)\n+.env\n+.env.*\n+!.env.example\n"
         }),
         "EDGE-001" => serde_json::json!({
             "rule_id": "EDGE-001",
@@ -1118,6 +1286,71 @@ mod tests {
 
         snapshot::undo_at(&snap_root, &snap_id, false).unwrap();
         assert_eq!(std::fs::read_to_string(&env_path).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn keychain_and_gitignore_remediators_handle_secret_003_and_004_round_trip() {
+        let sandbox =
+            std::env::temp_dir().join(format!("sec-kit-add1-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let snap_root = sandbox.join("snaps");
+        let env_path = sandbox.join(".env");
+        let gitignore_path = sandbox.join(".gitignore");
+
+        let fake_ghp = format!("{}{}", "ghp_", "AbCdEf1234567890GhIjKlMnOpQrStUv");
+        let fake_stripe = format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz1234");
+        let original_env = format!(
+            "GITHUB_TOKEN={fake_ghp}\nPAYMENTS_SECRET={fake_stripe}\nPUBLIC_URL=https://example.com\n"
+        );
+        std::fs::write(&env_path, &original_env).unwrap();
+        assert!(!gitignore_path.exists());
+
+        let store = MemoryKeyStore::default();
+        let remediators = default_remediators_with_store(&sandbox, Some(&sandbox), &store);
+        let findings = vec![
+            Finding::named("SECRET-003", "Provider token", Severity::Critical)
+                .with_min_profile(Profile::Starter)
+                .auto_fixable(),
+            Finding::named("SECRET-004", "Unignored .env", Severity::High)
+                .with_min_profile(Profile::Starter)
+                .auto_fixable(),
+        ];
+
+        let actions = plan_all(&remediators, &findings, Profile::Starter).unwrap();
+        assert!(actions.iter().any(|a| a.action_id == "keychain-migrator"));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.action_id == "gitignore-env-hardener")
+        );
+        for action in &actions {
+            assert!(!action.unified_diff.contains(&fake_ghp));
+            assert!(!action.unified_diff.contains(&fake_stripe));
+        }
+
+        let snap_dir = apply_all_at(&snap_root, &remediators, &actions).unwrap();
+        let snap_id = snap_dir.file_name().unwrap().to_string_lossy().into_owned();
+
+        let new_env = std::fs::read_to_string(&env_path).unwrap();
+        assert!(new_env.contains("GITHUB_TOKEN=sec-kit://keychain/GITHUB_TOKEN"));
+        assert!(new_env.contains("PAYMENTS_SECRET=sec-kit://keychain/PAYMENTS_SECRET"));
+        assert!(new_env.contains("PUBLIC_URL=https://example.com"));
+        assert!(!new_env.contains(&fake_ghp));
+
+        let new_gitignore = std::fs::read_to_string(&gitignore_path).unwrap();
+        assert!(new_gitignore.contains(".env\n"));
+        assert!(new_gitignore.contains(".env.*\n"));
+        assert!(new_gitignore.contains("!.env.example\n"));
+
+        snapshot::undo_at(&snap_root, &snap_id, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&env_path).unwrap(), original_env);
+        assert!(
+            !gitignore_path.exists(),
+            "newly created .gitignore should be removed on undo"
+        );
 
         let _ = std::fs::remove_dir_all(&sandbox);
     }

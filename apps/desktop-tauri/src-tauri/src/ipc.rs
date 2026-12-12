@@ -1110,6 +1110,7 @@ mod tests {
                 pre_sha256: "00".to_owned(),
                 post_sha256: "11".to_owned(),
                 posix_mode: Some(0o600),
+                existed_before: true,
             }],
         };
         let scrubbed = sanitize_manifest(manifest);
@@ -1515,7 +1516,9 @@ mod tests {
         }))
         .expect("scan should succeed");
         assert!(
-            scan.findings.iter().any(|f| f.rule_id == "SECRET-001"),
+            scan.findings
+                .iter()
+                .any(|f| f.rule_id == "SECRET-001" || f.rule_id == "SECRET-003"),
             "project .env secret must be found"
         );
 
@@ -1523,7 +1526,7 @@ mod tests {
         let actions = preview_remediation_with(
             PreviewRemediationRequest {
                 profile: Profile::Starter,
-                finding_ids: vec!["SECRET-001".to_owned()],
+                finding_ids: vec!["SECRET-003".to_owned()],
                 repo_path: Some(repo_path.clone()),
             },
             &store,

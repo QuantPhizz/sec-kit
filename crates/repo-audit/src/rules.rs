@@ -161,12 +161,28 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
 
     let mut hits: BTreeMap<&'static str, Hit> = BTreeMap::new();
     let mut credential: Option<Hit> = None;
+    let mut provider: Option<Hit> = None;
 
     for (index, line) in text.lines().enumerate() {
         let line_number = index + 1;
         let lower = line.to_ascii_lowercase();
         if lower.contains("sec-kit:ignore") {
             continue;
+        }
+
+        let provider_detail = provider_secret_detail(line, line_number);
+        if let Some(detail) = &provider_detail {
+            match provider.as_mut() {
+                Some(hit) => hit.count += 1,
+                None => {
+                    provider = Some(Hit {
+                        rule: &PROVIDER_TOKEN_RULE,
+                        line: line_number,
+                        snippet: detail.clone(),
+                        count: 1,
+                    });
+                }
+            }
         }
 
         for rule in RULES {
@@ -193,7 +209,8 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
                 });
         }
 
-        if credential.is_none()
+        if provider_detail.is_none()
+            && credential.is_none()
             && let Some(key) = literal_credential_key(line)
         {
             credential = Some(Hit {
@@ -208,6 +225,7 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
     let mut findings: Vec<Finding> = hits
         .into_values()
         .chain(credential)
+        .chain(provider)
         .map(|hit| {
             let mut finding = Finding::new(
                 hit.rule.id,
@@ -230,8 +248,11 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
             .with_location(format!("{}:{}", relative.display(), hit.line))
             .with_remediation(hit.rule.remediation)
             .with_compliance_tag(hit.rule.tag);
-            if hit.rule.id == "SECRET-001" {
+            if hit.rule.id == "SECRET-001" || hit.rule.id == "SECRET-003" {
                 finding = finding.with_compliance_tag("rotate-immediately");
+            }
+            if hit.rule.id == "SECRET-003" && is_env_file(relative) {
+                finding = finding.auto_fixable();
             }
             finding
         })
@@ -264,6 +285,17 @@ const CREDENTIAL_RULE: ContentRule = ContentRule {
     require_all: false,
     remediation: "Remove the literal, rotate the credential, and load it from the OS keychain or a secrets manager.",
     tag: "hardcoded-secret",
+};
+
+const PROVIDER_TOKEN_RULE: ContentRule = ContentRule {
+    id: "SECRET-003",
+    title: "Provider API key or token is committed",
+    severity: Severity::Critical,
+    domain: Domain::SecretsAtRest,
+    needles: &[],
+    require_all: false,
+    remediation: "Revoke and rotate the token with the provider, then load it from the OS keychain with `sec-kit apply --action keychain-migrator`.",
+    tag: "provider-token",
 };
 
 fn literal_credential_key(line: &str) -> Option<String> {
@@ -316,6 +348,79 @@ fn is_placeholder(value: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+/// `SECRET-003` detail for a single line: a recognized provider token, or a
+/// high-entropy literal bound to a sensitive key name.
+fn provider_secret_detail(line: &str, line_number: usize) -> Option<String> {
+    // `sec-kit://keychain/<KEY>` references are the remediated form.
+    if line.contains("sec-kit://keychain") {
+        return None;
+    }
+    if let Some(kind) = provider_token_kind(line) {
+        return Some(format!("{kind} token detected on line {line_number}"));
+    }
+    high_entropy_assignment(line)
+}
+
+fn is_env_file(relative: &Path) -> bool {
+    let name = relative
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name == ".env" || name.starts_with(".env.")
+}
+
+fn provider_token_kind(line: &str) -> Option<&'static str> {
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let at_boundary = index == 0 || !is_token_byte(bytes[index - 1]);
+        if at_boundary
+            && let Some((kind, len)) = sec_kit_core::match_secret_token_kind(&bytes[index..])
+        {
+            let matched = &line[index..index + len];
+            if !is_placeholder(matched) {
+                return Some(kind);
+            }
+            index += len;
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn high_entropy_assignment(line: &str) -> Option<String> {
+    // `=>` is a match arm or arrow body, not an assignment.
+    if line.contains("=>") {
+        return None;
+    }
+    let (key, value) = line.split_once(['=', ':'])?;
+    let key = key
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '-' || c == ' ');
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || !is_sensitive_key(key)
+    {
+        return None;
+    }
+    let value = value
+        .trim()
+        .trim_start_matches(['"', '\''])
+        .trim_end_matches(['"', '\'', ',', ';'])
+        .trim();
+    if is_placeholder(value) || !sec_kit_core::looks_like_high_entropy_secret(value) {
+        return None;
+    }
+    Some(format!("high-entropy value assigned to `{key}`"))
 }
 
 fn truncate(value: &str, limit: usize) -> String {
@@ -400,5 +505,71 @@ mod tests {
     fn clean_file_has_no_findings() {
         let text = "fn main() { println!(\"hello\"); }\n";
         assert!(scan_text(Path::new("src/main.rs"), text).is_empty());
+    }
+
+    #[test]
+    fn secret_003_detects_provider_tokens_without_leaking_values() {
+        let samples = [
+            format!(
+                "const A = \"sk-proj-{}\";\n",
+                "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+            ),
+            format!(
+                "const B = \"sk-ant-{}\";\n",
+                "api03_AbCdEfGhIjKlMnOpQrStUvWx"
+            ),
+            format!(
+                "const C = \"ghp_{}\";\n",
+                "AbCdEf1234567890GhIjKlMnOpQrStUv"
+            ),
+            format!(
+                "const D = \"github_pat_{}\";\n",
+                "11AAAAAA0_abcdefghijklmnopqrstuvwxyz1234"
+            ),
+            format!("const E = \"AKIA{}\";\n", "3X8K9P2M4Q7R5T1V"),
+            format!(
+                "const F = \"sk_live_{}\";\n",
+                "51AbCdEfGhIjKlMnOpQrStUvWxYz1234"
+            ),
+        ];
+        for (idx, body) in samples.iter().enumerate() {
+            let findings = scan_text(Path::new("src/config.ts"), body);
+            let hit = findings
+                .iter()
+                .find(|f| f.rule_id == "SECRET-003")
+                .unwrap_or_else(|| panic!("sample {idx} missed SECRET-003: {findings:?}"));
+            assert_eq!(hit.severity, Severity::Critical);
+            assert!(
+                !hit.auto_fixable,
+                "source file hit should not be auto-fixable"
+            );
+            let rendered = format!("{:?}", hit.sanitized());
+            assert!(!rendered.contains("a1B2c3D4"), "{rendered}");
+            assert!(!rendered.contains("3X8K9P2M4"), "{rendered}");
+            assert!(!rendered.contains("51AbCdEf"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn secret_003_skips_placeholders_and_marks_env_auto_fixable() {
+        let placeholder = "OPENAI_API_KEY=sk-proj-your-api-key-example-placeholder-value\n";
+        let clean = scan_text(Path::new(".env"), placeholder);
+        assert!(
+            !clean.iter().any(|f| f.rule_id == "SECRET-003"),
+            "{clean:?}"
+        );
+
+        let real_env = format!(
+            "OPENAI_API_KEY=sk-proj-{}\n",
+            "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1H"
+        );
+        let hits = scan_text(Path::new(".env"), &real_env);
+        let hit = hits.iter().find(|f| f.rule_id == "SECRET-003").unwrap();
+        assert!(hit.auto_fixable, ".env SECRET-003 should be auto_fixable");
+        assert!(
+            hit.compliance_tags
+                .iter()
+                .any(|t| t == "rotate-immediately")
+        );
     }
 }

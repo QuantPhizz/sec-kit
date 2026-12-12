@@ -7,6 +7,9 @@ pub mod markdown;
 pub mod pdf;
 pub mod sarif;
 
+#[cfg(test)]
+mod redaction_boundary;
+
 pub use drift::{DriftReport, drift};
 pub use history::HistoryPoint;
 pub use markdown::{to_fleet_markdown, to_markdown};

@@ -31,7 +31,7 @@ const MCP_RULES = [
   "MCP-010",
   "MCP-011",
 ];
-const SECRET_RULES = ["SECRET-001", "SECRET-002"];
+const SECRET_RULES = ["SECRET-001", "SECRET-002", "SECRET-003", "SECRET-004"];
 const STARTER_EXTRA_RULES = ["NET-001", "NET-002", "PERSIST-001"];
 
 function isAiRule(ruleId: string): boolean {

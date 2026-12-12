@@ -34,6 +34,8 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         // Secrets at rest
         "SECRET-001" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
         "SECRET-002" => &["SOC2-CC6.1"],
+        "SECRET-003" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
+        "SECRET-004" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
 
         // Post-quantum cryptography
         "PQ-001" => &["NIST-PQC-203", "NIST-IR-8547"],
@@ -178,6 +180,59 @@ mod tests {
         assert!(tags_for("PQ-002").contains(&"NIST-PQC-203"));
         assert!(tags_for("MCP-001").contains(&"OWASP-AGENTIC-03"));
         assert!(tags_for("FINOPS-001").contains(&"FINOPS-COST-LEAK"));
+        assert!(tags_for("SECRET-003").contains(&"SOC2-CC6.1"));
+        assert!(tags_for("SECRET-003").contains(&"OWASP-AGENTIC-06"));
+        assert!(tags_for("SECRET-004").contains(&"SOC2-CC6.1"));
+        assert!(tags_for("SECRET-004").contains(&"OWASP-AGENTIC-06"));
+    }
+
+    #[test]
+    fn sanitized_provider_tokens_never_leak_across_report_formats() {
+        use sec_kit_core::{Domain, Profile, ScanReport, Severity};
+
+        let raw_tokens = [
+            format!("{}{}", "sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
+            format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz1234"),
+            format!("{}{}", "ghp_", "9876543210AbCdEfGhIjKlMnOpQrStUv"),
+            format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE"),
+            format!(
+                "{}{}",
+                "SG.", "AbCdEfGhIjKlMnOpQrStUv.1234567890abcdef1234567890abcdef"
+            ),
+        ];
+
+        let mut report = ScanReport::new(Profile::Starter, "repo:demo");
+        for tok in &raw_tokens {
+            report.push(
+                Finding::new(
+                    "SECRET-003",
+                    format!("Leaked {tok}"),
+                    Severity::Critical,
+                    Domain::SecretsAtRest,
+                )
+                .with_technical_detail(format!("found {tok} in .env"))
+                .with_location(".env:1"),
+            );
+        }
+        let clean = report.sanitized();
+
+        let json = serde_json::to_string(&clean).unwrap();
+        let sarif = serde_json::to_string(&crate::sarif::to_sarif(&clean)).unwrap();
+        let md = crate::markdown::to_markdown(&clean);
+        for tok in &raw_tokens {
+            assert!(!json.contains(tok), "JSON leaked {tok}");
+            assert!(!sarif.contains(tok), "SARIF leaked {tok}");
+            assert!(!md.contains(tok), "Markdown leaked {tok}");
+        }
+        #[cfg(feature = "pdf")]
+        {
+            let pdf_bytes =
+                crate::pdf::render_pdf(&clean, &crate::pdf::BrandConfig::default()).unwrap();
+            let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+            for tok in &raw_tokens {
+                assert!(!pdf_text.contains(tok), "PDF leaked {tok}");
+            }
+        }
     }
 
     #[test]

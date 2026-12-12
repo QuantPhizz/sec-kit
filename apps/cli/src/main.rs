@@ -774,7 +774,9 @@ fn print_checks() {
     println!(
         "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener" // sec-kit:ignore
     );
-    println!("SECRET-   secrets at rest     SECRET-001 plaintext key, SECRET-002 argv secret");
+    println!(
+        "SECRET-   secrets at rest     SECRET-001 plaintext key, SECRET-002 argv secret, SECRET-003 provider token, SECRET-004 tracked .env"
+    );
     println!(
         "PQ-       crypto & PQ         PQ-001 SSH KEX/ACLs, PQ-002 TLS hybrid, PQ-003 downgrade,"
     );

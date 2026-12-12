@@ -9,6 +9,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+fn default_true() -> bool {
+    true
+}
+
 /// One file captured in a snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotEntry {
@@ -17,6 +21,10 @@ pub struct SnapshotEntry {
     pub pre_sha256: String,
     pub post_sha256: String,
     pub posix_mode: Option<u32>,
+    /// True when the target existed before this transaction. When false, `undo`
+    /// deletes the newly created file instead of restoring backup bytes.
+    #[serde(default = "default_true")]
+    pub existed_before: bool,
 }
 
 /// Snapshot manifest written to `<snapshot>/manifest.json`.
@@ -108,8 +116,35 @@ impl SnapshotTransaction {
             // Filled in by `record_post` after a successful write.
             post_sha256: String::new(),
             posix_mode,
+            existed_before: true,
         });
         Ok(backup_path)
+    }
+
+    /// Capture an existing file or record that `target` did not exist prior to
+    /// this transaction so `undo` removes newly created files cleanly.
+    pub fn capture_or_create(&mut self, target: &Path) -> Result<()> {
+        if self
+            .manifest
+            .entries
+            .iter()
+            .any(|entry| entry.target_path == target)
+        {
+            return Ok(());
+        }
+        if target.exists() {
+            self.capture(target)?;
+        } else {
+            self.manifest.entries.push(SnapshotEntry {
+                target_path: target.to_path_buf(),
+                backup_filename: String::new(),
+                pre_sha256: String::new(),
+                post_sha256: String::new(),
+                posix_mode: None,
+                existed_before: false,
+            });
+        }
+        Ok(())
     }
 
     /// Record the post-image hash for the most recent capture of `target`.
@@ -131,6 +166,10 @@ impl SnapshotTransaction {
     /// this uncommitted snapshot directory. Used by `apply_all` on partial failure.
     pub fn rollback_in_flight(self) {
         for entry in self.manifest.entries.iter().rev() {
+            if !entry.existed_before {
+                let _ = fs::remove_file(&entry.target_path);
+                continue;
+            }
             let backup_path = self.directory.join(&entry.backup_filename);
             if let Ok(original) = fs::read(&backup_path) {
                 let _ = atomic_write_owner_only(&entry.target_path, &original);
@@ -231,14 +270,32 @@ pub fn undo_at(root: &Path, snapshot_id: &str, force: bool) -> Result<UndoOutcom
                 &entry.post_sha256[..12.min(entry.post_sha256.len())]
             );
         }
-        let backup = directory.join(&entry.backup_filename);
-        if !backup.is_file() {
-            bail!("snapshot backup missing: {}", backup.display());
+        if entry.existed_before {
+            let backup = directory.join(&entry.backup_filename);
+            if !backup.is_file() {
+                bail!("snapshot backup missing: {}", backup.display());
+            }
         }
     }
 
     let mut restored = Vec::new();
     for entry in &manifest.entries {
+        if !entry.existed_before {
+            match fs::remove_file(&entry.target_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "cannot remove newly created file {}",
+                            entry.target_path.display()
+                        )
+                    });
+                }
+            }
+            restored.push(entry.target_path.clone());
+            continue;
+        }
         let backup = directory.join(&entry.backup_filename);
         let bytes = fs::read(&backup)
             .with_context(|| format!("cannot read backup {}", backup.display()))?;
@@ -349,7 +406,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn default_root() -> PathBuf {
+pub(crate) fn default_root() -> PathBuf {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(state).join("sec-kit/snapshots");
     }
@@ -899,5 +956,39 @@ mod tests {
         let listed = list_snapshots_at(&root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].snapshot_id, id1);
+    }
+
+    #[test]
+    fn capture_or_create_undo_deletes_newly_created_file_and_old_manifests_deserialize() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.0.join("snaps");
+        let new_file = sandbox.0.join(".gitignore");
+        assert!(!new_file.exists());
+
+        let mut tx = SnapshotTransaction::begin_at(&root, vec!["create".to_owned()]).unwrap();
+        tx.capture_or_create(&new_file).unwrap();
+        atomic_write_owner_only(&new_file, b".env\n").unwrap();
+        tx.record_post(&new_file).unwrap();
+        let id = tx.snapshot_id().to_owned();
+        tx.commit().unwrap();
+
+        assert!(new_file.is_file());
+        let outcome = undo_at(&root, &id, false).unwrap();
+        assert_eq!(outcome.restored, vec![new_file.clone()]);
+        assert!(
+            !new_file.exists(),
+            "newly created file must be deleted on undo"
+        );
+
+        // Backward compatibility: older manifests without `existed_before` default to true.
+        let legacy_json = r#"{
+            "target_path": "/tmp/a",
+            "backup_filename": "abc-a",
+            "pre_sha256": "00",
+            "post_sha256": "11",
+            "posix_mode": 384
+        }"#;
+        let parsed: SnapshotEntry = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.existed_before);
     }
 }

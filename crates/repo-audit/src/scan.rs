@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
-use sec_kit_core::{AuditRun, Finding, Profile};
+use sec_kit_core::{AuditRun, Domain, Finding, Profile, Severity};
 
 use crate::ci_workflows;
 use crate::config;
@@ -105,6 +108,7 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
         });
 
     let mut per_rule: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scanned_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut scanned = 0usize;
 
     for entry in builder.build().filter_map(Result::ok) {
@@ -197,6 +201,7 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
 
         scanned += 1;
         run.checks_run += 1;
+        scanned_paths.insert(relative.to_path_buf());
         for finding in rules::scan_text(relative, &contents) {
             push_capped(
                 &mut run,
@@ -217,6 +222,8 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
         }
     }
 
+    scan_env_exposure(&root, options, &scanned_paths, &mut run, &mut per_rule);
+
     run.findings
         .retain(|finding| profile.includes(finding.min_profile));
     run.findings.sort_by(|a, b| {
@@ -226,6 +233,210 @@ pub fn audit_repo(root: &Path, profile: Profile, options: &RepoAuditOptions) -> 
             .then_with(|| a.location.cmp(&b.location))
     });
     run
+}
+
+/// True when `name` is a secret-bearing `.env` file (excluding checked-in templates).
+pub fn is_secret_env_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" {
+        return true;
+    }
+    if !lower.starts_with(".env.") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | ".env.schema"
+            | ".env.dist"
+            | ".env.defaults"
+    )
+}
+
+fn is_secret_env_path(relative: &Path) -> bool {
+    relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_secret_env_filename)
+}
+
+/// Post-walk `SECRET-004` check for tracked or unignored `.env*` files.
+///
+/// Runs independently of `WalkBuilder.git_ignore(true)` so a `.env` committed
+/// before `.gitignore` was updated is still caught as tracked (`Critical`), and
+/// its contents are scanned for `SECRET-003`/`SECRET-001` if `WalkBuilder` skipped it.
+fn scan_env_exposure(
+    root: &Path,
+    options: &RepoAuditOptions,
+    scanned_paths: &BTreeSet<PathBuf>,
+    run: &mut AuditRun,
+    per_rule: &mut BTreeMap<String, usize>,
+) {
+    let mut tracked_envs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unignored_envs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if root.join(".git").exists() {
+        run.checks_run += 1;
+        if let Some(paths) = run_git_ls_files(root, &["ls-files", "-z"]) {
+            for rel in paths {
+                if is_secret_env_path(&rel) && root.join(&rel).is_file() {
+                    tracked_envs.insert(rel);
+                }
+            }
+        }
+        if let Some(paths) =
+            run_git_ls_files(root, &["ls-files", "-z", "--others", "--exclude-standard"])
+        {
+            for rel in paths {
+                if is_secret_env_path(&rel) && !tracked_envs.contains(&rel) {
+                    unignored_envs.insert(rel);
+                }
+            }
+        }
+    } else {
+        // Non-git directory: flag root `.env*` files unless `.gitignore` explicitly covers `.env`.
+        let gitignore_covers_env = std::fs::read_to_string(root.join(".gitignore"))
+            .ok()
+            .is_some_and(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .any(|line| line == ".env" || line == "/.env" || line == ".env*")
+            });
+        if !gitignore_covers_env && let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_secret_env_filename) {
+                    run.checks_run += 1;
+                    unignored_envs.insert(PathBuf::from(name));
+                }
+            }
+        }
+    }
+
+    for rel in &tracked_envs {
+        let finding = Finding::new(
+            "SECRET-004",
+            "Plaintext `.env` file is tracked in git",
+            Severity::Critical,
+            Domain::SecretsAtRest,
+        )
+        .with_min_profile(Profile::Starter)
+        .with_plain_summary(
+            "A `.env` file containing environment secrets is tracked in git history, so anyone with repository access can read every credential inside it.",
+        )
+        .with_technical_detail(format!(
+            "{}: file is tracked in the git index",
+            rel.display()
+        ))
+        .with_location(rel.display().to_string())
+        .with_remediation(
+            "Run `sec-kit apply --yes` to vault `.env` secrets into the OS keychain and add `.env` to `.gitignore`, then run `git rm --cached .env` and rotate all exposed credentials.",
+        )
+        .auto_fixable()
+        .with_compliance_tag("tracked-env-file")
+        .with_compliance_tag("rotate-immediately");
+        push_capped(run, finding, options.max_findings_per_rule, per_rule);
+
+        // If `WalkBuilder` skipped this tracked `.env` because `.gitignore` also mentions it,
+        // still scan its text for `SECRET-003`/`SECRET-001`.
+        if !scanned_paths.contains(rel)
+            && let Some(contents) = read_text(&root.join(rel), options.max_file_bytes)
+            && !contents.as_bytes().contains(&0)
+        {
+            for hit in rules::scan_text(rel, &contents) {
+                push_capped(run, hit, options.max_findings_per_rule, per_rule);
+            }
+        }
+    }
+
+    for rel in &unignored_envs {
+        let finding = Finding::new(
+            "SECRET-004",
+            "Plaintext `.env` file is not ignored by `.gitignore`",
+            Severity::High,
+            Domain::SecretsAtRest,
+        )
+        .with_min_profile(Profile::Starter)
+        .with_plain_summary(
+            "A `.env` file sits in the workspace without a `.gitignore` rule, so a routine `git add .` can accidentally commit plaintext secrets.",
+        )
+        .with_technical_detail(format!(
+            "{}: file is not excluded by `.gitignore`",
+            rel.display()
+        ))
+        .with_location(rel.display().to_string())
+        .with_remediation(
+            "Add `.env` and `.env.*` (keeping `!.env.example`) to `.gitignore` and migrate secrets to the OS keychain with `sec-kit apply --yes`.",
+        )
+        .auto_fixable()
+        .with_compliance_tag("unignored-env-file");
+        push_capped(run, finding, options.max_findings_per_rule, per_rule);
+    }
+}
+
+fn run_git_ls_files(root: &Path, extra_args: &[&str]) -> Option<Vec<PathBuf>> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .arg("--no-pager")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+
+    let paths = bytes
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .map(PathBuf::from)
+        .collect();
+    Some(paths)
 }
 
 fn push_capped(
@@ -263,6 +474,7 @@ pub fn is_scannable(relative: &Path) -> bool {
     if name == "dockerfile"
         || name.starts_with("dockerfile.")
         || name == ".env"
+        || is_secret_env_filename(&name)
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || name.starts_with("id_ecdsa")
@@ -380,5 +592,65 @@ mod tests {
         };
         let run = audit_repo(&repo.0, Profile::Starter, &options);
         assert!(run.errors.iter().any(|error| error.contains("file limit")));
+    }
+
+    #[test]
+    fn secret_004_detects_tracked_and_unignored_env_files_and_skips_examples() {
+        let repo = TempRepo::new();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo.0)
+            .status();
+        let Ok(status) = init else { return };
+        if !status.success() {
+            return;
+        }
+
+        let fake_ghp = format!("{}{}", "ghp_", "9876543210AbCdEfGhIjKlMnOpQrStUv");
+        repo.write(".env", &format!("GITHUB_TOKEN={fake_ghp}\n"));
+        repo.write(".env.example", "GITHUB_TOKEN=your-token-here\n");
+        let add_ok = Command::new("git")
+            .args(["add", ".env", ".env.example"])
+            .current_dir(&repo.0)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(add_ok);
+
+        // Even after adding `.env` to `.gitignore`, it is STILL tracked in git!
+        repo.write(".gitignore", ".env\n");
+        // Also add an unignored `.env.local` in working tree.
+        repo.write(".env.local", "API_SECRET=local-unignored-secret-value\n");
+
+        let run = audit_repo(&repo.0, Profile::Starter, &RepoAuditOptions::default());
+        assert!(
+            run.findings.iter().any(|f| f.rule_id == "SECRET-004"
+                && f.severity == Severity::Critical
+                && f.location.as_deref() == Some(".env")
+                && f.auto_fixable),
+            "tracked .env missed: {:?}",
+            run.findings
+        );
+        assert!(
+            run.findings.iter().any(|f| f.rule_id == "SECRET-004"
+                && f.severity == Severity::High
+                && f.location.as_deref() == Some(".env.local")
+                && f.auto_fixable),
+            "unignored .env.local missed: {:?}",
+            run.findings
+        );
+        assert!(
+            !run.findings
+                .iter()
+                .any(|f| f.location.as_deref() == Some(".env.example")),
+            ".env.example must not trigger SECRET-004: {:?}",
+            run.findings
+        );
+        // Tracked `.env` skipped by WalkBuilder must still produce SECRET-003 without leaking token.
+        let s3 = run
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET-003")
+            .expect("tracked .env should also produce SECRET-003");
+        assert!(!format!("{:?}", s3.sanitized()).contains(&fake_ghp));
     }
 }

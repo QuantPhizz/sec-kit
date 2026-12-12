@@ -20,7 +20,10 @@ pub use fleet::{
 };
 pub use policy::{POLICY_FILENAME, PolicyApplyOutcome, PolicyConfig, WaivedFinding, Waiver};
 pub use profile::Profile;
-pub use redact::{Redaction, is_sensitive_key, scrub, scrub_sensitive};
+pub use redact::{
+    Redaction, is_sensitive_key, looks_like_high_entropy_secret, match_secret_token_kind, scrub,
+    scrub_sensitive, shannon_entropy_bits_per_char,
+};
 pub use report::{ScanReport, SeverityCounts, ToolInfo};
 
 /// Schema version emitted by JSON/SARIF/MCP surfaces.

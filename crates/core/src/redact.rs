@@ -375,6 +375,39 @@ fn match_secret_token(bytes: &[u8]) -> Option<usize> {
         }
     }
 
+    // Stripe live secret/restricted keys.
+    for prefix in [b"sk_live_".as_slice(), b"rk_live_".as_slice()] {
+        if bytes.starts_with(prefix) {
+            return consume(bytes, prefix.len(), 16, token_chars);
+        }
+    }
+
+    // SendGrid API keys (`SG.<id>.<secret>`).
+    if bytes.starts_with(b"SG.") {
+        return consume(bytes, 3, 16, |b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+        });
+    }
+
+    // npm automation/access tokens.
+    if bytes.starts_with(b"npm_") {
+        return consume(bytes, 4, 20, alnum);
+    }
+
+    // Cloudflare scoped API tokens. These carry no distinctive prefix, so
+    // require a long, digit-dense segment to avoid matching identifiers.
+    if bytes.starts_with(b"cf_")
+        && let Some(end) = consume(bytes, 3, 32, token_chars)
+    {
+        let digits = bytes[3..end]
+            .iter()
+            .filter(|byte| byte.is_ascii_digit())
+            .count();
+        if digits >= 6 {
+            return Some(end);
+        }
+    }
+
     // JSON Web Tokens: three base64url segments.
     if bytes.starts_with(b"eyJ") {
         let first = consume(bytes, 0, 10, |b| {
@@ -399,6 +432,97 @@ fn match_secret_token(bytes: &[u8]) -> Option<usize> {
     }
 
     None
+}
+
+/// Identify a credential token at the start of `bytes`.
+///
+/// Returns a stable kind label plus the token length. Both redaction
+/// (`scrub_token_patterns`) and `repo-audit` share this table so that every
+/// token the audit reports is also guaranteed to be scrubbed.
+pub fn match_secret_token_kind(bytes: &[u8]) -> Option<(&'static str, usize)> {
+    let length = match_secret_token(bytes)?;
+    Some((classify_token_kind(&bytes[..length]), length))
+}
+
+fn classify_token_kind(token: &[u8]) -> &'static str {
+    if token.starts_with(b"AKIA") || token.starts_with(b"ASIA") {
+        "aws-access-key-id"
+    } else if token.starts_with(b"github_pat_") {
+        "github-pat"
+    } else if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+        .iter()
+        .any(|prefix| token.starts_with(prefix.as_bytes()))
+    {
+        "github-token"
+    } else if token.starts_with(b"sk-ant-") {
+        "anthropic-api-key"
+    } else if token.starts_with(b"sk_live_") || token.starts_with(b"rk_live_") {
+        "stripe-secret-key"
+    } else if token.starts_with(b"sk-") {
+        "openai-api-key"
+    } else if token.starts_with(b"xox") {
+        "slack-token"
+    } else if token.starts_with(b"AIza") {
+        "google-api-key"
+    } else if token.starts_with(b"cf_") {
+        "cloudflare-api-token"
+    } else if token.starts_with(b"SG.") {
+        "sendgrid-api-key"
+    } else if token.starts_with(b"npm_") {
+        "npm-token"
+    } else if token.starts_with(b"eyJ") {
+        "json-web-token"
+    } else if token[..7.min(token.len())].eq_ignore_ascii_case(b"Bearer ") {
+        "bearer-token"
+    } else {
+        "generic-token"
+    }
+}
+
+/// Shannon entropy of `value` in bits per character.
+pub fn shannon_entropy_bits_per_char(value: &str) -> f64 {
+    if value.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for byte in value.bytes() {
+        counts[byte as usize] += 1;
+    }
+    let total = value.len() as f64;
+    counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let probability = f64::from(*count) / total;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+/// Conservative high-entropy secret heuristic used by `SECRET-003`.
+///
+/// Requires mixed case, digits, a random-looking alphabet, and at least
+/// 3.8 bits of entropy per character.
+pub fn looks_like_high_entropy_secret(value: &str) -> bool {
+    if !(20..=512).contains(&value.len()) {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_lower = false;
+    let mut has_upper = false;
+    for byte in value.bytes() {
+        match byte {
+            b'0'..=b'9' => has_digit = true,
+            b'a'..=b'z' => has_lower = true,
+            b'A'..=b'Z' => has_upper = true,
+            b'_' | b'-' | b'+' | b'/' | b'=' | b'.' => {}
+            _ => return false,
+        }
+    }
+    if !(has_digit && has_lower && has_upper) {
+        return false;
+    }
+    shannon_entropy_bits_per_char(value) >= 3.8
 }
 
 fn scrub_emails(line: &str) -> (String, usize) {
