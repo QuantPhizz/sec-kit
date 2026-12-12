@@ -7,6 +7,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A superseded run on the same ref cannot produce a useful result, and each one writes Rust cache
+# entries. Cancelling them keeps the 10 GB repository cache pool from being churned by stale builds.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -36,6 +42,10 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          # PRs restore from main's cache but must not write one. Every PR writing its own entries
+          # is what evicts the useful ones and leaves runs with a cold cache anyway.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format check (Linux)
         if: runner.os == 'Linux'
@@ -46,6 +56,15 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --no-fail-fast
+
+      # Visibility only, never a gate: this workspace has historically grown `target/debug` into
+      # double-digit GB. Printing it makes the trend obvious before it starts evicting caches.
+      - name: Report build directory size
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          du -sh target 2>/dev/null || true
+          du -sh target/debug 2>/dev/null || true
 
       - name: Validate packs/mcpb/manifest.json & packaging scripts
         if: runner.os == 'Linux'
