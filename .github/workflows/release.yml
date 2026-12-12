@@ -242,32 +242,16 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          # Two CLI builds per arch. The standalone tarball keeps the `pdf` feature; the `.mcpb`
-          # runtime is built with `--no-default-features` because an MCP host never exports PDFs,
-          # and the Typst engine is ~22 MB of that binary. `--target` output paths collide between
-          # the two builds, so each is moved aside before the next one runs.
           cargo build --release -p sec-kit-cli --target aarch64-apple-darwin
           cargo build --release -p sec-kit-cli --target x86_64-apple-darwin
-          cp "$CARGO_WORKSPACE_TARGET_DIR/aarch64-apple-darwin/release/sec-kit"   "$RUNNER_TEMP/sec-kit-aarch64"
-          cp "$CARGO_WORKSPACE_TARGET_DIR/x86_64-apple-darwin/release/sec-kit"    "$RUNNER_TEMP/sec-kit-x86_64"
-          lipo -create \
-            "$RUNNER_TEMP/sec-kit-aarch64" \
-            "$RUNNER_TEMP/sec-kit-x86_64" \
-            -output "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
-
-          cargo build --release -p sec-kit-cli --no-default-features --target aarch64-apple-darwin
-          cargo build --release -p sec-kit-cli --no-default-features --target x86_64-apple-darwin
           lipo -create \
             "$CARGO_WORKSPACE_TARGET_DIR/aarch64-apple-darwin/release/sec-kit" \
             "$CARGO_WORKSPACE_TARGET_DIR/x86_64-apple-darwin/release/sec-kit" \
-            -output "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-mcpb-universal"
-
+            -output "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
           if [ "$SIGNING_MODE" = "signed" ]; then
-            for bin in sec-kit-universal sec-kit-mcpb-universal; do
-              codesign --force --options runtime --timestamp \
-                --sign "$APPLE_SIGNING_IDENTITY" "$CARGO_WORKSPACE_TARGET_DIR/$bin"
-              codesign --verify --strict --verbose=2 "$CARGO_WORKSPACE_TARGET_DIR/$bin"
-            done
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+            codesign --verify --strict --verbose=2 "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
           else
             echo "::warning::Skipping Developer ID codesign on universal CLI (unsigned build)"
           fi
@@ -297,10 +281,8 @@ jobs:
           chmod +x "$CLI_STAGE/sec-kit"
           tar -czf "dist/sec-kit-darwin-universal-cli${SUFFIX}.tar.gz" \
             -C "$CLI_STAGE" sec-kit
-          cp "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-mcpb-universal" "$CLI_STAGE/sec-kit-mcpb"
-          chmod +x "$CLI_STAGE/sec-kit-mcpb"
           bash scripts/build_mcpb.sh \
-            "$CLI_STAGE/sec-kit-mcpb" \
+            "$CLI_STAGE/sec-kit" \
             "dist/sec-kit-darwin-universal${SUFFIX}.mcpb"
           (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos.txt")
           mv "$RUNNER_TEMP/SHA256SUMS-macos.txt" dist/SHA256SUMS-macos.txt
@@ -391,19 +373,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cliDir = Join-Path $env:CARGO_WORKSPACE_TARGET_DIR "release"
-          # The standalone zip keeps `pdf`; the `.mcpb` runtime is built with
-          # `--no-default-features` because an MCP host never exports PDFs and the Typst engine is
-          # ~22 MB of that binary. Both builds write the same path, so the default-feature binary is
-          # parked under a different name and restored afterwards.
           cargo build --release -p sec-kit-cli
-          if ($LASTEXITCODE -ne 0) { throw "default-feature CLI build failed" }
-          Copy-Item "$cliDir/sec-kit.exe" "$cliDir/sec-kit-standalone.exe" -Force
-
-          cargo build --release -p sec-kit-cli --no-default-features
-          if ($LASTEXITCODE -ne 0) { throw "no-default-feature CLI build failed" }
-          Copy-Item "$cliDir/sec-kit.exe" "$cliDir/sec-kit-mcpb.exe" -Force
-          Copy-Item "$cliDir/sec-kit-standalone.exe" "$cliDir/sec-kit.exe" -Force
 
       - name: Stage installers and CLI for signing
         shell: pwsh
@@ -427,11 +397,6 @@ jobs:
             throw "CLI binary not found at $cliPath"
           }
           Copy-Item $cliPath -Destination "sign-stage/sec-kit.exe"
-          $mcpbPath = Join-Path $env:CARGO_WORKSPACE_TARGET_DIR "release/sec-kit-mcpb.exe"
-          if (-not (Test-Path $mcpbPath)) {
-            throw "MCP runtime binary not found at $mcpbPath"
-          }
-          Copy-Item $mcpbPath -Destination "sign-stage/sec-kit-mcpb.exe"
           Get-ChildItem sign-stage | Format-Table Name, Length
 
       # Spec 05 §5.2: Microsoft Azure Artifact Signing (Trusted Signing)
@@ -481,7 +446,7 @@ jobs:
           $suffix = if ($env:SIGNING_MODE -eq "signed") { "" } else { "-unsigned" }
 
           Get-ChildItem -Path "sign-stage" -File |
-            Where-Object { $_.Name -notin "sec-kit.exe", "sec-kit-mcpb.exe" } |
+            Where-Object { $_.Name -ne "sec-kit.exe" } |
             ForEach-Object {
               $destName = if ($suffix -ne "") {
                 "$($_.BaseName)$suffix$($_.Extension)"
@@ -495,7 +460,7 @@ jobs:
           Compress-Archive -Path "sign-stage/sec-kit.exe" -DestinationPath (Join-Path "dist" $zipName)
 
           $mcpbName = "sec-kit-windows-x64$suffix.mcpb"
-          bash scripts/build_mcpb.sh "sign-stage/sec-kit-mcpb.exe" "dist/$mcpbName"
+          bash scripts/build_mcpb.sh "sign-stage/sec-kit.exe" "dist/$mcpbName"
           if ($LASTEXITCODE -ne 0) { throw "build_mcpb.sh failed with exit code $LASTEXITCODE" }
 
           $lines = Get-ChildItem dist -File |
@@ -575,20 +540,10 @@ jobs:
             export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
             export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
             export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-            RELEASE_DIR="$CARGO_WORKSPACE_TARGET_DIR/aarch64-unknown-linux-gnu/release"
             cargo build --release -p sec-kit-cli --target aarch64-unknown-linux-gnu
-            cp "$RELEASE_DIR/sec-kit" "$RELEASE_DIR/sec-kit-standalone"
-            cargo build --release -p sec-kit-cli --no-default-features --target aarch64-unknown-linux-gnu
           else
-            RELEASE_DIR="$CARGO_WORKSPACE_TARGET_DIR/release"
             cargo build --release -p sec-kit-cli
-            cp "$RELEASE_DIR/sec-kit" "$RELEASE_DIR/sec-kit-standalone"
-            cargo build --release -p sec-kit-cli --no-default-features
           fi
-          # The `.mcpb` runtime drops the `pdf` feature: an MCP host never exports PDFs, and the
-          # Typst engine is ~22 MB of that binary. The default-feature build is restored after.
-          cp "$RELEASE_DIR/sec-kit" "$RELEASE_DIR/sec-kit-mcpb"
-          mv "$RELEASE_DIR/sec-kit-standalone" "$RELEASE_DIR/sec-kit"
 
       - name: Assemble artifacts
         run: |
@@ -600,12 +555,12 @@ jobs:
             BIN="$CARGO_WORKSPACE_TARGET_DIR/aarch64-unknown-linux-gnu/release/sec-kit"
             test -f "$BIN"
             tar -czf "dist/sec-kit-linux-arm64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
-            bash scripts/build_mcpb.sh "$(dirname "$BIN")/sec-kit-mcpb" "dist/sec-kit-linux-arm64.mcpb"
+            bash scripts/build_mcpb.sh "$BIN" "dist/sec-kit-linux-arm64.mcpb"
           else
             BIN="$CARGO_WORKSPACE_TARGET_DIR/release/sec-kit"
             test -f "$BIN"
             tar -czf "dist/sec-kit-linux-x64-cli.tar.gz" -C "$(dirname "$BIN")" sec-kit
-            bash scripts/build_mcpb.sh "$(dirname "$BIN")/sec-kit-mcpb" "dist/sec-kit-linux-x64.mcpb"
+            bash scripts/build_mcpb.sh "$BIN" "dist/sec-kit-linux-x64.mcpb"
             BUNDLE_DIR="$CARGO_WORKSPACE_TARGET_DIR/release/bundle"
             FOUND="$(find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*')"
             if [ -z "$FOUND" ]; then
