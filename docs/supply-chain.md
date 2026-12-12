@@ -31,27 +31,34 @@ Two exceptions exist for legitimate reasons rather than convenience:
 Every entry below is an `ignore` in `deny.toml` with a reason. A new advisory fails the build; these
 are a known, reviewed set.
 
-### quick-xml RUSTSEC-2026-0194, RUSTSEC-2026-0195
-
-`typst` → `hayagriva` → `citationberg` pins `quick-xml` 0.38.4. The fix landed in 0.42 and there is
-no patched 0.38 release, so this cannot be resolved without an upstream bump.
-
-**Reachability: not exploitable in the current design.** `crates/report/src/pdf.rs` builds a
-`typst::World` that is *"backed entirely by in-memory, embedded resources"* — the XML parser never
-sees a scanned repository, a user file, or the network. Both advisories are denial-of-service in
-namespace handling, which requires attacker-controlled XML.
-
-**This assumption is load-bearing.** A future change that feeds caller-supplied CSL or bibliography
-XML into typst makes these exploitable, and must remove these ignores in the same pull request.
-
 ### Unmaintained crates
 
 Two distinct chains, with different owners:
 
 | Crates | Route | Action |
 | --- | --- | --- |
-| `yaml-rust`, `unsafe-libyaml`, `paste`, `bincode`, `ttf-parser`, `rustybuzz` | `typst` PDF stack | Remove with the typst upgrade; see below |
 | `zvariant`, `zbus_names`, `zvariant_derive` | Tauri D-Bus layer (Linux) | Upstream; no maintained replacement available |
+
+That is the entire list. The PDF stack no longer contributes an exception — see below.
+
+### Resolved: the PDF stack (8 of 11 ignores)
+
+The PDF engine used to be Typst, which pulled ~270 crates including an XML parser, a font parser, a
+text shaper and a WebAssembly interpreter. `crates/report/src/pdf.rs` now writes pages directly onto
+a PDF content stream and draws with the **Standard-14 base fonts**, so nothing is embedded and no
+typesetting machinery is linked.
+
+Removed as a consequence:
+
+- `RUSTSEC-2026-0194`, `RUSTSEC-2026-0195` (`quick-xml` 0.38 via `citationberg`)
+- `RUSTSEC-2024-0320`, `RUSTSEC-2024-0436`, `RUSTSEC-2024-0449`, `RUSTSEC-2025-0141`,
+  `RUSTSEC-2026-0192`, `RUSTSEC-2026-0206` (unmaintained)
+
+`quick-xml` 0.42 still appears in the graph, but only through Tauri's `plist` dependency, which is
+not affected by either advisory. Ignore count went 11 -> 3.
+
+The `pdf` feature still exists and is still off for the MCP server, so an MCP host does not link the
+PDF code path at all. It is now cheap rather than load-bearing for compliance.
 
 ### Resolved: `chrono` (RUSTSEC-2026-0543)
 
@@ -73,18 +80,29 @@ uses `Z`, so drift comparison parses timestamps instead of comparing them as tex
 
 ## Feature-gated PDF engine (`pdf`)
 
-`sec-kit-report` gates `typst`, `typst-layout` and `typst-pdf` behind an **optional** `pdf` feature
-(`default = []`).
+`sec-kit-report` gates the PDF renderer behind an **optional** `pdf` feature (`default = []`),
+which pulls only `pdf-writer` and `flate2`.
 
-- `sec-kit-report` (default) and `sec-kit-mcp-server` no longer compile or link `typst`,
-  `hayagriva`, `citationberg` or the six unmaintained Typst-stack crates, cutting compile time and
-  binary size for non-PDF builds.
-- `sec-kit-cli` and `sec-kit-desktop` enable `pdf` by default (`default = ["pdf"]`) so user-facing
-  Blueprint and Proof PDF exports work out of the box, and support `--no-default-features` builds
-  without Typst.
-- Because `cargo deny --all-features check` inspects the entire workspace feature graph, the
-  `quick-xml` and Typst unmaintained exceptions remain in `deny.toml` as long as `cli` and
-  `desktop` opt into `pdf`.
+- `sec-kit-report` (default) and `sec-kit-mcp-server` do not compile the PDF code path at all.
+- `sec-kit-cli` and `sec-kit-desktop` enable `pdf` by default (`default = ["pdf"]`) so Blueprint and
+  Proof PDF exports work out of the box.
+- Release packaging builds the `.mcpb` payload with `--no-default-features`, because an MCP host
+  never exports PDFs. See `.github/workflows/release.yml`.
+
+Because the engine no longer drags in a typesetting stack, the feature gate is now a code-path
+boundary rather than a compliance boundary: `cargo deny --all-features check` passes with only the
+three Tauri D-Bus ignores.
+
+### Determinism and redaction invariants
+
+`pdf.rs` must keep three properties, all covered by tests:
+
+1. **Byte-identical output** for identical input. Anything clock- or map-iteration-derived breaks
+   this; the document timestamp is therefore a fixed constant.
+2. **Redaction.** Every renderer consumes the output of `ScanReport::sanitized()` via
+   `build_payload`. No renderer may read raw findings directly.
+3. **No unbounded layout.** Single words longer than the column are hard-split, because scan targets
+   and file paths are attacker-influenced and can be arbitrarily long.
 
 ## Verification
 

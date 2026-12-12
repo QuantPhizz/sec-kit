@@ -24,28 +24,11 @@ yanked = "deny"
 
 # Every entry below is a decision with a reason, not a silencer. New advisories still fail the build.
 #
-# Review cadence: revisit all of these when `typst` publishes a release that drops `hayagriva`'s
-# `citationberg` (which pins `quick-xml` 0.38) or migrates its font stack. The structural fix is to
-# make PDF generation an optional feature of `sec-kit-report` so the default binary does not link it
-# at all — see docs/supply-chain.md.
+# The PDF stack is no longer a source of advisories: `crates/report/src/pdf.rs` draws pages directly
+# onto a PDF content stream and uses the Standard-14 base fonts, so no typesetting engine, font
+# parser, shaper or XML library is linked. That removed the quick-xml advisories and six
+# unmaintained crates along with ~260 dependencies.
 ignore = [
-  # --- quick-xml, reachable only through typst's citation/bibliography parser -------------------
-  # REACHABILITY: not reachable from untrusted input today. `crates/report/src/pdf.rs` builds a
-  # `typst::World` "backed entirely by in-memory, embedded resources" — the XML these advisories
-  # concern is never parsed from a scanned repository, a user file, or the network. A future change
-  # that feeds caller-supplied CSL/bibliography XML into typst WOULD make these exploitable, and must
-  # remove these ignores in the same PR.
-  { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml 0.38, via typst->hayagriva->citationberg; parser sees only embedded resources (see reachability note)" },
-  { id = "RUSTSEC-2026-0195", reason = "unbounded namespace-declaration allocation in quick-xml 0.38 NsReader, same chain and same reachability note" },
-
-  # --- unmaintained, all inside the typst PDF stack ---------------------------------------------
-  { id = "RUSTSEC-2024-0320", reason = "yaml-rust, via typst->serde_yaml; PDF stack only, no untrusted YAML is parsed" },
-  { id = "RUSTSEC-2024-0436", reason = "paste, via typst->hayagriva->biblatex; macro-only crate, no runtime code path" },
-  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml, via typst->serde_yaml; same stack as above" },
-  { id = "RUSTSEC-2025-0141", reason = "bincode, via typst->syntect; serialization happens against embedded data only" },
-  { id = "RUSTSEC-2026-0192", reason = "ttf-parser, via typst font loading of the embedded font set" },
-  { id = "RUSTSEC-2026-0206", reason = "rustybuzz, via typst text shaping of embedded fonts" },
-
   # --- unmaintained, desktop/D-Bus stack --------------------------------------------------------
   { id = "RUSTSEC-2026-0370", reason = "zvariant, via Tauri's D-Bus layer on Linux; no unmaintained-replacement available upstream yet" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names, same Tauri D-Bus layer" },

@@ -63,8 +63,6 @@ webpki-roots = "1.0"
 hex = "0.4"
 keyring = "4.2"
 sha2 = "0.11"
-typst = "0.15"
-typst-pdf = "0.15"
 zeroize = { version = "1.8", features = ["derive"] }
 x509-parser = "0.18"
 

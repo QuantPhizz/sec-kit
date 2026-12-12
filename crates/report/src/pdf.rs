@@ -1,23 +1,47 @@
-//! Deterministic Typst PDF engine (Spec 04 §5.4).
+//! Deterministic PDF engine (Spec 04 §5.4).
 //!
-//! Zero headless Chromium: `typst` and `typst-pdf` are linked directly and all
-//! fonts are embedded, so output is byte-identical for identical input.
+//! Zero headless Chromium and zero typesetting engine: pages are laid out directly onto the PDF
+//! content stream and drawn with the Standard-14 base fonts, so nothing is embedded and output is
+//! byte-identical for identical input. The same-input-same-bytes property is what makes baselines
+//! and diffs meaningful, and it is asserted by `output_is_deterministic`.
 
-use std::path::PathBuf;
-use std::sync::LazyLock;
-
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use sec_kit_core::{ScanReport, Severity};
-use typst::diag::{FileError, FileResult};
-use typst::foundations::{Bytes, Datetime};
-use typst::syntax::{FileId, Source};
-use typst::text::{Font, FontBook};
-use typst::utils::LazyHash;
-use typst::{Library, LibraryExt, World};
 
-const TEMPLATE: &str = include_str!("templates/blueprint.typ");
-const PROOF_TEMPLATE: &str = include_str!("templates/proof.typ");
-const DATA_PLACEHOLDER: &str = "__SEC_KIT_DATA__";
+/// A4 in PDF points (210 x 297 mm).
+const PAGE_WIDTH: f32 = 595.276;
+const PAGE_HEIGHT: f32 = 841.89;
+/// Page margins: 2 cm horizontal, 2.2 cm vertical, matching the previous template geometry.
+const MARGIN_X: f32 = 56.693;
+const MARGIN_TOP: f32 = 62.362;
+const MARGIN_BOTTOM: f32 = 62.362;
+
+/// A face is one of the three Standard-14 fonts the PDF reader is required to provide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Regular,
+    Bold,
+    Mono,
+}
+
+impl Face {
+    /// Resource name as declared in each page's `/Font` dictionary.
+    fn resource(self) -> &'static str {
+        match self {
+            Face::Regular => "F1",
+            Face::Bold => "F2",
+            Face::Mono => "F3",
+        }
+    }
+
+    fn base_font(self) -> &'static str {
+        match self {
+            Face::Regular => "Helvetica",
+            Face::Bold => "Helvetica-Bold",
+            Face::Mono => "Courier",
+        }
+    }
+}
 
 /// Agency branding loaded from `brand.toml`.
 #[derive(Debug, Clone)]
@@ -106,90 +130,332 @@ fn validate_color(value: &str) -> std::result::Result<String, ()> {
     }
 }
 
-/// Minimal deterministic font subset used by `blueprint.typ` (~949 KB vs ~9.6 MB
-/// for the full `typst-assets/fonts` bundle). See `src/fonts/NOTICE.txt` for licenses.
-const EMBEDDED_FONTS: &[&[u8]] = &[
-    include_bytes!("fonts/LibertinusSerif-Regular.otf"),
-    include_bytes!("fonts/LibertinusSerif-Bold.otf"),
-    include_bytes!("fonts/DejaVuSansMono.ttf"),
-];
-
-static FONTS: LazyLock<(FontBook, Vec<Font>)> = LazyLock::new(|| {
-    let mut book = FontBook::new();
-    let mut fonts = Vec::new();
-    for data in EMBEDDED_FONTS {
-        let bytes = Bytes::new(*data);
-        let mut index = 0u32;
-        while let Some(font) = Font::new(bytes.clone(), index) {
-            book.push(font.info().clone());
-            fonts.push(font);
-            index += 1;
-        }
+/// Approximate advance width of one ASCII character, in thousandths of an em.
+///
+/// These are the Helvetica AFM widths for the printable ASCII range. Exact values are not needed:
+/// the only consumer is line breaking, and a small error changes where a line wraps, not whether
+/// the document is correct. Bold is scaled up because Helvetica-Bold is wider, so a bold line
+/// wraps slightly early rather than overflowing its column.
+fn advance(face: Face, ch: char) -> f32 {
+    if face == Face::Mono {
+        return 600.0;
     }
-    (book, fonts)
-});
-
-static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Library::default()));
-
-/// A `typst::World` backed entirely by in-memory, embedded resources.
-struct SecKitTypstWorld {
-    source: Source,
-    book: LazyHash<FontBook>,
-    fonts: Vec<Font>,
+    let code = ch as u32;
+    let regular = match code {
+        32 => 278,
+        33 => 278,
+        34 => 355,
+        35 => 556,
+        36 => 556,
+        37 => 889,
+        38 => 667,
+        39 => 191,
+        40 => 333,
+        41 => 333,
+        42 => 389,
+        43 => 584,
+        44 => 278,
+        45 => 333,
+        46 => 278,
+        47 => 278,
+        48..=57 => 556,
+        58 => 278,
+        59 => 278,
+        60 => 584,
+        61 => 584,
+        62 => 584,
+        63 => 556,
+        64 => 1015,
+        65 => 667,
+        66 => 667,
+        67 => 722,
+        68 => 722,
+        69 => 667,
+        70 => 611,
+        71 => 778,
+        72 => 722,
+        73 => 278,
+        74 => 500,
+        75 => 667,
+        76 => 556,
+        77 => 833,
+        78 => 722,
+        79 => 778,
+        80 => 667,
+        81 => 778,
+        82 => 722,
+        83 => 667,
+        84 => 611,
+        85 => 722,
+        86 => 667,
+        87 => 944,
+        88 => 667,
+        89 => 667,
+        90 => 611,
+        91 => 278,
+        92 => 278,
+        93 => 278,
+        94 => 469,
+        95 => 556,
+        96 => 333,
+        97 => 556,
+        98 => 556,
+        99 => 500,
+        100 => 556,
+        101 => 556,
+        102 => 278,
+        103 => 556,
+        104 => 556,
+        105 => 222,
+        106 => 222,
+        107 => 500,
+        108 => 222,
+        109 => 833,
+        110 => 556,
+        111 => 556,
+        112 => 556,
+        113 => 556,
+        114 => 333,
+        115 => 500,
+        116 => 278,
+        117 => 556,
+        118 => 500,
+        119 => 722,
+        120 => 500,
+        121 => 500,
+        122 => 500,
+        123 => 334,
+        124 => 260,
+        125 => 334,
+        126 => 584,
+        _ => 556,
+    } as f32;
+    if face == Face::Bold {
+        regular * 1.08
+    } else {
+        regular
+    }
 }
 
-impl SecKitTypstWorld {
-    fn new(source_text: String) -> Self {
-        let (book, fonts) = &*FONTS;
+/// Width of `text` at `size` points, in PDF points.
+fn measure(face: Face, size: f32, text: &str) -> f32 {
+    text.chars().map(|c| advance(face, c)).sum::<f32>() * size / 1000.0
+}
+
+/// Fold a string into printable 7-bit ASCII.
+///
+/// The base fonts are used with `WinAnsiEncoding`, and every emitter here writes single-byte
+/// strings. Folding typographic punctuation to ASCII keeps that assumption true regardless of what
+/// a scan target or a user-supplied brand value contains, and keeps the byte count stable rather
+/// than silently dropping unmappable characters.
+fn to_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' => out.push('"'),
+            '\u{2013}' | '\u{2014}' => out.push('-'),
+            '\u{2026}' => out.push_str("..."),
+            '\u{00B7}' => out.push('|'),
+            '\u{00A0}' => out.push(' '),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            c if c.is_control() => out.push(' '),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Escape a string for a PDF literal string object.
+fn pdf_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('(');
+    for ch in to_ascii(text).chars() {
+        match ch {
+            '(' | ')' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push(')');
+    out
+}
+
+/// Parse `#RRGGBB` into normalised RGB components.
+fn hex_to_rgb(value: &str) -> (f32, f32, f32) {
+    let hex = value.trim_start_matches('#');
+    if hex.len() != 6 {
+        return (0.06, 0.09, 0.16);
+    }
+    let channel = |start: usize| {
+        u8::from_str_radix(&hex[start..start + 2], 16)
+            .map(|v| f32::from(v) / 255.0)
+            .unwrap_or(0.0)
+    };
+    (channel(0), channel(2), channel(4))
+}
+
+/// One page's content stream plus the running footer fields.
+struct Page {
+    ops: String,
+    footer_left: String,
+}
+
+/// A minimal single-pass layout surface over fixed-height A4 pages.
+///
+/// The cursor is tracked as a distance from the bottom margin and reset on every page break, so a
+/// caller only has to say "give me the next line" and the engine decides when to page.
+struct Canvas {
+    pages: Vec<Page>,
+    y: f32,
+    footer_left: String,
+}
+
+impl Canvas {
+    fn new(footer_left: String) -> Self {
         Self {
-            source: Source::detached(source_text),
-            book: LazyHash::new(book.clone()),
-            fonts: fonts.clone(),
+            pages: vec![Page {
+                ops: String::new(),
+                footer_left: footer_left.clone(),
+            }],
+            y: PAGE_HEIGHT - MARGIN_TOP,
+            footer_left,
+        }
+    }
+
+    fn ops(&mut self) -> &mut String {
+        &mut self.pages.last_mut().expect("at least one page").ops
+    }
+
+    /// Vertical space still available above the bottom margin.
+    fn remaining(&self) -> f32 {
+        self.y - MARGIN_BOTTOM
+    }
+
+    /// Start a new page.
+    fn page_break(&mut self) {
+        self.pages.push(Page {
+            ops: String::new(),
+            footer_left: self.footer_left.clone(),
+        });
+        self.y = PAGE_HEIGHT - MARGIN_TOP;
+    }
+
+    /// Reserve vertical space, breaking the page first if it will not fit.
+    fn reserve(&mut self, height: f32) {
+        if self.remaining() < height {
+            self.page_break();
+        }
+    }
+
+    /// Draw one line of text with its baseline at the current cursor and advance the cursor.
+    fn line(&mut self, text: &str, face: Face, size: f32, color: (f32, f32, f32), lead: f32) {
+        self.reserve(lead);
+        self.y -= lead;
+        if !text.is_empty() {
+            let mut ops = format!(
+                "BT /{} {size} Tf {r} {g} {b} rg {x} {y} Td {} Tj ET\n",
+                face.resource(),
+                pdf_string(text),
+                r = color.0,
+                g = color.1,
+                b = color.2,
+                x = fmt(MARGIN_X),
+                y = fmt(self.y),
+            );
+            std::mem::swap(self.ops(), &mut ops);
+            self.ops().push_str(&ops);
+        }
+    }
+
+    /// Draw a filled rectangle spanning the text column.
+    fn rule(&mut self, height: f32, color: (f32, f32, f32)) {
+        self.reserve(height);
+        self.y -= height;
+        let ops = format!(
+            "{r} {g} {b} rg {x} {y} {w} {h} re f\n",
+            r = color.0,
+            g = color.1,
+            b = color.2,
+            x = fmt(MARGIN_X),
+            y = fmt(self.y),
+            w = fmt(text_width()),
+            h = fmt(height),
+        );
+        self.ops().push_str(&ops);
+    }
+
+    /// Emit wrapped body text at `size`, returning nothing but advancing the cursor.
+    fn paragraph(&mut self, text: &str, face: Face, size: f32, color: (f32, f32, f32)) {
+        let lead = size * 1.45;
+        for line in wrap(text, face, size, text_width()) {
+            self.line(&line, face, size, color, lead);
         }
     }
 }
 
-impl World for SecKitTypstWorld {
-    fn library(&self) -> &LazyHash<Library> {
-        &LIBRARY
-    }
+/// Width of the text column.
+fn text_width() -> f32 {
+    PAGE_WIDTH - 2.0 * MARGIN_X
+}
 
-    fn book(&self) -> &LazyHash<FontBook> {
-        &self.book
-    }
+/// Round to three decimals so float formatting is stable across pages.
+fn fmt(value: f32) -> String {
+    format!("{value:.3}")
+}
 
-    fn main(&self) -> FileId {
-        self.source.id()
-    }
+/// Greedy word wrap against an approximate advance width.
+///
+/// A single word longer than the column is hard-split rather than allowed to overflow, which is the
+/// case that matters here: scan targets and file paths are attacker-influenced and can be arbitrarily
+/// long.
+fn wrap(text: &str, face: Face, size: f32, width: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
 
-    fn source(&self, id: FileId) -> FileResult<Source> {
-        if id == self.source.id() {
-            Ok(self.source.clone())
-        } else {
-            Err(FileError::NotFound(PathBuf::from("/missing.typ")))
+    for word in text.split_whitespace() {
+        // A word that fits on its own line continues the current line when it still fits.
+        if !current.is_empty() {
+            let candidate = format!("{current} {word}");
+            if measure(face, size, &candidate) <= width {
+                current = candidate;
+                continue;
+            }
+            lines.push(std::mem::take(&mut current));
         }
+
+        // `current` is empty here. Take the whole word if it fits, otherwise hard-split it.
+        if measure(face, size, word) <= width {
+            current = word.to_owned();
+            continue;
+        }
+        let mut chunk = String::new();
+        for ch in word.chars() {
+            let probe = format!("{chunk}{ch}");
+            if measure(face, size, &probe) > width && !chunk.is_empty() {
+                lines.push(std::mem::take(&mut chunk));
+            }
+            chunk.push(ch);
+        }
+        current = chunk;
     }
 
-    fn file(&self, id: FileId) -> FileResult<Bytes> {
-        self.source(id)
-            .map(|source| Bytes::from_string(source.text().to_string()))
+    if !current.is_empty() {
+        lines.push(current);
     }
-
-    fn font(&self, index: usize) -> Option<Font> {
-        self.fonts.get(index).cloned()
+    if lines.is_empty() {
+        lines.push(String::new());
     }
-
-    fn today(&self, _offset: Option<typst::foundations::Duration>) -> Option<Datetime> {
-        // Fixed date keeps embedded metadata deterministic.
-        Datetime::from_ymd(2026, 1, 1)
-    }
+    lines
 }
 
 /// Render a scan report to PDF bytes.
 pub fn render_pdf(report: &ScanReport, brand: &BrandConfig) -> Result<Vec<u8>> {
     let report = report.sanitized();
     let payload = build_payload(&report, brand);
-    compile_typst_pdf(TEMPLATE, &payload)
+    Ok(render_blueprint(&payload))
 }
 
 /// Render a Before -> After Remediation Proof Certificate PDF comparing `baseline`
@@ -269,47 +535,576 @@ pub fn render_proof_pdf(
         "waived": waived,
     });
 
-    compile_typst_pdf(PROOF_TEMPLATE, &payload)
+    Ok(render_proof(&payload))
 }
 
-fn compile_typst_pdf(template: &str, payload: &serde_json::Value) -> Result<Vec<u8>> {
-    let literal = to_typst_literal(payload);
-    let source_text = template.replace(DATA_PLACEHOLDER, &literal);
+/// Theme colours resolved from the brand config.
+struct Theme {
+    primary: (f32, f32, f32),
+    accent: (f32, f32, f32),
+    muted: (f32, f32, f32),
+    hairline: (f32, f32, f32),
+}
 
-    let world = SecKitTypstWorld::new(source_text);
-    let warned = typst::compile::<typst_layout::PagedDocument>(&world);
-    let document = warned.output.map_err(|errors| {
-        anyhow!(
-            "typst compilation failed: {}",
-            format_diagnostics(errors.as_slice())
-        )
-    })?;
-
-    let options = typst_pdf::PdfOptions {
-        timestamp: Some(typst_pdf::Timestamp::new_utc(
-            Datetime::from_ymd(2026, 1, 1).ok_or_else(|| anyhow!("invalid fixed date"))?,
-        )),
-        ..Default::default()
-    };
-    let bytes = typst_pdf::pdf(&document, &options).map_err(|errors| {
-        anyhow!(
-            "pdf export failed: {}",
-            format_diagnostics(errors.as_slice())
-        )
-    })?;
-
-    if !bytes.starts_with(b"%PDF-") {
-        bail!("generated artifact is not a PDF");
+impl Theme {
+    fn from_payload(payload: &serde_json::Value) -> Self {
+        let get = |key: &str, fallback: &str| {
+            payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|v| validate_color(v).unwrap_or_else(|()| fallback.to_owned()))
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        Self {
+            primary: hex_to_rgb(&get("primary_color", "#0F172A")),
+            accent: hex_to_rgb(&get("accent_color", "#2563EB")),
+            muted: hex_to_rgb("#64748B"),
+            hairline: hex_to_rgb("#CBD5E1"),
+        }
     }
-    Ok(bytes)
 }
 
-fn format_diagnostics(errors: &[typst::diag::SourceDiagnostic]) -> String {
-    errors
+/// Read a string field from the payload, defaulting to empty.
+fn field<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
+    payload.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// Render a count with a correct noun, so a certificate never reads "1 findings".
+fn plural(count: u64, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// Read an integer field from the payload, defaulting to zero.
+fn number(payload: &serde_json::Value, key: &str) -> u64 {
+    payload.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// Iterate a payload array as objects, skipping anything that is not one.
+fn rows<'a>(payload: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    payload
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Draw the shared document header block.
+fn header(canvas: &mut Canvas, theme: &Theme, title: &str, payload: &serde_json::Value) {
+    canvas.line(title, Face::Bold, 20.0, theme.primary, 26.0);
+    let agency = field(payload, "agency_name");
+    let client = field(payload, "client_name");
+    if !agency.is_empty() {
+        canvas.line(agency, Face::Regular, 10.5, theme.muted, 15.0);
+    }
+    if !client.is_empty() {
+        canvas.line(
+            &format!("Prepared for {client}"),
+            Face::Regular,
+            10.5,
+            theme.muted,
+            15.0,
+        );
+    }
+    // The engagement row is omitted entirely when unset rather than printed as a placeholder.
+    let engagement = field(payload, "engagement_id");
+    if !engagement.is_empty() {
+        canvas.line(
+            &format!("Engagement {engagement}"),
+            Face::Regular,
+            10.5,
+            theme.muted,
+            15.0,
+        );
+    }
+    let generated = field(payload, "generated_at");
+    if !generated.is_empty() {
+        canvas.line(
+            &format!("Generated {generated}"),
+            Face::Regular,
+            9.0,
+            theme.muted,
+            14.0,
+        );
+    }
+    canvas.line(
+        &format!("Target {}", field(payload, "target")),
+        Face::Regular,
+        9.0,
+        theme.muted,
+        14.0,
+    );
+    canvas.rule(1.2, theme.primary);
+    canvas.y -= 8.0;
+}
+
+/// Draw a section heading followed by a horizontal rule.
+fn section(canvas: &mut Canvas, theme: &Theme, title: &str) {
+    canvas.reserve(30.0);
+    canvas.y -= 6.0;
+    canvas.line(title, Face::Bold, 13.5, theme.primary, 18.0);
+    canvas.rule(0.6, theme.hairline);
+    canvas.y -= 4.0;
+}
+
+/// Draw one table row across fixed columns, wrapping each cell to its column width.
+///
+/// A row's height is the height of its tallest wrapped cell, so nothing overlaps and nothing is
+/// clipped. Row borders are drawn after the text so the rule never crosses a glyph.
+fn table_row(
+    canvas: &mut Canvas,
+    face: Face,
+    size: f32,
+    color: (f32, f32, f32),
+    columns: &[(f32, &str)],
+    rule_color: Option<(f32, f32, f32)>,
+) {
+    let lead = size * 1.35;
+    let cells: Vec<Vec<String>> = columns
         .iter()
-        .map(|error| error.message.to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
+        .map(|(width, text)| wrap(text, face, size, *width))
+        .collect();
+    let height = cells.iter().map(Vec::len).max().unwrap_or(1) as f32 * lead;
+    canvas.reserve(height + lead * 0.5);
+    let top = canvas.y;
+    canvas.y -= lead * 0.35;
+
+    let mut x = MARGIN_X;
+    for ((width, _), lines) in columns.iter().zip(cells.iter()) {
+        let mut y = canvas.y;
+        for line in lines {
+            y -= lead;
+            if line.is_empty() {
+                continue;
+            }
+            let ops = format!(
+                "BT /{} {size} Tf {r} {g} {b} rg {} {} Td {} Tj ET\n",
+                face.resource(),
+                fmt(x),
+                fmt(y),
+                pdf_string(line),
+                r = color.0,
+                g = color.1,
+                b = color.2,
+            );
+            canvas.ops().push_str(&ops);
+        }
+        x += width;
+    }
+    canvas.y = top - height - lead * 0.15;
+    if let Some(rule) = rule_color {
+        let ops = format!(
+            "{r} {g} {b} rg {} {} {} 0.5 re f\n",
+            fmt(MARGIN_X),
+            fmt(canvas.y),
+            fmt(text_width()),
+            r = rule.0,
+            g = rule.1,
+            b = rule.2,
+        );
+        canvas.ops().push_str(&ops);
+    }
+}
+
+/// Serialise the laid-out pages into a PDF document.
+fn finish_document(canvas: Canvas, title: &str) -> Vec<u8> {
+    use pdf_writer::{Finish, Name, Pdf, Rect, Ref, TextStr};
+
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let page_tree_id = Ref::new(2);
+    let info_id = Ref::new(3);
+
+    // Each page needs a page object, a content stream and three font dictionaries. Ids are
+    // allocated up front so they cannot collide as the page count grows.
+    struct PageIds {
+        page: Ref,
+        content: Ref,
+        faces: [Ref; 3],
+    }
+    let mut next_id = 4i32;
+    let mut ids = Vec::with_capacity(canvas.pages.len());
+    for _ in &canvas.pages {
+        let page = Ref::new(next_id);
+        let content = Ref::new(next_id + 1);
+        let faces = [
+            Ref::new(next_id + 2),
+            Ref::new(next_id + 3),
+            Ref::new(next_id + 4),
+        ];
+        next_id += 5;
+        ids.push(PageIds {
+            page,
+            content,
+            faces,
+        });
+    }
+
+    let total = canvas.pages.len();
+    for (index, (page, id)) in canvas.pages.iter().zip(ids.iter()).enumerate() {
+        let mut ops = page.ops.clone();
+
+        // Footer: left label, right-aligned "Page n of N". Both are drawn onto the content stream,
+        // so the page count never has to be known before layout begins.
+        let footer_y = MARGIN_BOTTOM - 18.0;
+        ops.push_str(&format!(
+            "BT /F1 7.5 Tf 0.392 0.455 0.545 rg {} {} Td {} Tj ET\n",
+            fmt(MARGIN_X),
+            fmt(footer_y),
+            pdf_string(&format!("sec-kit | {}", page.footer_left)),
+        ));
+        let counter = format!("Page {} of {}", index + 1, total);
+        ops.push_str(&format!(
+            "BT /F1 7.5 Tf 0.392 0.455 0.545 rg {} {} Td {} Tj ET\n",
+            fmt(PAGE_WIDTH - MARGIN_X - measure(Face::Regular, 7.5, &counter)),
+            fmt(footer_y),
+            pdf_string(&counter),
+        ));
+
+        let compressed = compress(ops.as_bytes());
+        let mut stream = pdf.stream(id.content, &compressed);
+        stream.filter(pdf_writer::Filter::FlateDecode);
+        stream.finish();
+
+        // Distinct dictionaries per face, so bold and monospace resolve to their own base font
+        // instead of silently degrading to the regular face.
+        for (face, font_ref) in [Face::Regular, Face::Bold, Face::Mono]
+            .into_iter()
+            .zip(id.faces.iter())
+        {
+            let mut dict = pdf.type1_font(*font_ref);
+            dict.base_font(Name(face.base_font().as_bytes()));
+            dict.encoding_predefined(Name(b"WinAnsiEncoding"));
+        }
+
+        let mut page_dict = pdf.page(id.page);
+        page_dict
+            .parent(page_tree_id)
+            .media_box(Rect::new(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT))
+            .resources()
+            .fonts()
+            .pair(Name(b"F1"), id.faces[0])
+            .pair(Name(b"F2"), id.faces[1])
+            .pair(Name(b"F3"), id.faces[2]);
+        page_dict.contents(id.content);
+    }
+
+    pdf.catalog(catalog_id).pages(page_tree_id);
+    let kids: Vec<Ref> = ids.iter().map(|id| id.page).collect();
+    pdf.pages(page_tree_id).kids(kids).count(total as i32);
+
+    let stamp = pdf_writer::Date::new(2026)
+        .month(0)
+        .day(1)
+        .hour(0)
+        .minute(0)
+        .second(0);
+    {
+        let mut info = pdf.document_info(info_id);
+        info.title(TextStr(title));
+        info.creator(TextStr("sec-kit"));
+        info.producer(TextStr("sec-kit"));
+        info.creation_date(stamp);
+        info.modified_date(stamp);
+    }
+
+    pdf.finish()
+}
+
+/// Deflate a content stream. Fallible compression falls back to the raw bytes, which every reader
+/// also accepts, rather than failing the whole export.
+fn compress(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    if encoder.write_all(data).is_err() {
+        return data.to_vec();
+    }
+    encoder.finish().unwrap_or_else(|_| data.to_vec())
+}
+
+/// Lay out the Security Blueprint document.
+fn render_blueprint(payload: &serde_json::Value) -> Vec<u8> {
+    let theme = Theme::from_payload(payload);
+    let profile = field(payload, "profile_label");
+    let mut canvas = Canvas::new(profile.to_owned());
+
+    header(&mut canvas, &theme, "sec-kit Security Blueprint", payload);
+
+    // Posture grade badge.
+    let grade = field(payload, "grade");
+    canvas.line(
+        &format!("Posture grade: {grade}"),
+        Face::Bold,
+        24.0,
+        theme.accent,
+        30.0,
+    );
+    let counts = payload.get("counts").cloned().unwrap_or_default();
+    canvas.paragraph(
+        &format!(
+            "{} across {} checks ({} skipped).",
+            plural(number(&counts, "total"), "finding"),
+            number(payload, "checks_run"),
+            number(payload, "checks_skipped"),
+        ),
+        Face::Regular,
+        10.5,
+        theme.muted,
+    );
+
+    section(&mut canvas, &theme, "Executive Summary");
+    for (label, key) in [
+        ("Critical", "critical"),
+        ("High", "high"),
+        ("Medium", "medium"),
+        ("Low", "low"),
+        ("Info", "info"),
+    ] {
+        table_row(
+            &mut canvas,
+            Face::Regular,
+            9.5,
+            theme.primary,
+            &[(80.0, label), (60.0, &number(&counts, key).to_string())],
+            None,
+        );
+    }
+
+    section(&mut canvas, &theme, "Findings");
+    let findings = rows(payload, "findings");
+    if findings.is_empty() {
+        canvas.paragraph(
+            "No findings were recorded for this target.",
+            Face::Regular,
+            10.0,
+            theme.muted,
+        );
+    }
+    table_row(
+        &mut canvas,
+        Face::Bold,
+        8.5,
+        theme.primary,
+        &[
+            (62.0, "Rule"),
+            (58.0, "Severity"),
+            (250.0, "Finding"),
+            (100.0, "Location"),
+        ],
+        Some(theme.hairline),
+    );
+    for finding in findings {
+        table_row(
+            &mut canvas,
+            Face::Regular,
+            8.5,
+            theme.primary,
+            &[
+                (62.0, field(finding, "rule_id")),
+                (58.0, field(finding, "severity_label")),
+                (250.0, field(finding, "title")),
+                (100.0, field(finding, "location")),
+            ],
+            Some(theme.hairline),
+        );
+    }
+
+    let actions = rows(payload, "top_actions");
+    if !actions.is_empty() {
+        section(&mut canvas, &theme, "Top Actions");
+        for (index, action) in actions.iter().enumerate() {
+            canvas.paragraph(
+                &format!("{}. {}", index + 1, field(action, "title")),
+                Face::Bold,
+                9.5,
+                theme.primary,
+            );
+            let remediation = field(action, "remediation");
+            if !remediation.is_empty() {
+                canvas.paragraph(remediation, Face::Regular, 9.0, theme.muted);
+            }
+        }
+    }
+
+    let crosswalk = rows(payload, "crosswalk");
+    if !crosswalk.is_empty() {
+        section(&mut canvas, &theme, "Control Crosswalk");
+        for row in crosswalk {
+            table_row(
+                &mut canvas,
+                Face::Regular,
+                8.5,
+                theme.primary,
+                &[
+                    (62.0, field(row, "rule_id")),
+                    (220.0, field(row, "title")),
+                    (188.0, field(row, "tags")),
+                ],
+                Some(theme.hairline),
+            );
+        }
+    }
+
+    let waived = rows(payload, "waived");
+    if !waived.is_empty() {
+        section(&mut canvas, &theme, "Accepted Risks");
+        for row in waived {
+            table_row(
+                &mut canvas,
+                Face::Regular,
+                8.5,
+                theme.primary,
+                &[
+                    (62.0, field(row, "rule_id")),
+                    (150.0, field(row, "title")),
+                    (70.0, field(row, "owner")),
+                    (70.0, field(row, "expires_on")),
+                    (118.0, field(row, "reason")),
+                ],
+                Some(theme.hairline),
+            );
+        }
+    }
+
+    finish_document(canvas, "sec-kit Security Blueprint")
+}
+
+/// Lay out the Remediation Proof Certificate.
+fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
+    let theme = Theme::from_payload(payload);
+    let profile = field(payload, "profile_label");
+    let mut canvas = Canvas::new(profile.to_owned());
+
+    header(
+        &mut canvas,
+        &theme,
+        "Remediation Proof Certificate",
+        payload,
+    );
+
+    section(&mut canvas, &theme, "Outcome");
+    table_row(
+        &mut canvas,
+        Face::Bold,
+        11.0,
+        theme.primary,
+        &[(120.0, "Grade"), (120.0, "Before"), (120.0, "After")],
+        Some(theme.hairline),
+    );
+    table_row(
+        &mut canvas,
+        Face::Regular,
+        11.0,
+        theme.primary,
+        &[
+            (120.0, field(payload, "profile_label")),
+            (
+                120.0,
+                &format!(
+                    "{} ({})",
+                    field(payload, "before_grade"),
+                    plural(number(payload, "before_total"), "finding")
+                ),
+            ),
+            (
+                120.0,
+                &format!(
+                    "{} ({})",
+                    field(payload, "after_grade"),
+                    plural(number(payload, "after_total"), "finding")
+                ),
+            ),
+        ],
+        None,
+    );
+    canvas.paragraph(
+        &format!(
+            "{} resolved, {} unchanged, {} new.",
+            number(payload, "resolved_count"),
+            number(payload, "unchanged_count"),
+            number(payload, "new_count"),
+        ),
+        Face::Regular,
+        10.0,
+        theme.muted,
+    );
+    canvas.line(
+        &format!(
+            "Baseline {} | Current {}",
+            field(payload, "before_at"),
+            field(payload, "after_at")
+        ),
+        Face::Regular,
+        9.0,
+        theme.muted,
+        14.0,
+    );
+
+    let resolved = rows(payload, "resolved");
+    if !resolved.is_empty() {
+        section(&mut canvas, &theme, "Resolved");
+        for row in resolved {
+            table_row(
+                &mut canvas,
+                Face::Regular,
+                8.5,
+                theme.primary,
+                &[
+                    (62.0, field(row, "rule_id")),
+                    (200.0, field(row, "title")),
+                    (188.0, field(row, "compliance")),
+                ],
+                Some(theme.hairline),
+            );
+        }
+    }
+
+    let remaining = rows(payload, "remaining");
+    if !remaining.is_empty() {
+        section(&mut canvas, &theme, "Remaining");
+        for row in remaining {
+            table_row(
+                &mut canvas,
+                Face::Regular,
+                8.5,
+                theme.primary,
+                &[
+                    (62.0, field(row, "rule_id")),
+                    (58.0, field(row, "severity_label")),
+                    (330.0, field(row, "title")),
+                ],
+                Some(theme.hairline),
+            );
+        }
+    }
+
+    let waived = rows(payload, "waived");
+    if !waived.is_empty() {
+        section(&mut canvas, &theme, "Accepted Risks");
+        for row in waived {
+            table_row(
+                &mut canvas,
+                Face::Regular,
+                8.5,
+                theme.primary,
+                &[
+                    (62.0, field(row, "rule_id")),
+                    (170.0, field(row, "title")),
+                    (80.0, field(row, "owner")),
+                    (138.0, field(row, "expires_on")),
+                ],
+                Some(theme.hairline),
+            );
+        }
+    }
+
+    finish_document(canvas, "Remediation Proof Certificate")
 }
 
 /// JSON payload injected into the template.
@@ -452,57 +1247,6 @@ pub fn profile_label(profile: sec_kit_core::Profile) -> &'static str {
 }
 
 pub use crate::grade_for;
-
-/// Render a JSON value as a native Typst literal.
-///
-/// Avoids `json.decode` (not present in every Typst build) and needs no
-/// string-literal escaping beyond backslash and quote handling.
-fn to_typst_literal(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "none".to_owned(),
-        serde_json::Value::Bool(flag) => flag.to_string(),
-        serde_json::Value::Number(number) => number.to_string(),
-        serde_json::Value::String(text) => format!("\"{}\"", escape_typst_string(text)),
-        serde_json::Value::Array(values) => {
-            if values.is_empty() {
-                return "()".to_owned();
-            }
-            let items: Vec<String> = values.iter().map(to_typst_literal).collect();
-            // A single-element array needs a trailing comma in Typst.
-            if items.len() == 1 {
-                format!("({},)", items[0])
-            } else {
-                format!("({})", items.join(", "))
-            }
-        }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                return "(:)".to_owned();
-            }
-            let entries: Vec<String> = map
-                .iter()
-                .map(|(key, value)| format!("{key}: {}", to_typst_literal(value)))
-                .collect();
-            format!("({})", entries.join(", "))
-        }
-    }
-}
-
-/// Escape a string for embedding inside a Typst string literal.
-fn escape_typst_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 16);
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => {}
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -672,27 +1416,6 @@ mod tests {
         assert_eq!(grade_for(&counts), "D");
         counts.critical = 1;
         assert_eq!(grade_for(&counts), "F");
-    }
-
-    #[test]
-    fn typst_literal_handles_nesting_and_single_element_arrays() {
-        let value = serde_json::json!({
-            "one": [1],
-            "empty": [],
-            "nested": {"quoted": "a \"b\" c", "flag": true}
-        });
-        let literal = to_typst_literal(&value);
-        assert!(literal.contains("one: (1,)"));
-        assert!(literal.contains("empty: ()"));
-        assert!(literal.contains("flag: true"));
-        assert!(literal.contains("\\\""));
-    }
-
-    #[test]
-    fn escaping_produces_a_typst_literal() {
-        let escaped = escape_typst_string("a\"b\\c\nd");
-        assert!(escaped.contains("\\\""));
-        assert!(!escaped.contains('\n'));
     }
 
     #[test]
