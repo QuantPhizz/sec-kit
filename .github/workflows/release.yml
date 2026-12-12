@@ -211,7 +211,7 @@ jobs:
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          npx --yes @tauri-apps/cli@2 build \
+          npx --no-install tauri build \
             --target ${{ matrix.target }} \
             --bundles dmg,app
 
@@ -219,7 +219,7 @@ jobs:
         if: steps.signing.outputs.mode == 'unsigned'
         working-directory: apps/desktop-tauri
         run: |
-          npx --yes @tauri-apps/cli@2 build \
+          npx --no-install tauri build \
             --target ${{ matrix.target }} \
             --bundles dmg,app \
             --no-sign \
@@ -386,7 +386,7 @@ jobs:
 
       - name: Build desktop installers
         working-directory: apps/desktop-tauri
-        run: npx --yes @tauri-apps/cli@2 build --bundles msi,nsis
+        run: npx --no-install tauri build --bundles msi,nsis
 
       - name: Build CLI
         shell: pwsh
@@ -551,7 +551,7 @@ jobs:
       - name: Build desktop bundles
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         working-directory: apps/desktop-tauri
-        run: npx --yes @tauri-apps/cli@2 build --bundles deb,rpm,appimage
+        run: npx --no-install tauri build --bundles deb,rpm,appimage
 
       - name: Build CLI
         run: |
@@ -645,6 +645,12 @@ jobs:
             echo "::error::Refusing to publish unsigned artifacts on stable tag ${GITHUB_REF_NAME} (macos_signed=$MACOS_SIGNED windows_signed=$WINDOWS_SIGNED)"
             exit 1
           fi
+
+      # `generate_package_manifests.py` uses Python 3.10+ syntax, so pin the
+      # interpreter instead of depending on whatever the runner image ships.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - uses: actions/download-artifact@v8
         with:

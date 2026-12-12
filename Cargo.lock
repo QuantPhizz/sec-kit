@@ -3914,6 +3914,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
+ "reqwest",
  "sec-kit-core",
  "sec-kit-mcp-server",
  "sec-kit-net-probes",
@@ -3922,6 +3923,7 @@ dependencies = [
  "sec-kit-repo-audit",
  "sec-kit-report",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

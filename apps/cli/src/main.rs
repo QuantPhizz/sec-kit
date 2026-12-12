@@ -1,3 +1,5 @@
+mod update;
+
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -67,6 +69,8 @@ enum Command {
     Report(ReportArgs),
     /// List the read-only checks this build can run.
     Checks,
+    /// Check for or install a cryptographically verified release.
+    Update(UpdateArgs),
     /// Model Context Protocol server (read-only, diff-only).
     Mcp {
         #[command(subcommand)]
@@ -136,6 +140,19 @@ struct ApplyArgs {
     /// Write a Before→After Remediation Proof PDF. Requires `--verify`.
     #[arg(long, value_name = "PATH")]
     proof_out: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+struct UpdateArgs {
+    /// Report the available version without downloading anything.
+    #[arg(long)]
+    check: bool,
+    /// Consider prerelease tags (for example `v0.6.0-rc.1`).
+    #[arg(long)]
+    prerelease: bool,
+    /// Refuse all network access.
+    #[arg(long)]
+    offline: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -335,6 +352,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Diff(args) => diff(args),
         Command::Apply(args) => apply(args),
         Command::Fix(args) => fix(args),
+        Command::Update(args) => update_cli(args).await,
         Command::Undo(args) => undo(args),
         Command::Snapshots(args) => snapshots_cmd(args),
         Command::Run(_) => unreachable!("handled in main"),
@@ -526,6 +544,88 @@ fn diff(args: PlanArgs) -> Result<bool> {
         println!("# dry run: no files were modified. Apply with `sec-kit apply --yes`.");
     }
     Ok(false)
+}
+
+/// `sec-kit update` — check for, or install, a verified release.
+async fn update_cli(args: UpdateArgs) -> Result<bool> {
+    let current = env!("CARGO_PKG_VERSION");
+
+    if args.offline {
+        bail!(
+            "--offline refuses network access, so no update check ran. Re-run without --offline to contact {}",
+            update::REPO
+        );
+    }
+
+    let releases = update::fetch_releases().await?;
+    match update::select_candidate(&releases, current, args.prerelease) {
+        update::UpdateCheck::UpToDate { latest, .. } => {
+            println!("sec-kit {current} is up to date (latest published: {latest}).");
+            Ok(false)
+        }
+        update::UpdateCheck::NoRelease { .. } => {
+            bail!(
+                "a newer release exists but publishes no CLI build for {}/{}; see https://github.com/{}/releases",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                update::REPO
+            );
+        }
+        update::UpdateCheck::Available(candidate) => {
+            println!(
+                "Update available: {current} → {} ({})",
+                candidate.version, candidate.html_url
+            );
+            if args.check {
+                println!("Asset: {}", candidate.asset_name);
+                println!("Re-run `sec-kit update` without --check to install.");
+                return Ok(false);
+            }
+
+            let staging = update::private_staging_dir()?;
+            let archive = staging.join(&candidate.asset_name);
+            let sums_path = staging.join("SHA256SUMS.txt");
+
+            println!("Downloading {}", candidate.asset_name);
+            update::download(&candidate.asset_url, &archive).await?;
+            update::download(&candidate.sums_url, &sums_path).await?;
+
+            // 1. Authenticate the bytes against the published checksum.
+            let sums = std::fs::read_to_string(&sums_path)?;
+            let expected =
+                update::expected_sha256(&sums, &candidate.asset_name).with_context(|| {
+                    format!(
+                        "{} does not list a checksum for {}",
+                        candidate.sums_url, candidate.asset_name
+                    )
+                })?;
+            update::verify_digest(&archive, &expected)?;
+            println!("SHA-256 verified: {expected}");
+
+            // 2. Extract exactly one member, rejecting any unsafe archive layout.
+            let extracted = update::extract_single_member(
+                &archive,
+                update::binary_member_name(),
+                &staging.join("extracted"),
+            )?;
+
+            // 3. Platform signature, after the digest check.
+            let signature = update::verify_platform_signature(&extracted)?;
+            println!("Signature: {signature}");
+
+            // 4. Atomic swap next to the running executable.
+            let current_exe =
+                std::env::current_exe().context("cannot locate the running binary")?;
+            update::atomic_swap(&extracted, &current_exe)?;
+            println!(
+                "Updated {} to {}.",
+                current_exe.display(),
+                candidate.version
+            );
+            let _ = std::fs::remove_dir_all(&staging);
+            Ok(false)
+        }
+    }
 }
 
 /// Remediators plus the actions they planned for one workspace.

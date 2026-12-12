@@ -209,3 +209,49 @@ fn waived_findings_are_never_patched_by_apply() {
 
     let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
 }
+
+#[test]
+fn update_offline_refuses_network_access_before_any_check() {
+    let (_workspace, home) = sandbox("update-offline");
+
+    let output = sec_kit(&home)
+        .args(["update", "--offline"])
+        .output()
+        .expect("run sec-kit update --offline");
+
+    assert!(
+        !output.status.success(),
+        "--offline must not silently attempt a network check"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--offline refuses network access"),
+        "unexpected error: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn update_check_reports_without_writing_anything() {
+    let (workspace, home) = sandbox("update-check");
+
+    let output = sec_kit(&home)
+        .args(["update", "--check"])
+        .output()
+        .expect("run sec-kit update --check");
+
+    // Network availability varies in CI, so accept either a completed check or
+    // a clean, non-panicking error - never a partial write.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "update --check must never panic: {stderr}"
+    );
+    assert!(
+        std::fs::read_dir(&workspace).unwrap().next().is_none(),
+        "update --check must not write into the workspace"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
