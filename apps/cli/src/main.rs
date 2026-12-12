@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -10,11 +11,16 @@ use sec_kit_core::{
 };
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
-use sec_kit_remediate::{apply_all, default_remediators, plan_all, snapshot};
+use sec_kit_remediate::pipeline::{
+    RemediationScanOptions, ScanSurface, remediation_findings, remediation_scan,
+};
+use sec_kit_remediate::{
+    PlannedAction, Remediator, apply_all, default_remediators, plan_all, snapshot,
+};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo, sbom};
 #[cfg(feature = "pdf")]
 use sec_kit_report::pdf;
-use sec_kit_report::{crosswalk, drift as drift_report, markdown, sarif};
+use sec_kit_report::{crosswalk, drift as drift_report, grade_for, history, markdown, sarif};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +46,8 @@ enum Command {
     Diff(PlanArgs),
     /// Apply approved remediations with an atomic rollback snapshot.
     Apply(ApplyArgs),
+    /// Preview, confirm, and apply every safe fix in one step.
+    Fix(FixArgs),
     /// Verify hashes and roll back a snapshot.
     Undo(UndoArgs),
     /// List rollback snapshots stored in the local vault.
@@ -122,6 +130,26 @@ struct ApplyArgs {
     /// Confirm the mutation. Without this flag nothing is written.
     #[arg(long)]
     yes: bool,
+    /// Capture a pre-apply baseline, re-scan after applying, and report drift.
+    #[arg(long)]
+    verify: bool,
+    /// Write a Before→After Remediation Proof PDF. Requires `--verify`.
+    #[arg(long, value_name = "PATH")]
+    proof_out: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+struct FixArgs {
+    #[arg(long, default_value = "starter")]
+    profile: String,
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Skip the interactive confirmation prompt.
+    #[arg(long)]
+    yes: bool,
+    /// Also write a Before→After Remediation Proof PDF.
+    #[arg(long, value_name = "PATH")]
+    proof_out: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -306,6 +334,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Sbom(args) => sbom_cmd(args),
         Command::Diff(args) => diff(args),
         Command::Apply(args) => apply(args),
+        Command::Fix(args) => fix(args),
         Command::Undo(args) => undo(args),
         Command::Snapshots(args) => snapshots_cmd(args),
         Command::Run(_) => unreachable!("handled in main"),
@@ -469,15 +498,9 @@ fn diff(args: PlanArgs) -> Result<bool> {
         .with_context(|| format!("cannot resolve {}", args.path.display()))?;
     let home = home_dir()?;
 
-    let mut report = ScanReport::new(profile, workspace.display().to_string());
-    merge(&mut report, current_host_adapter().audit(profile));
-    merge(
-        &mut report,
-        audit_repo(&workspace, profile, &RepoAuditOptions::default()),
-    );
-
+    let (_, findings) = remediation_findings(profile, Some(&workspace), ScanSurface::Cli);
     let remediators = default_remediators(&home, &workspace);
-    let actions = plan_all(&remediators, &report.findings, profile)?;
+    let actions = plan_all(&remediators, &findings, profile)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&actions)?);
@@ -505,29 +528,36 @@ fn diff(args: PlanArgs) -> Result<bool> {
     Ok(false)
 }
 
+/// Remediators plus the actions they planned for one workspace.
+type WorkspacePlan = (Vec<Box<dyn Remediator>>, Vec<PlannedAction>);
+
+/// Plan every safe fix for a workspace through the shared pipeline.
+fn plan_workspace(profile: Profile, workspace: &Path) -> Result<WorkspacePlan> {
+    let home = home_dir()?;
+    let (_, findings) = remediation_findings(profile, Some(workspace), ScanSurface::Cli);
+    let remediators = default_remediators(&home, workspace);
+    let actions = plan_all(&remediators, &findings, profile)?;
+    Ok((remediators, actions))
+}
+
 fn apply(args: ApplyArgs) -> Result<bool> {
-    let profile = parse_profile(&args.profile)?;
-    if !profile.allows_remediation() {
-        bail!("profile `family` is read-only; remediation requires starter or higher");
+    if args.proof_out.is_some() && !args.verify {
+        bail!("--proof-out requires --verify so the proof pairs real before/after reports");
     }
+    let profile = parse_profile(&args.profile)?;
     let workspace = args
         .path
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", args.path.display()))?;
-    let home = home_dir()?;
 
-    let mut report = ScanReport::new(profile, workspace.display().to_string());
-    merge(&mut report, current_host_adapter().audit(profile));
-    merge(
-        &mut report,
-        audit_repo(&workspace, profile, &RepoAuditOptions::default()),
-    );
-
-    let remediators = default_remediators(&home, &workspace);
-    let actions = plan_all(&remediators, &report.findings, profile)?;
+    let (remediators, actions) = plan_workspace(profile, &workspace)?;
 
     if actions.is_empty() {
-        println!("No applicable remediations.");
+        println!(
+            "No applicable remediations for profile={} at {}",
+            profile,
+            workspace.display()
+        );
         return Ok(false);
     }
 
@@ -540,6 +570,18 @@ fn apply(args: ApplyArgs) -> Result<bool> {
         return Ok(false);
     }
 
+    // Pre-apply sanitized baseline, captured before any file is touched.
+    let before = if args.verify {
+        Some(remediation_scan(
+            profile,
+            Some(&workspace),
+            ScanSurface::Cli,
+            &RemediationScanOptions::default(),
+        ))
+    } else {
+        None
+    };
+
     let directory = apply_all(&remediators, &actions)?;
     let snapshot_id = directory
         .file_name()
@@ -549,8 +591,100 @@ fn apply(args: ApplyArgs) -> Result<bool> {
         "Applied {} action(s). Snapshot: {snapshot_id}",
         actions.len()
     );
+
+    if let Some(before) = before {
+        let after = remediation_scan(
+            profile,
+            Some(&workspace),
+            ScanSurface::Cli,
+            &RemediationScanOptions::default(),
+        );
+        let before = before.sanitized();
+        let after = after.sanitized();
+        let result = drift_report::drift(&after, &before);
+        let before_grade = grade_for(&before.counts());
+        let after_grade = grade_for(&after.counts());
+        let resolved = result.resolved_findings.len();
+        let remaining = after.findings.iter().filter(|f| f.auto_fixable).count();
+
+        // Best-effort history so the proof PDF can pair the exact reports later.
+        for report in [&before, &after] {
+            let _ = history::record_scan(report);
+        }
+
+        println!("Grade: {before_grade} → {after_grade}");
+        println!("Resolved: {resolved} finding(s); {remaining} actionable remaining.");
+
+        if let Some(path) = args.proof_out.as_deref() {
+            write_proof_pdf(&before, &after, path)?;
+            println!("Proof written to {}", path.display());
+        }
+    }
+
     println!("Roll back with `sec-kit undo {snapshot_id}`.");
     Ok(false)
+}
+
+#[cfg(feature = "pdf")]
+fn write_proof_pdf(before: &ScanReport, after: &ScanReport, path: &Path) -> Result<()> {
+    let bytes = pdf::render_proof_pdf(before, after, &pdf::BrandConfig::default())?;
+    std::fs::write(path, bytes)
+        .with_context(|| format!("cannot write proof PDF to {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(feature = "pdf"))]
+fn write_proof_pdf(_before: &ScanReport, _after: &ScanReport, _path: &Path) -> Result<()> {
+    bail!(
+        "this build was compiled without PDF support; rebuild with `--features pdf` to use --proof-out"
+    )
+}
+
+/// `sec-kit fix` — preview, confirm, then `apply --verify` in one step.
+fn fix(args: FixArgs) -> Result<bool> {
+    let profile = parse_profile(&args.profile)?;
+    let workspace = args
+        .path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", args.path.display()))?;
+
+    let (_, actions) = plan_workspace(profile, &workspace)?;
+    if actions.is_empty() {
+        println!(
+            "No applicable remediations for profile={} at {}",
+            profile,
+            workspace.display()
+        );
+        return Ok(false);
+    }
+
+    println!("Planned actions:");
+    for action in &actions {
+        println!("  {} — {}", action.finding_id, action.description);
+    }
+
+    if !args.yes {
+        // Fail closed: never assume consent from a non-interactive shell.
+        if !std::io::stdin().is_terminal() {
+            bail!("stdin is not interactive; re-run `sec-kit fix` with `--yes` to apply");
+        }
+        print!("\nApply {} action(s)? [y/N] ", actions.len());
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Aborted; nothing was written.");
+            return Ok(false);
+        }
+    }
+
+    apply(ApplyArgs {
+        profile: args.profile,
+        path: workspace,
+        yes: true,
+        verify: true,
+        proof_out: args.proof_out,
+    })
 }
 
 fn undo(args: UndoArgs) -> Result<bool> {

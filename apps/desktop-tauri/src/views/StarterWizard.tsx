@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import type { PlannedAction, ScanReport, SnapshotManifest } from "../ipc";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type { PlannedAction, ScanReport, SnapshotManifest, VerificationSummary } from "../ipc";
 import {
   applyRemediation,
+  exportReport,
   listSnapshots,
   previewRemediation,
   undoRemediation,
@@ -11,6 +12,17 @@ import {
 import { shortenPath } from "../format";
 
 /** Tier 1A — AI Starter Kit: keychain migration and MCP diff review. */
+
+/** One-line before→after summary shown after an Apply & Verify run. */
+function describeVerification(
+  manifest: SnapshotManifest,
+  verification: VerificationSummary | null,
+): string {
+  const applied = `Applied ${manifest.actions_applied.length} change(s). Saved in Rollback Vault (${manifest.snapshot_id}).`;
+  if (verification === null) return applied;
+  const grade = `Posture ${verification.before_grade} → ${verification.after_grade}.`;
+  return `${applied} ${grade} ${verification.resolved_count} resolved, ${verification.remaining_count} actionable remaining.`;
+}
 
 interface Props {
   report: ScanReport | null;
@@ -52,6 +64,7 @@ export default function StarterWizard({
   const [actions, setActions] = useState<PlannedAction[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [manifest, setManifest] = useState<SnapshotManifest | null>(null);
+  const [verification, setVerification] = useState<VerificationSummary | null>(null);
   const [vault, setVault] = useState<SnapshotManifest[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,13 +124,14 @@ export default function StarterWizard({
       const result = await applyRemediation({
         actionIds: selected,
         userConfirmed: true,
+        profile: "starter",
+        verify: true,
         ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
-      setManifest(result);
+      setManifest(result.manifest);
+      setVerification(result.verification ?? null);
       setActions([]);
-      setNotice(
-        `Applied ${result.actions_applied.length} change(s). Saved in Rollback Vault (${result.snapshot_id}).`,
-      );
+      setNotice(describeVerification(result.manifest, result.verification ?? null));
       await refreshVault();
     } catch (caught) {
       setError(toUiError(caught).message);
@@ -134,6 +148,8 @@ export default function StarterWizard({
       setNotice(`Restored ${result.restored.length} file(s) from snapshot ${result.snapshot_id}.`);
       if (manifest?.snapshot_id === snapshotId) {
         setManifest(null);
+    setVerification(null);
+        setVerification(null);
       }
       await refreshVault();
     } catch (caught) {
@@ -146,6 +162,34 @@ export default function StarterWizard({
   async function undo(): Promise<void> {
     if (manifest === null) return;
     await undoSnapshot(manifest.snapshot_id);
+  }
+
+  /**
+   * Export the verified before→after proof. The backend pairs the recorded
+   * pre-apply history entry with this post-apply report.
+   */
+  async function exportProof(): Promise<void> {
+    if (verification === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const destPath = await save({
+        title: "Save Remediation Proof PDF",
+        defaultPath: "sec-kit-remediation-proof.pdf",
+        filters: [{ name: "PDF document", extensions: ["pdf"] }],
+      });
+      if (destPath === null) return;
+      const result = await exportReport({
+        report: verification.post_report,
+        format: "proof-pdf",
+        destPath,
+      });
+      setNotice(`Proof PDF written to ${shortenPath(result.path)}.`);
+    } catch (caught) {
+      setError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   function toggle(actionId: string): void {
@@ -164,6 +208,8 @@ export default function StarterWizard({
         setActions([]);
         setSelected([]);
         setManifest(null);
+    setVerification(null);
+        setVerification(null);
         setNotice(null);
         onSelectProject(chosen);
       }
@@ -176,6 +222,7 @@ export default function StarterWizard({
     setActions([]);
     setSelected([]);
     setManifest(null);
+    setVerification(null);
     setNotice(null);
     onSelectProject(null);
   }
@@ -234,8 +281,13 @@ export default function StarterWizard({
             onClick={apply}
             disabled={busy || selected.length === 0}
           >
-            Apply {selected.length > 0 ? `(${selected.length})` : ""}
+            Apply &amp; Verify {selected.length > 0 ? `(${selected.length})` : ""}
           </button>
+          {verification !== null && (
+            <button type="button" className="btn-quiet" onClick={exportProof} disabled={busy}>
+              Export Proof PDF
+            </button>
+          )}
           <button
             type="button"
             className="btn-quiet"

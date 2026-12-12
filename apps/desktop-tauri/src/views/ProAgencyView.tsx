@@ -349,12 +349,17 @@ export default function ProAgencyView({
       const result = await applyRemediation({
         actionIds: selectedActions,
         userConfirmed: true,
+        profile: mode === "agency" ? "agency" : "pro",
+        verify: true,
         ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
-      setManifest(result);
+      setManifest(result.manifest);
       setActions([]);
+      const verification = result.verification ?? null;
       setNotice(
-        `Applied ${result.actions_applied.length} change(s). Rollback snapshot ${result.snapshot_id} is ready.`,
+        verification === null
+          ? `Applied ${result.manifest.actions_applied.length} change(s). Rollback snapshot ${result.manifest.snapshot_id} is ready.`
+          : `Applied ${result.manifest.actions_applied.length} change(s). Posture ${verification.before_grade} → ${verification.after_grade}, ${verification.resolved_count} resolved, ${verification.remaining_count} actionable remaining. Snapshot ${result.manifest.snapshot_id}.`,
       );
     } catch (caught) {
       setRemError(toUiError(caught).message);
@@ -679,7 +684,7 @@ export default function ProAgencyView({
               onClick={applyRemediations}
               disabled={busy || selectedActions.length === 0}
             >
-              Apply {selectedActions.length > 0 ? `(${selectedActions.length})` : ""}
+              Apply &amp; Verify {selectedActions.length > 0 ? `(${selectedActions.length})` : ""}
             </button>
             <button
               type="button"

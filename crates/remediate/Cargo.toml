@@ -11,6 +11,9 @@ description = "Safe, reversible remediation engine for sec-kit"
 
 [dependencies]
 sec-kit-core.workspace = true
+sec-kit-os-adapters.workspace = true
+sec-kit-repo-audit.workspace = true
+sec-kit-report.workspace = true
 anyhow.workspace = true
 jiff.workspace = true
 hex.workspace = true

@@ -12,10 +12,7 @@ use sec_kit_net_probes::{ProbeOptions, audit_domain, normalize_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
 use sec_kit_os_adapters::guard::{self, GuardStatus};
 use sec_kit_remediate::snapshot::{self, SnapshotManifest};
-use sec_kit_remediate::solutions::{
-    self, FixSnippet, LocalAiBindLockRemediator, McpHookHardener, McpPermissionGuardRemediator,
-    McpRootHardener, McpRunnerConsentHardener, StartupQuarantineRemediator,
-};
+use sec_kit_remediate::solutions::{self, FixSnippet};
 use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
 use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
 #[cfg(feature = "pdf")]
@@ -99,6 +96,32 @@ pub struct ApplyRemediationRequest {
     /// Must match the folder the preview was produced from.
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Profile the preview was planned at. Defaults to `Starter`; `Family` is
+    /// rejected because it is read-only by contract.
+    #[serde(default)]
+    pub profile: Option<Profile>,
+    /// Re-scan after applying and return a before/after grade summary.
+    #[serde(default)]
+    pub verify: Option<bool>,
+}
+
+/// Before/after summary returned when `verify` is requested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationSummary {
+    pub before_grade: String,
+    pub after_grade: String,
+    pub resolved_count: usize,
+    pub remaining_count: usize,
+    /// Always sanitized before it crosses IPC.
+    pub post_report: ScanReport,
+}
+
+/// `apply_remediation` result: the rollback manifest plus optional verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyRemediationResult {
+    pub manifest: SnapshotManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSummary>,
 }
 
 /// `undo_remediation` request.
@@ -420,7 +443,8 @@ pub(crate) fn preview_remediation_with(
         .cloned()
         .collect();
 
-    let remediators = remediators_for(&home, workspace.as_deref(), store);
+    let remediators =
+        sec_kit_remediate::default_remediators_with_store(&home, workspace.as_deref(), store);
     let mut actions = plan_all(&remediators, &selected, request.profile)?;
     // Defence in depth: diffs are already scrubbed by the remediators.
     for action in &mut actions {
@@ -430,7 +454,9 @@ pub(crate) fn preview_remediation_with(
 }
 
 /// Apply planned actions and return the rollback manifest.
-pub fn apply_remediation(request: ApplyRemediationRequest) -> Result<SnapshotManifest, UiError> {
+pub fn apply_remediation(
+    request: ApplyRemediationRequest,
+) -> Result<ApplyRemediationResult, UiError> {
     apply_remediation_with(request, &sec_kit_remediate::OsKeychain)
 }
 
@@ -438,7 +464,7 @@ pub fn apply_remediation(request: ApplyRemediationRequest) -> Result<SnapshotMan
 pub(crate) fn apply_remediation_with(
     request: ApplyRemediationRequest,
     store: &dyn sec_kit_remediate::KeyStore,
-) -> Result<SnapshotManifest, UiError> {
+) -> Result<ApplyRemediationResult, UiError> {
     if !request.user_confirmed {
         return Err(UiError::forbidden(
             "user_confirmed must be true before any write",
@@ -448,14 +474,24 @@ pub(crate) fn apply_remediation_with(
         return Err(UiError::invalid("no action_ids supplied"));
     }
 
+    // Profile enforcement: `Family` is read-only by contract, and an omitted
+    // profile must default to the least-privileged writing tier.
+    let profile = request.profile.unwrap_or(Profile::Starter);
+    if matches!(profile, Profile::Family) {
+        return Err(UiError::forbidden(
+            "the family profile is read-only and cannot apply remediations",
+        ));
+    }
+    let verify = request.verify.unwrap_or(false);
+
     let home = home_dir()?;
     let workspace = resolve_workspace(request.repo_path.as_deref())?;
 
     // Recompute the plan from live state; never trust client-supplied diffs.
-    let profile = Profile::Pro;
-    let report = scan_for_remediation(profile, workspace.as_deref())?;
-    let remediators = remediators_for(&home, workspace.as_deref(), store);
-    let planned = plan_all(&remediators, &report.findings, profile)?;
+    let before = scan_for_remediation(profile, workspace.as_deref())?;
+    let remediators =
+        sec_kit_remediate::default_remediators_with_store(&home, workspace.as_deref(), store);
+    let planned = plan_all(&remediators, &before.findings, profile)?;
 
     let selected: Vec<PlannedAction> = planned
         .into_iter()
@@ -468,7 +504,7 @@ pub(crate) fn apply_remediation_with(
     }
 
     let directory = apply_all(&remediators, &selected)?;
-    let manifest = snapshot::load_manifest_at(
+    let manifest = sanitize_manifest(snapshot::load_manifest_at(
         directory
             .parent()
             .ok_or_else(|| UiError::internal("snapshot directory has no parent"))?,
@@ -477,8 +513,43 @@ pub(crate) fn apply_remediation_with(
             .map(|name| name.to_string_lossy())
             .as_deref()
             .ok_or_else(|| UiError::internal("snapshot directory has no name"))?,
-    )?;
-    Ok(sanitize_manifest(manifest))
+    )?);
+
+    let verification = if verify {
+        let after = scan_for_remediation(profile, workspace.as_deref())?;
+        Some(verification_summary(&before, &after))
+    } else {
+        None
+    };
+
+    Ok(ApplyRemediationResult {
+        manifest,
+        verification,
+    })
+}
+
+/// Build the sanitized before/after summary and pair both reports in history so
+/// "Export Remediation Proof PDF" has the exact baseline to diff against.
+fn verification_summary(before: &ScanReport, after: &ScanReport) -> VerificationSummary {
+    let before_clean = before.sanitized();
+    let after_clean = after.sanitized();
+    let result = drift::drift(&after_clean, &before_clean);
+
+    // Best-effort: proof export must not fail because history is unavailable.
+    let _ = history::record_scan(&before_clean);
+    let _ = history::record_scan(&after_clean);
+
+    VerificationSummary {
+        before_grade: grade_for(&before_clean.counts()).to_owned(),
+        after_grade: grade_for(&after_clean.counts()).to_owned(),
+        resolved_count: result.resolved_findings.len(),
+        remaining_count: after_clean
+            .findings
+            .iter()
+            .filter(|finding| finding.auto_fixable)
+            .count(),
+        post_report: after_clean,
+    }
 }
 
 /// Restore a snapshot after verifying post-image hashes.
@@ -586,59 +657,20 @@ fn resolve_workspace(repo_path: Option<&str>) -> Result<Option<PathBuf>, UiError
     Ok(None)
 }
 
-/// Remediators for the current session. The keychain migrator is only included
-/// when a project folder is selected, because it rewrites `<workspace>/.env`.
-fn remediators_for<'a>(
-    home: &Path,
-    workspace: Option<&Path>,
-    store: &'a dyn sec_kit_remediate::KeyStore,
-) -> Vec<Box<dyn sec_kit_remediate::Remediator + 'a>> {
-    let mut remediators: Vec<Box<dyn sec_kit_remediate::Remediator + 'a>> = Vec::new();
-    if let Some(workspace) = workspace {
-        remediators.push(Box::new(sec_kit_remediate::KeychainMigrator::new(
-            workspace.join(".env"),
-            store,
-            workspace.display().to_string(),
-        )));
-        remediators.push(Box::new(LocalAiBindLockRemediator::new(
-            workspace.join(".env"),
-        )));
-        for mcp_cfg in solutions::workspace_mcp_configs(workspace) {
-            remediators.push(Box::new(McpRootHardener::new(mcp_cfg, workspace)));
-        }
-    }
-    for ai_cfg in solutions::discover_ai_config_files(home, workspace) {
-        remediators.push(Box::new(McpRunnerConsentHardener::new(ai_cfg.clone())));
-        remediators.push(Box::new(McpHookHardener::new(ai_cfg.clone())));
-        remediators.push(Box::new(McpPermissionGuardRemediator::new(ai_cfg)));
-    }
-    remediators.push(Box::new(StartupQuarantineRemediator::new(home)));
-    remediators.push(Box::new(sec_kit_remediate::SshPqHardener::new(home)));
-    remediators.push(Box::new(sec_kit_remediate::GitSshSignHardener::new(home)));
-    remediators
-}
-
 /// Internal unsanitized scan used solely by remediation planners/appliers so
 /// local remediators (e.g. `StartupQuarantineRemediator`) see real paths
 /// before outputs are scrubbed at the IPC return boundary.
+///
+/// Delegates to the shared pipeline so Desktop plans against exactly the same
+/// finding set as CLI and MCP, including AI-stack configs and `.sec-kit.toml`
+/// waivers.
 fn scan_for_remediation(profile: Profile, workspace: Option<&Path>) -> Result<ScanReport, UiError> {
-    let mut report = ScanReport::new(
+    Ok(sec_kit_remediate::pipeline::remediation_scan(
         profile,
-        workspace.map_or_else(
-            || "host:device".to_owned(),
-            |path| path.display().to_string(),
-        ),
-    );
-    merge(&mut report, current_host_adapter().audit(profile));
-    if let Some(workspace) = workspace {
-        merge(
-            &mut report,
-            audit_repo(workspace, profile, &RepoAuditOptions::default()),
-        );
-    }
-    report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
-    report.sort();
-    Ok(report)
+        workspace,
+        sec_kit_remediate::pipeline::ScanSurface::Desktop,
+        &sec_kit_remediate::pipeline::RemediationScanOptions::default(),
+    ))
 }
 
 fn merge(report: &mut ScanReport, run: AuditRun) {
@@ -1141,6 +1173,8 @@ mod tests {
             action_ids: vec!["ssh-pq-hardener".to_owned()],
             user_confirmed: false,
             repo_path: None,
+            profile: None,
+            verify: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "forbidden");
@@ -1153,6 +1187,8 @@ mod tests {
             action_ids: Vec::new(),
             user_confirmed: true,
             repo_path: None,
+            profile: None,
+            verify: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -1164,9 +1200,102 @@ mod tests {
             action_ids: vec!["not-a-real-action".to_owned()],
             user_confirmed: true,
             repo_path: None,
+            profile: None,
+            verify: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
+    }
+
+    #[test]
+    fn apply_rejects_the_read_only_family_profile() {
+        let error = apply_remediation(ApplyRemediationRequest {
+            action_ids: vec!["gitignore-env-hardener".to_owned()],
+            user_confirmed: true,
+            repo_path: None,
+            profile: Some(Profile::Family),
+            verify: None,
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "forbidden");
+        assert!(
+            error.message.contains("family"),
+            "unexpected message: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn apply_verify_returns_a_sanitized_post_report_and_accurate_resolved_count() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let project = temp_workspace("apply-verify-project");
+        let home = temp_workspace("apply-verify-home");
+        std::fs::write(project.join(".env"), "PUBLIC_URL=https://example.com\n").unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_state = std::env::var_os("XDG_STATE_HOME");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        }
+
+        let store = sec_kit_remediate::MemoryKeyStore::default();
+        let result = apply_remediation_with(
+            ApplyRemediationRequest {
+                action_ids: vec!["gitignore-env-hardener".to_owned()],
+                user_confirmed: true,
+                repo_path: Some(project.display().to_string()),
+                profile: Some(Profile::Starter),
+                verify: Some(true),
+            },
+            &store,
+        )
+        .expect("apply with verify should succeed");
+
+        let verification = result.verification.expect("verify: true needs a summary");
+        assert!(
+            verification.resolved_count >= 1,
+            "resolved_count should reflect the fixed SECRET-004: {verification:?}"
+        );
+        // The host adapter contributes environment-dependent findings, so the
+        // absolute grade is not deterministic here; assert the contract instead.
+        for grade in [&verification.before_grade, &verification.after_grade] {
+            assert!(
+                matches!(grade.as_str(), "A" | "B" | "C" | "D" | "F"),
+                "unexpected grade letter: {grade}"
+            );
+        }
+        assert!(
+            !verification
+                .post_report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "SECRET-004"),
+            "the hardened .gitignore should clear SECRET-004 from the post report"
+        );
+
+        // The post report crosses IPC, so it must already be scrubbed.
+        let rendered = serde_json::to_string(&verification.post_report).unwrap();
+        assert!(!rendered.contains(&home.display().to_string()));
+        assert!(!rendered.contains("alice"));
+
+        assert!(project.join(".gitignore").exists());
+
+        // SAFETY: restore under ENV_LOCK.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match previous_state {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1572,6 +1701,8 @@ mod tests {
                 action_ids: vec![action.action_id.clone()],
                 user_confirmed: true,
                 repo_path: Some(repo_path.clone()),
+                profile: None,
+                verify: None,
             },
             &store,
         )
@@ -1588,7 +1719,7 @@ mod tests {
 
         // 4. undo — byte-identical restore
         let undo = undo_remediation(UndoRemediationRequest {
-            snapshot_id: manifest.snapshot_id.clone(),
+            snapshot_id: manifest.manifest.snapshot_id.clone(),
             force: false,
         })
         .expect("undo should succeed");
@@ -1741,6 +1872,8 @@ mod tests {
                 action_ids: vec!["startup-quarantine".to_owned()],
                 user_confirmed: true,
                 repo_path: None,
+                profile: None,
+                verify: None,
             },
             &store,
         )
@@ -1750,14 +1883,15 @@ mod tests {
         assert!(disabled.contains("<true/>"));
         // Manifest returned over IPC must scrub usernames.
         assert!(
-            manifest
-                .entries
-                .iter()
-                .all(|e| !e.target_path.display().to_string().contains("alice"))
+            manifest.manifest.entries.iter().all(|e| !e
+                .target_path
+                .display()
+                .to_string()
+                .contains("alice"))
         );
 
         let undo = undo_remediation(UndoRemediationRequest {
-            snapshot_id: manifest.snapshot_id,
+            snapshot_id: manifest.manifest.snapshot_id,
             force: false,
         })
         .expect("undo should succeed");

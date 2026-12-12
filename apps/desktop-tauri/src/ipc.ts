@@ -80,6 +80,19 @@ export interface SnapshotManifest {
   entries: SnapshotEntry[];
 }
 
+export interface VerificationSummary {
+  before_grade: string;
+  after_grade: string;
+  resolved_count: number;
+  remaining_count: number;
+  post_report: ScanReport;
+}
+
+export interface ApplyRemediationResult {
+  manifest: SnapshotManifest;
+  verification?: VerificationSummary | null;
+}
+
 export interface UndoResult {
   snapshot_id: string;
   restored: string[];
@@ -238,12 +251,16 @@ export async function applyRemediation(input: {
   actionIds: string[];
   userConfirmed: boolean;
   repoPath?: string;
-}): Promise<SnapshotManifest> {
-  return invoke<SnapshotManifest>("apply_remediation", {
+  profile?: Profile;
+  verify?: boolean;
+}): Promise<ApplyRemediationResult> {
+  return invoke<ApplyRemediationResult>("apply_remediation", {
     request: {
       action_ids: input.actionIds,
       user_confirmed: input.userConfirmed,
       repo_path: input.repoPath ?? null,
+      profile: input.profile ?? null,
+      verify: input.verify ?? null,
     },
   });
 }

@@ -5,9 +5,9 @@
 //! accepts an arbitrary file path for reading, runs a shell, or returns raw OS errors.
 
 use crate::ipc::{
-    ApplyRemediationRequest, ExportReportRequest, ExportResult, GuardActionResult,
-    ManageGuardRequest, OpenSettingResult, OpenSystemSettingRequest, PostureInsights,
-    PostureInsightsRequest, PreviewRemediationRequest, RunScanRequest, UiError,
+    ApplyRemediationRequest, ApplyRemediationResult, ExportReportRequest, ExportResult,
+    GuardActionResult, ManageGuardRequest, OpenSettingResult, OpenSystemSettingRequest,
+    PostureInsights, PostureInsightsRequest, PreviewRemediationRequest, RunScanRequest, UiError,
     UndoRemediationRequest, UndoResult,
 };
 use sec_kit_remediate::snapshot::SnapshotManifest;
@@ -30,7 +30,7 @@ pub async fn preview_remediation(
 #[tauri::command]
 pub async fn apply_remediation(
     request: ApplyRemediationRequest,
-) -> Result<SnapshotManifest, UiError> {
+) -> Result<ApplyRemediationResult, UiError> {
     blocking(move || crate::ipc::apply_remediation(request)).await
 }
 

@@ -1,6 +1,7 @@
 //! Deterministic, reversible hardening actions (Spec 04 §3.4).
 
 pub mod diff;
+pub mod pipeline;
 pub mod snapshot;
 pub mod solutions;
 

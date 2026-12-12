@@ -1,0 +1,211 @@
+//! End-to-end coverage for `apply --verify --proof-out` and `sec-kit fix`
+//! (Spec 09 §2 Add #3).
+//!
+//! Hermetic by construction: `HOME` and `XDG_STATE_HOME` point at a temp dir so
+//! the history store and snapshot vault never touch the developer's real home,
+//! and the only selected remediation is `gitignore-env-hardener`, which needs
+//! no keychain and never requires elevation.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn sandbox(label: &str) -> (PathBuf, PathBuf) {
+    let root =
+        std::env::temp_dir().join(format!("sec-kit-cli-apply-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    (workspace, home)
+}
+
+fn sec_kit(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sec-kit"));
+    cmd.env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("SEC_KIT_TEST_HOME", home);
+    cmd
+}
+
+/// A workspace whose only actionable finding is `SECRET-004` (unignored `.env`).
+fn seed_workspace(workspace: &Path) {
+    std::fs::write(workspace.join(".env"), "PUBLIC_URL=https://example.com\n").unwrap();
+    assert!(!workspace.join(".gitignore").exists());
+}
+
+#[test]
+fn apply_verify_writes_proof_pdf_and_reports_grade_delta() {
+    let (workspace, home) = sandbox("verify");
+    seed_workspace(&workspace);
+    let proof = workspace.join("proof.pdf");
+
+    let output = sec_kit(&home)
+        .args(["apply", "--yes", "--verify", "--proof-out"])
+        .arg(&proof)
+        .arg("--path")
+        .arg(&workspace)
+        .output()
+        .expect("run sec-kit apply");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "apply --verify failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    assert!(
+        stdout.contains("Grade: ") && stdout.contains('→'),
+        "expected a before → after grade delta:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Resolved:"),
+        "expected a resolved count:\n{stdout}"
+    );
+
+    // The fix must actually have landed.
+    let gitignore = std::fs::read_to_string(workspace.join(".gitignore")).unwrap();
+    assert!(gitignore.contains(".env"), "gitignore: {gitignore}");
+
+    // And the proof must be a real PDF.
+    let bytes = std::fs::read(&proof).expect("proof.pdf should exist");
+    assert!(
+        bytes.starts_with(b"%PDF-"),
+        "proof output is not a PDF: {:?}",
+        &bytes[..bytes.len().min(8)]
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn proof_out_without_verify_fails_closed() {
+    let (workspace, home) = sandbox("no-verify");
+    seed_workspace(&workspace);
+
+    let output = sec_kit(&home)
+        .args(["apply", "--yes", "--proof-out"])
+        .arg(workspace.join("proof.pdf"))
+        .arg("--path")
+        .arg(&workspace)
+        .output()
+        .expect("run sec-kit apply");
+
+    assert!(
+        !output.status.success(),
+        "--proof-out must require --verify"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--proof-out requires --verify"),
+        "unexpected error: {stderr}"
+    );
+    // Fail-closed: nothing written.
+    assert!(!workspace.join(".gitignore").exists());
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn fix_fails_closed_without_yes_in_a_non_interactive_shell() {
+    let (workspace, home) = sandbox("fix-noninteractive");
+    seed_workspace(&workspace);
+
+    let output = sec_kit(&home)
+        .args(["fix", "--path"])
+        .arg(&workspace)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run sec-kit fix");
+
+    assert!(
+        !output.status.success(),
+        "fix must not apply without --yes when stdin is not a TTY"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not interactive"),
+        "unexpected error: {stderr}"
+    );
+    assert!(
+        !workspace.join(".gitignore").exists(),
+        "nothing may be written when consent is unavailable"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn fix_yes_applies_and_undo_restores_pre_apply_state() {
+    let (workspace, home) = sandbox("fix-undo");
+    seed_workspace(&workspace);
+
+    let output = sec_kit(&home)
+        .args(["fix", "--yes", "--path"])
+        .arg(&workspace)
+        .output()
+        .expect("run sec-kit fix --yes");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "fix --yes failed\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        workspace.join(".gitignore").exists(),
+        "fix --yes should have hardened .gitignore\n{stdout}"
+    );
+
+    // Extract the snapshot id and roll back.
+    let snapshot_id = stdout
+        .split("Snapshot: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("apply should print a snapshot id")
+        .to_owned();
+
+    let undo = sec_kit(&home)
+        .args(["undo", &snapshot_id])
+        .output()
+        .expect("run sec-kit undo");
+    assert!(
+        undo.status.success(),
+        "undo failed: {}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert!(
+        !workspace.join(".gitignore").exists(),
+        "undo must delete a file the transaction created"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn waived_findings_are_never_patched_by_apply() {
+    let (workspace, home) = sandbox("waiver");
+    seed_workspace(&workspace);
+    std::fs::write(
+        workspace.join(".sec-kit.toml"),
+        "[[waiver]]\nrule_id = \"SECRET-004\"\nreason = \"intentional local dev env\"\nowner = \"platform\"\nexpires_on = \"2099-01-01\"\n",
+    )
+    .unwrap();
+
+    let output = sec_kit(&home)
+        .args(["apply", "--yes", "--path"])
+        .arg(&workspace)
+        .output()
+        .expect("run sec-kit apply");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("No applicable remediations"),
+        "a waived rule must not be auto-patched:\n{stdout}"
+    );
+    assert!(!workspace.join(".gitignore").exists());
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
