@@ -43,39 +43,50 @@ warn() { printf '  [WARN] %s\n' "$1"; }
 
 verify_checksums() {
   local dir="$1"
-  if [ ! -f "$dir/SHA256SUMS.txt" ]; then
-    fail "SHA256SUMS.txt missing"
+
+  # A published release carries one combined `SHA256SUMS.txt`. A per-platform workflow artifact
+  # legitimately carries `SHA256SUMS-<platform>.txt` instead — that is the only case during a dry
+  # run, where the `publish` job never executes. Accept either, so a missing combined file is not
+  # reported as an integrity failure.
+  local manifests=()
+  if [ -f "$dir/SHA256SUMS.txt" ]; then
+    manifests=("$dir/SHA256SUMS.txt")
+  else
+    local candidate
+    for candidate in "$dir"/SHA256SUMS-*.txt; do
+      [ -f "$candidate" ] && manifests+=("$candidate")
+    done
+  fi
+
+  if [ "${#manifests[@]}" -eq 0 ]; then
+    fail "no SHA256SUMS.txt or SHA256SUMS-*.txt found"
     return
   fi
 
-  local out=""
+  local checker
   if command -v sha256sum >/dev/null 2>&1; then
-    if out=$(cd "$dir" && sha256sum -c --ignore-missing SHA256SUMS.txt 2>&1); then
-      local matched
-      matched=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
-      if [ "$matched" -gt 0 ]; then
-        pass "SHA256SUMS.txt verified ($matched artifact(s))"
-      else
-        fail "SHA256SUMS.txt matched 0 local artifacts"
-      fi
-    else
-      fail "SHA256SUMS.txt mismatch: $(printf '%s' "$out" | head -n 3)"
-    fi
+    checker=(sha256sum -c --ignore-missing)
   elif command -v shasum >/dev/null 2>&1; then
-    if out=$(cd "$dir" && shasum -a 256 -c --ignore-missing SHA256SUMS.txt 2>&1); then
-      local matched
-      matched=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
-      if [ "$matched" -gt 0 ]; then
-        pass "SHA256SUMS.txt verified ($matched artifact(s))"
-      else
-        fail "SHA256SUMS.txt matched 0 local artifacts"
-      fi
-    else
-      fail "SHA256SUMS.txt mismatch: $(printf '%s' "$out" | head -n 3)"
-    fi
+    checker=(shasum -a 256 -c --ignore-missing)
   else
     fail "neither sha256sum nor shasum is installed"
+    return
   fi
+
+  local manifest name out matched
+  for manifest in "${manifests[@]}"; do
+    name="$(basename "$manifest")"
+    if out=$(cd "$dir" && "${checker[@]}" "$name" 2>&1); then
+      matched=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
+      if [ "$matched" -gt 0 ]; then
+        pass "$name verified ($matched artifact(s))"
+      else
+        fail "$name matched 0 local artifacts"
+      fi
+    else
+      fail "$name mismatch: $(printf '%s' "$out" | head -n 3)"
+    fi
+  done
 }
 
 echo "=== Sec-Kit release checklist ==="
