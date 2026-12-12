@@ -41,7 +41,12 @@ jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 hickory-resolver = "0.26"
 ignore = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "charset", "http2"] }
+# `charset` is deliberately absent: it pulls `encoding_rs` (legacy CJK/Windows-125x tables) to
+# decode non-UTF-8 bodies. The only response body read anywhere is the GitHub Releases API JSON,
+# which is UTF-8, and `net-probes` reads headers only. `http2` stays: this client talks to
+# arbitrary third-party hosts during a scan, and dropping ALPN h2 would fail against h2-only
+# servers — a functional regression on the product's main surface, not a size win worth taking.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "http2"] }
 # Default features include `chrono`, which carries RUSTSEC-2026-0543. We do not need rmcp's
 # timestamp surface, so the default set is disabled explicitly and only the transports we use are
 # enabled. Adding a feature here re-introduces whatever that feature pulls in.
@@ -57,9 +62,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 webpki-roots = "1.0"
 hex = "0.4"
 keyring = "4.2"
-sha2 = "0.10"
-typst = "0.15"
-typst-pdf = "0.15"
+sha2 = "0.11"
 zeroize = { version = "1.8", features = ["derive"] }
 x509-parser = "0.18"
 

@@ -6,7 +6,7 @@
 #   - SHA-256 checksums (supports partial single-platform downloads)
 #   - Platform signing / notarization / Sigstore verification
 #   - .mcpb bundle manifest + layout check
-#   - Offline CLI scan + redaction + Typst PDF Blueprint smoke test
+#   - Offline CLI scan + redaction + PDF Blueprint smoke test
 #
 # Usage:
 #   scripts/release_checklist.sh [--allow-unsigned] <artifact-dir>
@@ -252,9 +252,9 @@ if [ -n "$CLI_BIN" ]; then
 
   if "$CLI_BIN" report --input "$SMOKE_TMP/family.json" --format pdf --out "$SMOKE_TMP/blueprint.pdf" >/dev/null 2>&1 \
     && head -c 5 "$SMOKE_TMP/blueprint.pdf" | grep -q '%PDF-'; then
-    pass "offline Typst PDF export succeeded ($(wc -c < "$SMOKE_TMP/blueprint.pdf" | tr -d ' ') bytes)"
+    pass "offline PDF export succeeded ($(wc -c < "$SMOKE_TMP/blueprint.pdf" | tr -d ' ') bytes)"
   else
-    fail "offline Typst PDF export failed"
+    fail "offline PDF export failed"
   fi
 else
   skip "sec-kit CLI not on PATH and no CLI tarball found in $ARTIFACT_DIR"
