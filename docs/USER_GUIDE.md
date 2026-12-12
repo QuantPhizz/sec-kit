@@ -120,7 +120,7 @@ Switch to **Agency Audit** for consulting engagements and B2B security reviews:
 
 Every release ships platform `.mcpb` bundles for one-click installation into Claude Desktop:
 
-- `sec-kit-darwin-universal*.mcpb` (macOS Apple Silicon + Intel)
+- `sec-kit-darwin-arm64*.mcpb` (macOS Apple Silicon) / `sec-kit-darwin-x64*.mcpb` (macOS Intel)
 - `sec-kit-windows-x64*.mcpb` (Windows x64 — manifest automatically targets `bin/sec-kit.exe`)
 - `sec-kit-linux-x64.mcpb` / `sec-kit-linux-arm64.mcpb` (Linux — keyless Sigstore signed)
 

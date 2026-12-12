@@ -31,7 +31,7 @@ One unified Rust engine powers a native Tauri v2 desktop app, a zero-dependency 
 
 Download release installers, CLI archives, `.mcpb` bundles, and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/QuantPhizz/sec-kit/releases):
 
-- **macOS (Apple Silicon + Intel):** `sec-kit-darwin-universal*.dmg` (Desktop), `sec-kit-darwin-universal-cli*.tar.gz` (CLI), `sec-kit-darwin-universal*.mcpb` (Claude Desktop).
+- **macOS (Apple Silicon `arm64` and Intel `x64`, one build each):** `sec-kit-darwin-{arm64,x64}*.dmg` (Desktop), `sec-kit-darwin-{arm64,x64}-cli*.tar.gz` (CLI), `sec-kit-darwin-{arm64,x64}*.mcpb` (Claude Desktop).
 - **Windows (x64):** `Sec-Kit_*_x64_en-US*.msi` or `-setup*.exe` (Desktop), `sec-kit-windows-x64*.zip` (CLI), `sec-kit-windows-x64*.mcpb` (Claude Desktop).
 - **Linux (x64 & ARM64):** `.deb`, `.rpm`, `.AppImage` (Desktop x64), `sec-kit-linux-{x64,arm64}-cli.tar.gz`, `sec-kit-linux-{x64,arm64}.mcpb` — all keyless Sigstore signed.
 

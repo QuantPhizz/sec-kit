@@ -21,6 +21,13 @@ on:
         type: boolean
         default: false
 
+# Never cancel a release in flight: a half-published release (some assets uploaded, SHA256SUMS.txt
+# and its Sigstore bundle missing) is worse than a queued run. Concurrency here only prevents two
+# releases from writing to the same tag at once.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   id-token: write
@@ -99,17 +106,33 @@ jobs:
 
   # --------------------------------------------------------------- macOS
   macos:
-    name: macOS universal .dmg
+    # One job per architecture. This used to be a single universal build: both targets compiled on
+    # one runner, then `lipo` fused them and the .dmg was produced from the fat binary. Splitting
+    # halves wall-clock time and peak disk, and makes macOS packaging match the Linux layout.
+    name: macOS ${{ matrix.arch_label }} .dmg
     needs: verify
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: arm64
+          - target: x86_64-apple-darwin
+            arch_label: x64
     outputs:
+      # Both legs derive this from the same policy, so the value is identical either way.
       signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          # One cache per architecture: both matrix legs otherwise resolve to the same
+          # job-based key and overwrite each other on every run.
+          shared-key: macos-${{ matrix.arch_label }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -182,22 +205,22 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN"
           rm -f "$CERT_PATH"
 
-      - name: Build signed universal desktop app
+      - name: Build signed ${{ matrix.arch_label }} desktop app
         if: steps.signing.outputs.mode == 'signed'
         working-directory: apps/desktop-tauri
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           npx --yes @tauri-apps/cli@2 build \
-            --target universal-apple-darwin \
+            --target ${{ matrix.target }} \
             --bundles dmg,app
 
-      - name: Build unsigned universal desktop app (pre-release / dry-run)
+      - name: Build unsigned ${{ matrix.arch_label }} desktop app (pre-release / dry-run)
         if: steps.signing.outputs.mode == 'unsigned'
         working-directory: apps/desktop-tauri
         run: |
           npx --yes @tauri-apps/cli@2 build \
-            --target universal-apple-darwin \
+            --target ${{ matrix.target }} \
             --bundles dmg,app \
             --no-sign \
             --config '{"bundle":{"macOS":{"signingIdentity":null}}}'
@@ -206,7 +229,7 @@ jobs:
         if: steps.signing.outputs.mode == 'signed'
         run: |
           set -euo pipefail
-          APP="$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/macos/Sec-Kit.app"
+          APP="$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/macos/Sec-Kit.app"
           test -d "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign --display --verbose=4 "$APP" 2>&1 | grep -q "flags=0x10000(runtime)"
@@ -221,10 +244,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg" \
+          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/dmg" \
             -maxdepth 1 -name '*.dmg' | head -1)"
           if [ -z "$DMG" ]; then
-            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg"
+            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/dmg"
             exit 1
           fi
           xcrun notarytool submit "$DMG" \
@@ -236,24 +259,20 @@ jobs:
           xcrun stapler validate "$DMG"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
 
-      - name: Build CLI (universal)
+      - name: Build CLI (${{ matrix.arch_label }})
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          cargo build --release -p sec-kit-cli --target aarch64-apple-darwin
-          cargo build --release -p sec-kit-cli --target x86_64-apple-darwin
-          lipo -create \
-            "$CARGO_WORKSPACE_TARGET_DIR/aarch64-apple-darwin/release/sec-kit" \
-            "$CARGO_WORKSPACE_TARGET_DIR/x86_64-apple-darwin/release/sec-kit" \
-            -output "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+          cargo build --release -p sec-kit-cli --target ${{ matrix.target }}
+          CLI_BIN="$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/sec-kit"
           if [ "$SIGNING_MODE" = "signed" ]; then
             codesign --force --options runtime --timestamp \
-              --sign "$APPLE_SIGNING_IDENTITY" "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
-            codesign --verify --strict --verbose=2 "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal"
+              --sign "$APPLE_SIGNING_IDENTITY" "$CLI_BIN"
+            codesign --verify --strict --verbose=2 "$CLI_BIN"
           else
-            echo "::warning::Skipping Developer ID codesign on universal CLI (unsigned build)"
+            echo "::warning::Skipping Developer ID codesign on ${{ matrix.arch_label }} CLI (unsigned build)"
           fi
 
       - name: Package artifacts
@@ -263,34 +282,34 @@ jobs:
           set -euo pipefail
           rm -rf dist
           mkdir -p dist
-          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg" \
+          DMG="$(find "$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/dmg" \
             -maxdepth 1 -name '*.dmg' | head -1)"
           if [ -z "$DMG" ]; then
-            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/universal-apple-darwin/release/bundle/dmg"
+            echo "::error::No .dmg bundle found under $CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/dmg"
             exit 1
           fi
           SUFFIX=""
           if [ "$SIGNING_MODE" != "signed" ]; then
             SUFFIX="-unsigned"
           fi
-          cp "$DMG" "dist/sec-kit-darwin-universal${SUFFIX}.dmg"
+          cp "$DMG" "dist/sec-kit-darwin-${{ matrix.arch_label }}${SUFFIX}.dmg"
           CLI_STAGE="$RUNNER_TEMP/cli-stage"
           rm -rf "$CLI_STAGE"
           mkdir -p "$CLI_STAGE"
-          cp "$CARGO_WORKSPACE_TARGET_DIR/sec-kit-universal" "$CLI_STAGE/sec-kit"
+          cp "$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/sec-kit" "$CLI_STAGE/sec-kit"
           chmod +x "$CLI_STAGE/sec-kit"
-          tar -czf "dist/sec-kit-darwin-universal-cli${SUFFIX}.tar.gz" \
+          tar -czf "dist/sec-kit-darwin-${{ matrix.arch_label }}-cli${SUFFIX}.tar.gz" \
             -C "$CLI_STAGE" sec-kit
           bash scripts/build_mcpb.sh \
             "$CLI_STAGE/sec-kit" \
-            "dist/sec-kit-darwin-universal${SUFFIX}.mcpb"
-          (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos.txt")
-          mv "$RUNNER_TEMP/SHA256SUMS-macos.txt" dist/SHA256SUMS-macos.txt
+            "dist/sec-kit-darwin-${{ matrix.arch_label }}${SUFFIX}.mcpb"
+          (cd dist && LC_ALL=C shasum -a 256 * > "$RUNNER_TEMP/SHA256SUMS-macos-${{ matrix.arch_label }}.txt")
+          mv "$RUNNER_TEMP/SHA256SUMS-macos-${{ matrix.arch_label }}.txt" "dist/SHA256SUMS-macos-${{ matrix.arch_label }}.txt"
           ls -la dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
+          name: macos-${{ matrix.arch_label }}
           path: dist/*
           if-no-files-found: error
 
@@ -501,6 +520,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-${{ matrix.arch_label }}
       - uses: actions/setup-node@v7
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:

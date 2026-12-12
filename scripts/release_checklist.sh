@@ -101,7 +101,18 @@ case "$(uname -s)" in
   Darwin)
     echo
     echo "-- macOS signing --"
-    DMG=$(find "$ARTIFACT_DIR" -maxdepth 1 -name '*.dmg' | head -1)
+    # Releases ship one .dmg per architecture alongside the older universal build. Prefer the
+    # native-architecture image, then a universal one, so the check never silently inspects the
+    # other arch's bundle.
+    case "$(uname -m)" in
+      arm64 | aarch64) DMG_ARCH='arm64' ;;
+      *) DMG_ARCH='x64' ;;
+    esac
+    DMG=''
+    for pattern in "*-darwin-${DMG_ARCH}*.dmg" '*-darwin-universal*.dmg' '*.dmg'; do
+      DMG=$(find "$ARTIFACT_DIR" -maxdepth 1 -name "$pattern" | LC_ALL=C sort | head -1)
+      [ -n "$DMG" ] && break
+    done
     if [ -z "$DMG" ]; then
       fail "no .dmg found"
     elif [ "$ALLOW_UNSIGNED" -eq 1 ] && [[ "$(basename "$DMG")" == *-unsigned* ]]; then
