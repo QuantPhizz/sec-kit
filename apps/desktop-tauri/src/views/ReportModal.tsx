@@ -30,15 +30,19 @@ export default function ReportModal({ report, initialFormat = "pdf", brand, onCl
           ? "sec-kit-remediation-proof.pdf"
           : format === "pdf"
             ? "sec-kit-report.pdf"
-            : format === "ci-workflow"
-              ? "sec-kit.yml"
-              : "sec-kit-report.json";
+            : format === "html"
+              ? "sec-kit-report.html"
+              : format === "ci-workflow"
+                ? "sec-kit.yml"
+                : "sec-kit-report.json";
       const filter =
         format === "pdf" || format === "proof-pdf"
           ? { name: "PDF document", extensions: ["pdf"] }
-          : format === "ci-workflow"
-            ? { name: "YAML workflow", extensions: ["yml", "yaml"] }
-            : { name: "JSON report", extensions: ["json"] };
+          : format === "html"
+            ? { name: "HTML report", extensions: ["html"] }
+            : format === "ci-workflow"
+              ? { name: "YAML workflow", extensions: ["yml", "yaml"] }
+              : { name: "JSON report", extensions: ["json"] };
 
       const destination = await save({
         title: "Save Safe Report",
@@ -102,6 +106,16 @@ export default function ReportModal({ report, initialFormat = "pdf", brand, onCl
                 onChange={() => setFormat("pdf")}
               />
               PDF Blueprint
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name="format"
+                className="h-4 w-4 accent-blue-600"
+                checked={format === "html"}
+                onChange={() => setFormat("html")}
+              />
+              Interactive HTML
             </label>
             {allowAdvanced && (
               <label className="flex items-center gap-2 text-sm">

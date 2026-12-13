@@ -24,7 +24,9 @@ use sec_kit_repo_audit::{
 };
 #[cfg(feature = "pdf")]
 use sec_kit_report::pdf;
-use sec_kit_report::{crosswalk, drift as drift_report, grade_for, history, markdown, sarif};
+use sec_kit_report::{
+    BrandConfig, crosswalk, drift as drift_report, grade_for, history, html, markdown, sarif,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -313,6 +315,7 @@ enum OutputFormat {
     Json,
     Sarif,
     Markdown,
+    Html,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -320,6 +323,7 @@ enum ReportFormat {
     Json,
     Sarif,
     Markdown,
+    Html,
     Pdf,
     ProofPdf,
 }
@@ -580,6 +584,7 @@ async fn scan(args: ScanArgs) -> Result<bool> {
             serde_json::to_string_pretty(&value)?
         }
         OutputFormat::Markdown => markdown::to_markdown(&report),
+        OutputFormat::Html => html::to_html(&report, &brand_config(), drift.as_ref()),
     };
 
     emit(&rendered, args.out.as_deref(), args.quiet)?;
@@ -932,6 +937,21 @@ fn report(args: ReportArgs) -> Result<bool> {
             let text = markdown::to_markdown(&report);
             emit(&text, args.out.as_deref(), false)?;
         }
+        ReportFormat::Html => {
+            let drift = match args.baseline.as_deref() {
+                Some(path) => Some(drift_report::drift(
+                    &report,
+                    &drift_report::load_baseline(path)?,
+                )),
+                None => None,
+            };
+            let text = html::to_html(
+                &report,
+                &load_brand(args.brand_config.as_deref())?,
+                drift.as_ref(),
+            );
+            emit(&text, args.out.as_deref(), false)?;
+        }
         ReportFormat::Pdf | ReportFormat::ProofPdf => {
             #[cfg(not(feature = "pdf"))]
             {
@@ -979,6 +999,23 @@ fn merge(report: &mut ScanReport, run: AuditRun) {
     report.checks_skipped += run.checks_skipped;
     report.findings.extend(run.findings);
     report.errors.extend(run.errors);
+}
+
+/// Load branding from `--brand-config`, or the defaults.
+fn load_brand(path: Option<&std::path::Path>) -> Result<BrandConfig> {
+    match path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            Ok(BrandConfig::parse_toml(&text))
+        }
+        None => Ok(BrandConfig::default()),
+    }
+}
+
+/// Branding for a scan run (defaults; `scan` has no `--brand-config` flag).
+fn brand_config() -> BrandConfig {
+    BrandConfig::default()
 }
 
 fn emit(rendered: &str, out: Option<&std::path::Path>, quiet: bool) -> Result<()> {

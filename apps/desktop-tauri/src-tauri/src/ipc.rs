@@ -146,6 +146,7 @@ pub enum ReportFormat {
     Json,
     Pdf,
     ProofPdf,
+    Html,
     CiWorkflow,
 }
 
@@ -598,6 +599,15 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
                 .map(BrandInput::into_brand_config)
                 .unwrap_or_default();
             pdf::render_pdf(&report, &brand).map_err(UiError::from)?
+        }
+        ReportFormat::Html => {
+            let brand = request
+                .brand
+                .map(BrandInput::into_brand_config)
+                .unwrap_or_default();
+            let baseline = request.baseline_report.map(|report| report.sanitized());
+            let drift = baseline.as_ref().map(|base| drift::drift(&report, base));
+            sec_kit_report::to_html(&report, &brand, drift.as_ref()).into_bytes()
         }
         #[cfg(feature = "pdf")]
         ReportFormat::ProofPdf => {

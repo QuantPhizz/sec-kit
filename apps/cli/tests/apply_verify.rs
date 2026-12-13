@@ -353,3 +353,76 @@ fn history_depth_requires_the_pro_profile() {
 
     let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
 }
+
+// ---------------------------------------------------------------- Add #8
+
+#[test]
+fn scan_html_output_is_a_self_contained_offline_report() {
+    let (workspace, home) = sandbox("html-scan");
+    std::fs::write(workspace.join("weak.js"), "const h = 'sha1';\n").unwrap();
+
+    let output = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--format", "html"])
+        .output()
+        .expect("run sec-kit scan --format html");
+
+    let html = String::from_utf8_lossy(&output.stdout);
+    // Exit 1 is the CI gate (high findings present), not an error; 2 would be.
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("Content-Security-Policy"));
+    assert!(html.contains("default-src 'none'"));
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "the deliverable must not reference any remote host"
+    );
+    assert!(html.contains("PQ-008") || html.contains("findings"));
+    assert!(!html.contains("innerHTML"));
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn report_html_honours_the_brand_config_file() {
+    let (workspace, home) = sandbox("html-brand");
+    let baseline = workspace.join("baseline.json");
+    std::fs::write(
+        &baseline,
+        r#"{"schema_version":"1","tool":{"name":"sec-kit","version":"0.5.0"},"profile":"pro","target":"repo","generated_at":"2026-01-01T00:00:00Z","duration_ms":0,"checks_run":1,"checks_skipped":0,"findings":[],"errors":[]}"#,
+    )
+    .unwrap();
+    let brand = workspace.join("brand.toml");
+    std::fs::write(
+        &brand,
+        "agency_name = \"Sunset Security\"\nclient_name = \"Acme\"\nengagement_id = \"ENG-42\"\naccent_color = \"#DC2626\"\n",
+    )
+    .unwrap();
+
+    let output = sec_kit(&home)
+        .args(["report", "--format", "html", "--input"])
+        .arg(&baseline)
+        .arg("--brand-config")
+        .arg(&brand)
+        .output()
+        .expect("run sec-kit report --format html");
+
+    let html = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(html.contains("Sunset Security"));
+    assert!(html.contains("Acme"));
+    assert!(html.contains("ENG-42"));
+    assert!(html.contains("--accent: #DC2626"));
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}

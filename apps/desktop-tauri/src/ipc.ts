@@ -98,7 +98,7 @@ export interface UndoResult {
   restored: string[];
 }
 
-export type ReportFormat = "json" | "pdf" | "proof-pdf" | "ci-workflow";
+export type ReportFormat = "json" | "pdf" | "proof-pdf" | "html" | "ci-workflow";
 
 export interface BrandInput {
   agency_name: string;
