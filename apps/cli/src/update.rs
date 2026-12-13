@@ -832,6 +832,53 @@ TeamIdentifier=TEAMID123";
         assert!(!asset_matches("sec-kit-darwin-arm64-cli.tar.gz", x64, ext));
     }
 
+    /// The names the release workflow actually emits, taken from
+    /// `.github/workflows/release.yml`. If either side is edited, this test is
+    /// the tripwire — the previous mismatch survived because nothing coupled the
+    /// workflow's naming to the updater's expectations.
+    ///
+    /// workflow lines: macOS 295/301/305, Linux 578/583, Windows 478/481.
+    #[test]
+    fn matcher_accepts_every_name_the_release_workflow_emits() {
+        // (os, arch, emitted name) for a dry-run / prerelease build, SUFFIX = "-unsigned".
+        let emitted = [
+            (
+                "macos",
+                "aarch64",
+                "sec-kit-darwin-arm64-cli-unsigned.tar.gz",
+            ),
+            ("macos", "x86_64", "sec-kit-darwin-x64-cli-unsigned.tar.gz"),
+            ("windows", "x86_64", "sec-kit-windows-x64-unsigned.zip"),
+            ("linux", "x86_64", "sec-kit-linux-x64-cli.tar.gz"),
+            ("linux", "aarch64", "sec-kit-linux-arm64-cli.tar.gz"),
+        ];
+        for (os, arch, name) in emitted {
+            let (stem, ext) = asset_stem_for(os, arch).expect("supported host");
+            assert!(
+                asset_matches(name, stem, ext),
+                "the updater cannot match the workflow's own output: {name} \
+                 (stem={stem}, ext={ext})"
+            );
+        }
+    }
+
+    /// A signed (stable) build omits the suffix; those names must match too.
+    #[test]
+    fn matcher_accepts_signed_names_without_a_suffix() {
+        let emitted = [
+            ("macos", "aarch64", "sec-kit-darwin-arm64-cli.tar.gz"),
+            ("macos", "x86_64", "sec-kit-darwin-x64-cli.tar.gz"),
+            ("windows", "x86_64", "sec-kit-windows-x64.zip"),
+        ];
+        for (os, arch, name) in emitted {
+            let (stem, ext) = asset_stem_for(os, arch).expect("supported host");
+            assert!(
+                asset_matches(name, stem, ext),
+                "cannot match signed name: {name}"
+            );
+        }
+    }
+
     /// End-to-end against the asset names of a real published release.
     #[test]
     fn selection_finds_a_candidate_in_a_real_release_payload() {
