@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   BrandInput,
@@ -6,12 +6,21 @@ import type {
   Finding,
   PlannedAction,
   ScanReport,
+  OsGuide,
+  PostureInsights,
   Severity,
   SnapshotManifest,
 } from "../ipc";
-import { applyRemediation, previewRemediation, undoRemediation, toUiError } from "../ipc";
+import {
+  applyRemediation,
+  getPostureInsights,
+  previewRemediation,
+  undoRemediation,
+  toUiError,
+} from "../ipc";
 import { shortenPath } from "../format";
 import SolutionsPanel from "./SolutionsPanel";
+import OsGuideSteps from "./OsGuide";
 
 /**
  * Tier 1B (Pro Kit) & Tier 2 (Agency Audit) desktop HUD.
@@ -37,6 +46,8 @@ interface Props {
   onChangeBrand: (brand: BrandInput) => void;
   onChangeDomains: (domains: string[]) => void;
   onRunScan: (domainsOverride?: string[], portfolioOverride?: string[]) => void;
+  /** Re-run only the host adapter: no repository walk, no domain probes. */
+  onRecheckHost: () => void;
   onExport: () => void;
   onExportProof: () => void;
 }
@@ -223,6 +234,7 @@ export default function ProAgencyView({
   onRunScan,
   onExport,
   onExportProof,
+  onRecheckHost,
 }: Props) {
   const [domainInput, setDomainInput] = useState<string>(domains.join(", "));
   const [selectedDomain, setSelectedDomain] = useState<Domain | "all">("all");
@@ -234,6 +246,34 @@ export default function ProAgencyView({
   const [busy, setBusy] = useState(false);
   const [remError, setRemError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const [insights, setInsights] = useState<PostureInsights | null>(null);
+
+  // One posture fetch serves both the plan cards and the Findings Inspector, so
+  // a re-scan never issues two identical IPC calls.
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await getPostureInsights({ profile: mode, currentReport: report });
+        if (alive) setInsights(res);
+      } catch {
+        // Guides are additive; a failure must not break the findings list.
+        if (alive) setInsights(null);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [mode, report]);
+
+  const guideByRule = useMemo(() => {
+    const map = new Map<string, OsGuide>();
+    for (const guide of insights?.guides ?? []) {
+      if (!map.has(guide.rule_id)) map.set(guide.rule_id, guide);
+    }
+    return map;
+  }, [insights]);
 
   const findings = useMemo(() => report?.findings ?? [], [report]);
   const counts = useMemo(() => countSeverities(findings), [findings]);
@@ -762,6 +802,15 @@ export default function ProAgencyView({
             Findings Inspector ({filteredFindings.length}
             {filteredFindings.length !== findings.length ? ` of ${findings.length}` : ""})
           </h3>
+          <button
+            type="button"
+            className="btn-quiet text-xs"
+            onClick={onRecheckHost}
+            disabled={busy || scanning}
+            title="Re-read only this machine's settings — no repository walk, no domain probes"
+          >
+            Re-check this machine
+          </button>
         </div>
 
         {filteredFindings.length === 0 ? (
@@ -796,6 +845,9 @@ export default function ProAgencyView({
 
                   {finding.plain_summary !== "" && (
                     <p className="mt-2 text-sm text-shield-muted">{finding.plain_summary}</p>
+                  )}
+                  {guideByRule.get(finding.rule_id) !== undefined && (
+                    <OsGuideSteps guide={guideByRule.get(finding.rule_id)!} />
                   )}
                   {finding.technical_detail !== "" && (
                     <p className="mt-1.5 font-mono text-xs text-shield-muted">

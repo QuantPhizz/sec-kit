@@ -73,6 +73,11 @@ pub struct RunScanRequest {
     pub repo_paths: Vec<String>,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Re-run only the host adapter. Used by an OS/extension card's
+    /// "Re-check Now" so a single click never re-walks a 20k-file repository or
+    /// probes external domains.
+    #[serde(default)]
+    pub host_only: Option<bool>,
 }
 
 /// `preview_remediation` request.
@@ -275,6 +280,11 @@ pub struct PostureInsights {
     pub fix_snippets: Vec<FixSnippet>,
     pub ci_workflow: String,
     pub guard: GuardStatus,
+    /// A three-step OS-specific guide for every finding that has one, keyed by
+    /// rule id. Rides on this existing read-only command so the frozen 9-command
+    /// IPC surface is preserved. Hidden on `Family` (no copy-only commands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<sec_kit_os_adapters::guides::OsGuide>,
 }
 
 /// Closed allowlist of actions for `manage_guard` (Spec 06 Wave 5C).
@@ -331,10 +341,46 @@ fn canonical_dir(path: &str) -> Result<PathBuf, UiError> {
         .map_err(|error| UiError::invalid(format!("cannot resolve repo_path: {error}")))
 }
 
+/// Pair each guided finding with the three-step guide for this machine.
+///
+/// Pure and read-only: it takes an already-sanitized report, so guides can be
+/// computed after the IPC redaction boundary without re-running a scan.
+pub fn guided_report(
+    report: &ScanReport,
+    profile: Profile,
+) -> Vec<(Finding, Option<sec_kit_os_adapters::guides::OsGuide>)> {
+    let platform = sec_kit_os_adapters::guides::current_platform();
+    report
+        .findings
+        .iter()
+        .map(|finding| {
+            (
+                finding.clone(),
+                sec_kit_os_adapters::guides::guide_for(&finding.rule_id, platform, profile),
+            )
+        })
+        .collect()
+}
+
 /// Collect host, repository, AI-stack, and domain findings into one report.
 pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     let started = Instant::now();
     let profile = request.profile;
+
+    // "Re-check Now" path: the host adapter alone. Deliberately returns before
+    // any repository walk or domain probe so a UI refresh stays fast and offline.
+    if request.host_only.unwrap_or(false) {
+        let mut report = ScanReport::new(profile, format!("host:{}", std::env::consts::OS));
+        let run = current_host_adapter().audit(profile);
+        report.checks_run += run.checks_run;
+        report.checks_skipped += run.checks_skipped;
+        report.findings = crosswalk::apply_all(run.findings);
+        report.errors = run.errors;
+        report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        report.sort();
+        return Ok(report.sanitized());
+    }
+
     let mut report = ScanReport::new(profile, String::new());
     let mut targets = Vec::new();
 
@@ -917,12 +963,30 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
         .map(solutions::generate_edge_dns_fixes)
         .unwrap_or_default();
 
+    // One guide per distinct rule id that has one; a client can join by rule_id.
+    let mut guides: Vec<sec_kit_os_adapters::guides::OsGuide> = Vec::new();
+    if let Some(report) = current.as_ref() {
+        let platform = sec_kit_os_adapters::guides::current_platform();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for finding in &report.findings {
+            if !seen.insert(finding.rule_id.clone()) {
+                continue;
+            }
+            if let Some(guide) =
+                sec_kit_os_adapters::guides::guide_for(&finding.rule_id, platform, request.profile)
+            {
+                guides.push(guide);
+            }
+        }
+    }
+
     Ok(PostureInsights {
         history: history_points,
         drift: drift_summary,
         fix_snippets,
         ci_workflow: solutions::generate_github_actions_gate(request.profile),
         guard: guard::status(),
+        guides,
     })
 }
 
@@ -1242,6 +1306,102 @@ mod tests {
     }
 
     #[test]
+    fn host_only_rescan_never_touches_the_repository() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let project = temp_workspace("host-only");
+        // A file that would definitely produce a repository finding.
+        std::fs::write(project.join("weak.rs"), "let h = \"sha1\";\n").unwrap();
+        std::fs::write(project.join(".env"), "PUBLIC_URL=x\n").unwrap();
+
+        let report = tauri_block_on(run_scan(RunScanRequest {
+            profile: Profile::Pro,
+            repo_path: Some(project.display().to_string()),
+            repo_paths: Vec::new(),
+            domains: Vec::new(),
+            host_only: Some(true),
+        }))
+        .expect("host-only scan should succeed");
+
+        assert!(
+            report.target.starts_with("host:"),
+            "a host-only scan must report a host target, got {}",
+            report.target
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| matches!(f.rule_id.as_str(), "PQ-008" | "SECRET-004" | "SECRET-003")),
+            "host-only must never walk the repository: {:?}",
+            report
+                .findings
+                .iter()
+                .map(|f| &f.rule_id)
+                .collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn posture_insights_carry_one_guide_per_guided_rule() {
+        let mut report = ScanReport::new(Profile::Pro, "host:device");
+        report.push(Finding::new(
+            "OS-001",
+            "Screen lock is disabled",
+            Severity::High,
+            Domain::OsHygiene,
+        ));
+        report.push(Finding::new(
+            "PERSIST-001",
+            "Unknown login item",
+            Severity::Medium,
+            Domain::Persistence,
+        ));
+        // Two findings of the same rule must not duplicate the guide.
+        report.push(Finding::new(
+            "OS-001",
+            "Screen lock is disabled (second host)",
+            Severity::High,
+            Domain::OsHygiene,
+        ));
+        // An unguided rule contributes nothing.
+        report.push(Finding::new(
+            "SECRET-001",
+            "literal secret",
+            Severity::Critical,
+            Domain::SecretsAtRest,
+        ));
+
+        let guides = guided_report(&report, Profile::Pro);
+        assert_eq!(guides.len(), 4);
+        let with_guides: Vec<&str> = guides
+            .iter()
+            .filter(|(_, guide)| guide.is_some())
+            .map(|(finding, _)| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(with_guides, vec!["OS-001", "PERSIST-001", "OS-001"]);
+    }
+
+    #[test]
+    fn family_guides_never_include_a_copy_only_command() {
+        let mut report = ScanReport::new(Profile::Family, "host:device");
+        report.push(Finding::new(
+            "OS-002",
+            "Firewall is off",
+            Severity::High,
+            Domain::OsHygiene,
+        ));
+        for (_, guide) in guided_report(&report, Profile::Family) {
+            if let Some(guide) = guide {
+                for step in guide.steps {
+                    assert!(step.command.is_none(), "family must not get a command");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn apply_records_a_waiver_draft_through_the_snapshot_vault() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let project = temp_workspace("waiver-project");
@@ -1535,6 +1695,7 @@ mod tests {
             repo_path: Some(workspace.display().to_string()),
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         };
         let report = tauri_block_on(run_scan(request)).expect("scan should succeed");
         let json = serde_json::to_string(&report).unwrap();
@@ -1576,6 +1737,7 @@ mod tests {
             repo_path: None,
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         }));
 
         // SAFETY: restores the value captured under the same lock.
@@ -1634,6 +1796,7 @@ mod tests {
             repo_path: None,
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         }));
 
         // SAFETY: restore process-global state under the same lock.
@@ -1697,6 +1860,7 @@ mod tests {
             repo_path: Some(project.display().to_string()),
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         }));
 
         // SAFETY: restore under the same lock.
@@ -1765,6 +1929,7 @@ mod tests {
             repo_path: Some(repo_path.clone()),
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         }))
         .expect("scan should succeed");
         assert!(
@@ -1899,6 +2064,7 @@ mod tests {
             repo_path: None,
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         };
         let report = tauri_block_on(run_scan(request)).unwrap();
         assert!(!report.target.contains("ai-stack"));
@@ -1918,6 +2084,7 @@ mod tests {
             repo_path: Some("/definitely/not/here".to_owned()),
             repo_paths: Vec::new(),
             domains: Vec::new(),
+            host_only: None,
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -1931,6 +2098,7 @@ mod tests {
             repo_path: None,
             repo_paths: Vec::new(),
             domains: vec!["example.com".to_owned()],
+            host_only: None,
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
         assert_eq!(error.code, "forbidden");

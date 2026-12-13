@@ -25,6 +25,8 @@ interface Props {
   onChangeBrand: (brand: BrandInput) => void;
   onRunPortfolioScan: (paths: string[]) => void;
   onExportProof: () => void;
+  /** Fetched by the parent so the Findings Inspector can reuse it. */
+  insights?: PostureInsights | null;
 }
 
 function gradeScore(grade: string): number {
@@ -74,8 +76,11 @@ export default function SolutionsPanel({
   onChangeBrand,
   onRunPortfolioScan,
   onExportProof,
+  insights: providedInsights,
 }: Props) {
-  const [insights, setInsights] = useState<PostureInsights | null>(null);
+  const [fetchedInsights, setFetchedInsights] = useState<PostureInsights | null>(null);
+  // A parent-supplied snapshot wins, so one IPC call serves both panels.
+  const insights = providedInsights ?? fetchedInsights;
   const [activeSnippetId, setActiveSnippetId] = useState<string>("");
   const [copied, setCopied] = useState(false);
   const [driftView, setDriftView] = useState<"split" | "new" | "resolved">("split");
@@ -84,6 +89,7 @@ export default function SolutionsPanel({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (providedInsights) return;
     let alive = true;
     void (async () => {
       try {
@@ -92,7 +98,7 @@ export default function SolutionsPanel({
           currentReport: report,
         });
         if (!alive) return;
-        setInsights(res);
+        setFetchedInsights(res);
         if (res.fix_snippets.length > 0) {
           setActiveSnippetId((cur) =>
             res.fix_snippets.some((s) => s.id === cur) ? cur : (res.fix_snippets[0]?.id ?? ""),
@@ -105,7 +111,7 @@ export default function SolutionsPanel({
     return () => {
       alive = false;
     };
-  }, [mode, report]);
+  }, [mode, report, providedInsights]);
 
   const spark = useMemo(
     () => sparklinePoints(insights?.history ?? []),

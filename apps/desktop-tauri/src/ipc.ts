@@ -155,12 +155,25 @@ export interface GuardStatus {
   config_path: string | null;
 }
 
+export interface GuideStep {
+  title: string;
+  detail: string;
+  command?: string | null;
+}
+
+export interface OsGuide {
+  rule_id: string;
+  platform: string;
+  steps: GuideStep[];
+}
+
 export interface PostureInsights {
   history: HistoryPoint[];
   drift: DriftSummary | null;
   fix_snippets: FixSnippet[];
   ci_workflow: string;
   guard: GuardStatus;
+  guides?: OsGuide[];
 }
 
 export type GuardAction = "status" | "enable-weekly" | "disable" | "check-update";
@@ -222,6 +235,8 @@ export async function runScan(input: {
   repoPath?: string;
   repoPaths?: string[];
   domains: string[];
+  /** Re-run only the host adapter ("Re-check Now"). Skips the repo walk. */
+  hostOnly?: boolean;
 }): Promise<ScanReport> {
   return invoke<ScanReport>("run_scan", {
     request: {
@@ -229,6 +244,7 @@ export async function runScan(input: {
       repo_path: input.repoPath ?? null,
       repo_paths: input.repoPaths ?? [],
       domains: input.domains,
+      host_only: input.hostOnly ?? null,
     },
   });
 }

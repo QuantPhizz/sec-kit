@@ -33,6 +33,7 @@ export default function App() {
       repoPath?: string | null,
       domainList?: string[],
       portfolioOverride?: string[],
+      hostOnly?: boolean,
     ) => {
       const profile: Profile = requested ?? tab;
       const target = repoPath === undefined ? projectPath : repoPath;
@@ -48,6 +49,7 @@ export default function App() {
           domains: activeDomains,
           ...(target !== null ? { repoPath: target } : {}),
           ...(activePortfolio.length > 0 ? { repoPaths: activePortfolio } : {}),
+          ...(hostOnly === true ? { hostOnly: true } : {}),
         });
         setReport(result);
       } catch (caught) {
@@ -150,6 +152,7 @@ export default function App() {
             onChangeBrand={setBrand}
             onChangeDomains={setDomains}
             onRunScan={(override, portfolio) => void scan(tab, undefined, override, portfolio)}
+            onRecheckHost={() => void scan(tab, undefined, undefined, undefined, true)}
             onExport={() => setExportFormat("pdf")}
             onExportProof={() => setExportFormat("proof-pdf")}
           />

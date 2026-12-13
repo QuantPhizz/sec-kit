@@ -7,6 +7,7 @@ pub mod audit;
 pub mod command;
 pub mod extensions;
 pub mod guard;
+pub mod guides;
 pub mod host;
 pub mod linux;
 pub mod macos;
