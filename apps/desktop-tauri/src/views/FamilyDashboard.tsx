@@ -21,6 +21,8 @@ export interface ShieldCard {
   settingTarget?: SystemSettingTarget;
   settingLabel?: string;
   alwaysShowSetting?: boolean;
+  /** Shown under the settings button when the linked pane cannot clear the finding. */
+  settingCaveat?: string;
 }
 
 /** The eight plain-English Family Shield checks (Spec 05 §4.1 + Spec 06 §2.1). */
@@ -77,6 +79,8 @@ export const SHIELD_CARDS: ShieldCard[] = [
     ruleIds: ["PERSIST-002"],
     settingTarget: "screen-sharing",
     settingLabel: "Open Sharing Settings",
+    settingCaveat:
+      "Sharing settings only control Apple's own Screen Sharing service. An installed remote-access app (GoToMeeting, TeamViewer, AnyDesk, and similar) has to be removed with its own uninstaller.", 
   },
   {
     id: "dns",
@@ -217,6 +221,14 @@ export default function FamilyDashboard({
   const [guard, setGuard] = useState<GuardStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [guardBusy, setGuardBusy] = useState(false);
+  // Count completed scans. A card still failing after a re-check needs an
+  // explanation, otherwise the unchanged colour reads as the app being broken.
+  const [scanCount, setScanCount] = useState(0);
+  useEffect(() => {
+    if (report !== null) {
+      setScanCount((count) => count + 1);
+    }
+  }, [report]);
 
   useEffect(() => {
     void (async () => {
@@ -349,6 +361,12 @@ export default function FamilyDashboard({
                   ))}
                 </ul>
               )}
+              {scanned && scanCount > 1 && (tone === "warn" || tone === "bad") && (
+                <p className="mt-3 text-xs text-shield-muted">
+                  Still detected after re-check. Changing a setting will not clear this — follow
+                  the steps above, then re-check again.
+                </p>
+              )}
               {showSettingBtn && target !== undefined && (
                 <div className="mt-4 flex flex-wrap gap-2">
                   <button
@@ -358,6 +376,9 @@ export default function FamilyDashboard({
                   >
                     {card.settingLabel ?? "Open System Settings"}
                   </button>
+                  {card.settingCaveat !== undefined && (
+                    <p className="w-full text-xs text-shield-muted">{card.settingCaveat}</p>
+                  )}
                   {card.id === "privacy" && (
                     <button
                       type="button"
