@@ -716,7 +716,18 @@ async fn update_cli(args: UpdateArgs) -> Result<bool> {
     let releases = update::fetch_releases().await?;
     match update::select_candidate(&releases, current, args.prerelease) {
         update::UpdateCheck::UpToDate { latest, .. } => {
-            println!("sec-kit {current} is up to date (latest published: {latest}).");
+            match latest {
+                Some(latest) => {
+                    println!("sec-kit {current} is up to date (latest published: {latest}).");
+                }
+                None => {
+                    println!(
+                        "sec-kit {current} is newer than every published release.\n\
+                         No stable release has been published yet, so there is nothing to \
+                         upgrade to. Use --prerelease to consider prerelease tags."
+                    );
+                }
+            }
             Ok(false)
         }
         update::UpdateCheck::NoRelease { .. } => {

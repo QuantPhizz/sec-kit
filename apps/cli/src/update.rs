@@ -53,9 +53,17 @@ pub struct ReleaseCandidate {
 /// Result of a `--check` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheck {
-    UpToDate { current: String, latest: String },
+    /// `latest` is the highest published stable tag, or `None` when the project has
+    /// published no stable release at all. It must never be defaulted to `current`:
+    /// doing so reports a release that does not exist.
+    UpToDate {
+        current: String,
+        latest: Option<String>,
+    },
     Available(ReleaseCandidate),
-    NoRelease { current: String },
+    NoRelease {
+        current: String,
+    },
 }
 
 /// Parse a strict `MAJOR.MINOR.PATCH` triple, ignoring a leading `v` and any
@@ -178,29 +186,25 @@ pub fn select_candidate(
     match best {
         Some((_, _, _, candidate)) => UpdateCheck::Available(candidate),
         None => {
-            let latest = releases
-                .as_array()
-                .and_then(|list| {
-                    list.iter().find_map(|release| {
-                        let draft = release["draft"].as_bool().unwrap_or(false);
-                        let prerelease = release["prerelease"].as_bool().unwrap_or(false);
-                        if draft || (prerelease && !allow_prerelease) {
-                            return None;
-                        }
-                        release["tag_name"].as_str().map(str::to_owned)
-                    })
+            let latest = releases.as_array().and_then(|list| {
+                list.iter().find_map(|release| {
+                    let draft = release["draft"].as_bool().unwrap_or(false);
+                    let prerelease = release["prerelease"].as_bool().unwrap_or(false);
+                    if draft || (prerelease && !allow_prerelease) {
+                        return None;
+                    }
+                    release["tag_name"].as_str().map(str::to_owned)
                 })
-                .unwrap_or_else(|| current.to_owned());
-            if is_strictly_newer(&latest, current) {
+            });
+            match latest {
                 // A newer tag exists but has no usable asset for this platform.
-                UpdateCheck::NoRelease {
+                Some(latest) if is_strictly_newer(&latest, current) => UpdateCheck::NoRelease {
                     current: current.to_owned(),
-                }
-            } else {
-                UpdateCheck::UpToDate {
+                },
+                latest => UpdateCheck::UpToDate {
                     current: current.to_owned(),
                     latest,
-                }
+                },
             }
         }
     }
@@ -894,7 +898,7 @@ TeamIdentifier=TEAMID123";
         match select_candidate(&releases, "0.5.0", false) {
             UpdateCheck::UpToDate { current, latest } => {
                 assert_eq!(current, "0.5.0");
-                assert_eq!(latest, "v0.5.0");
+                assert_eq!(latest.as_deref(), Some("v0.5.0"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -913,6 +917,35 @@ TeamIdentifier=TEAMID123";
         });
         match select_candidate(&serde_json::json!([release]), "0.5.0", false) {
             UpdateCheck::NoRelease { current } => assert_eq!(current, "0.5.0"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Regression: with only prereleases published, `latest` used to fall back to
+    /// `current`, so `--check` printed "latest published: <current>" for a version
+    /// that was never released.
+    #[test]
+    fn no_stable_release_is_reported_as_absent_not_as_current() {
+        let releases = serde_json::json!([
+            release_fixture("v0.5.0-rc.1", true),
+            release_fixture("v0.4.0-rc.1", true),
+        ]);
+        match select_candidate(&releases, "0.8.0", false) {
+            UpdateCheck::UpToDate { current, latest } => {
+                assert_eq!(current, "0.8.0");
+                assert_eq!(
+                    latest, None,
+                    "an unpublished version must never be reported as the latest release"
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_release_list_reports_no_stable_release() {
+        match select_candidate(&serde_json::json!([]), "0.8.0", false) {
+            UpdateCheck::UpToDate { latest, .. } => assert_eq!(latest, None),
             other => panic!("unexpected: {other:?}"),
         }
     }

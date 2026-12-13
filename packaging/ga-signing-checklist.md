@@ -2,6 +2,30 @@
 
 Use this checklist when promoting a verified release candidate (`vX.Y.Z-rc.N`) to a commercially signed, notarized GA release (`vX.Y.Z`).
 
+> ## ⛔ STABLE RELEASES ARE CURRENTLY DEFERRED
+>
+> **Status as of `0.8.0`:** no stable `vX.Y.Z` tag may be cut. Only prerelease tags
+> (`vX.Y.Z-rc.N`) are permitted.
+>
+> **Blocking condition — Windows.** `release.yml` hard-fails the Windows job on a stable tag
+> when the six `AZURE_*` Trusted Signing secrets are absent, and the publish gate
+> (`release.yml:641`) requires `windows_signed=true`. No Azure tenant exists, so the gate
+> cannot pass. This is working as designed; do not work around it.
+>
+> **Do not "fix" this by** publishing unsigned, adding an `--allow-unsigned` escape hatch, or
+> supplying dummy secrets. An unsigned Windows artifact fails
+> `Get-AuthenticodeSignature != Valid` in `update.rs`, which breaks `sec-kit update` for every
+> Windows user — the exact mechanism signing exists to protect.
+>
+> **Releasing instead:** push a prerelease tag. Prereleases set `allow_unsigned=true`, run
+> without any signing secrets, and are the supported distribution channel today.
+>
+> **To lift the deferral:** provision the Azure Trusted Signing account and its six secrets,
+> then run this checklist against `vX.Y.Z-rc.N` → `vX.Y.Z`. See
+> `_shared/artifacts/DECISION-sec-kit-release-signing-options.md` for the macOS-only
+> alternative, which requires coordinated edits at `release.yml:631/641/759` plus WinGet
+> manifest generation, and cannot be validated without a live tag run.
+
 ## 1. Repository Visibility & CI Quota
 - [x] `QuantPhizz/sec-kit` is **Public** (free macOS/Windows/Linux Actions minutes, SLSA Level 2 provenance attestations, and unauthenticated `brew` / `winget` downloads active).
 - [x] Internal agent harness docs (`AGENTS.md`, `AGENT_HANDOFF.md`, `BUILD_STATUS.md`, `CLAUDE.md`, `PROMPTS.md`, `.cursor/rules/sec-kit.mdc`) removed from the public root and `scripts/preflight.{sh,ps1}` updated.
