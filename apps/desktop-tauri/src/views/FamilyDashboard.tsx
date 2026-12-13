@@ -30,7 +30,7 @@ export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "encryption",
     label: "Disk Encryption",
-    detail: "Your files are locked if the device is lost or stolen.",
+    detail: "Checks whether the startup disk is encrypted, so files are unreadable if the device is lost or stolen.",
     ruleIds: ["OS-001"],
     settingTarget: "disk-encryption",
     settingLabel: "Open Encryption Settings",
@@ -38,7 +38,7 @@ export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "firewall",
     label: "Firewall Protection",
-    detail: "Other devices on the network cannot reach in.",
+    detail: "Checks whether the firewall is on, so other devices on the network cannot reach in.",
     ruleIds: ["OS-002"],
     settingTarget: "firewall",
     settingLabel: "Open Firewall Settings",
@@ -55,7 +55,7 @@ export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "updates",
     label: "System & Browser Updates",
-    detail: "Security fixes install on their own.",
+    detail: "Checks whether security updates install automatically and whether the system is current.",
     ruleIds: ["OS-005", "OS-009", "OS-011"],
     settingTarget: "system-updates",
     settingLabel: "Open Update Settings",
@@ -63,19 +63,19 @@ export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "startup",
     label: "Startup & ClickFix Check",
-    detail: "Nothing unfamiliar launches when you turn the computer on.",
+    detail: "Checks what starts automatically at boot, and whether each item is signed by a publisher macOS can verify.",
     ruleIds: ["PERSIST-001"],
   },
   {
     id: "extensions",
     label: "Browser Extensions & Bridges",
-    detail: "No add-on or native browser helper can read everything you type or escape the browser.",
+    detail: "Checks browser add-ons and native helpers for access that lets them read what you type or act outside the browser.",
     ruleIds: ["PERSIST-003", "EXT-001", "EXT-002"],
   },
   {
     id: "remote",
     label: "Remote Access Tools",
-    detail: "Nobody can take control of the screen without you knowing.",
+    detail: "Checks for software that can take control of the screen or run unattended, and whether it starts on its own.",
     ruleIds: ["PERSIST-002"],
     settingTarget: "screen-sharing",
     settingLabel: "Open Sharing Settings",
@@ -85,7 +85,7 @@ export const SHIELD_CARDS: ShieldCard[] = [
   {
     id: "dns",
     label: "Encrypted DNS & Hosts File",
-    detail: "Your browsing lookups are private and not redirected.",
+    detail: "Checks whether DNS lookups are encrypted and whether the hosts file has been altered.",
     ruleIds: ["OS-008", "PERSIST-004"],
     settingTarget: "network-dns",
     settingLabel: "Open Network Settings",
@@ -348,8 +348,23 @@ export default function FamilyDashboard({
                   {related.slice(0, 3).map((finding) => (
                     <li key={`${finding.rule_id}-${finding.location ?? "x"}`} className="text-sm">
                       <span className="font-medium">{finding.title}</span>
+                      {finding.location !== null && (
+                        <span className="mt-0.5 block break-all font-mono text-xs text-shield-muted">
+                          {finding.location}
+                        </span>
+                      )}
                       {finding.plain_summary !== "" && (
                         <span className="block text-shield-muted">{finding.plain_summary}</span>
+                      )}
+                      {finding.technical_detail !== "" && (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-xs text-shield-accent">
+                            Show what was found
+                          </summary>
+                          <span className="mt-1 block break-all font-mono text-xs text-shield-muted">
+                            {finding.technical_detail}
+                          </span>
+                        </details>
                       )}
                       {finding.remediation !== "" && (
                         <span className="block text-shield-muted">

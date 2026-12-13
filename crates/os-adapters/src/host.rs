@@ -222,7 +222,7 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
         )
         .with_min_profile(Profile::Family)
         .with_plain_summary(
-            "Something starts automatically when this computer boots, but its publisher could not be verified. This is how adware and infostealers survive a reboot.",
+            "Something starts automatically when this computer boots, but its publisher could not be verified. This is how adware and infostealers survive a reboot. The entry is named below, along with the program it launches.",
         )
         .with_technical_detail(format!(
             "{} startup item(s) failed signature validation: {}",
@@ -230,7 +230,7 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
             truncate_list(&unsigned, 6)
         ))
         .with_remediation(
-            "Remove the startup item unless you recognise the publisher, then re-run the audit.",
+            "Open the .plist named above to see which program it launches. If you did not install that program, delete the .plist from ~/Library/LaunchAgents (this account) or /Library/LaunchAgents (all users, needs admin) and reboot. If you did install it, update that app so it ships a signed helper.",
         )
         .with_compliance_tag("SOC2-CC6.8");
         if let Some(loc) = pick_source(&unsigned_sources) {
