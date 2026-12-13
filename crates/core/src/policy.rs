@@ -97,11 +97,83 @@ impl WaivedFinding {
     }
 }
 
+/// The `[policy]` table.
+///
+/// `default_waiver_days` is capped at one year so a waiver can never become a
+/// permanent silent exemption.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_waiver_days: Option<u16>,
+}
+
+/// One `[[rule_override]]` entry.
+///
+/// **Hard invariant:** `POLICY-001` (the expired-waiver alarm) can never be
+/// disabled or downgraded below `Medium`. An override that attempts it is
+/// rejected at parse time rather than silently corrected, so a policy author
+/// sees the mistake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleOverride {
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl RuleOverride {
+    /// The rule id this override guards against being weakened.
+    pub const PROTECTED_RULE: &'static str = "POLICY-001";
+
+    fn validate(&self) -> Result<(), String> {
+        if !self
+            .rule_id
+            .trim()
+            .eq_ignore_ascii_case(Self::PROTECTED_RULE)
+        {
+            if self.severity.is_some()
+                && Severity::parse_lenient(self.severity.as_deref()).is_none()
+            {
+                return Err(format!(
+                    "rule_override for {} has an unknown severity `{}`",
+                    self.rule_id,
+                    self.severity.as_deref().unwrap_or("")
+                ));
+            }
+            return Ok(());
+        }
+        if !self.enabled {
+            return Err(
+                "POLICY-001 cannot be disabled: expired-waiver alarms must always surface"
+                    .to_owned(),
+            );
+        }
+        // `Severity` orders least-to-most severe (Info < Low < Medium < High <
+        // Critical), so a downgrade is strictly *less* than Medium.
+        if let Some(severity) = self.severity.as_deref()
+            && let Some(parsed) = Severity::parse_lenient(Some(severity))
+            && parsed < Severity::Medium
+        {
+            return Err(format!(
+                "POLICY-001 cannot be downgraded below Medium (got `{severity}`)"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Parsed `.sec-kit.toml` policy configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub waivers: Vec<Waiver>,
+    #[serde(default)]
+    pub policy: PolicySettings,
+    #[serde(default)]
+    pub rule_overrides: Vec<RuleOverride>,
 }
 
 /// Summary returned by [`PolicyConfig::apply`].
@@ -116,6 +188,11 @@ impl PolicyConfig {
     pub fn parse_toml(text: &str) -> Result<Self, String> {
         let mut waivers: Vec<Waiver> = Vec::new();
         let mut current: Option<PartialWaiver> = None;
+        let mut settings = PolicySettings::default();
+        let mut overrides: Vec<RuleOverride> = Vec::new();
+        let mut partial_override: Option<RuleOverride> = None;
+        // Section currently being read: "waiver", "policy", "override", or "".
+        let mut section = String::new();
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -127,11 +204,43 @@ impl PolicyConfig {
                 if let Some(pending) = current.take() {
                     waivers.push(pending.finish(line_no)?);
                 }
+                if let Some(done) = partial_override.take() {
+                    done.validate()?;
+                    overrides.push(done);
+                }
+                section = "waiver".to_owned();
                 current = Some(PartialWaiver::default());
                 continue;
             }
+            if line == "[[rule_override]]" || line == "[[rule_overrides]]" {
+                if let Some(pending) = current.take() {
+                    waivers.push(pending.finish(line_no)?);
+                }
+                if let Some(done) = partial_override.take() {
+                    done.validate()?;
+                    overrides.push(done);
+                }
+                section = "override".to_owned();
+                partial_override = Some(RuleOverride {
+                    rule_id: String::new(),
+                    severity: None,
+                    enabled: true,
+                });
+                continue;
+            }
+            if line == "[policy]" {
+                if let Some(pending) = current.take() {
+                    waivers.push(pending.finish(line_no)?);
+                }
+                if let Some(done) = partial_override.take() {
+                    done.validate()?;
+                    overrides.push(done);
+                }
+                section = "policy".to_owned();
+                continue;
+            }
+            // Unknown table: flush whatever is open and ignore it.
             if line.starts_with('[') && line.ends_with(']') {
-                // Ignore future sections gracefully after flushing an open waiver block.
                 if let Some(pending) = current.take() {
                     waivers.push(pending.finish(line_no)?);
                 }
@@ -141,12 +250,58 @@ impl PolicyConfig {
             let Some((raw_key, raw_value)) = line.split_once('=') else {
                 return Err(format!("line {line_no}: expected `key = value`"));
             };
+            let key = raw_key.trim();
+            let value = unquote_toml_string(raw_value.trim());
+
+            // `[policy]` and `[[rule_override]]` keys are dispatched by section,
+            // so a waiver block is never populated from the wrong table.
+            match section.as_str() {
+                "policy" => {
+                    match key {
+                        "fail_on" => {
+                            if Severity::parse_lenient(Some(&value)).is_none() {
+                                return Err(format!(
+                                    "line {line_no}: fail_on `{value}` is not a known severity"
+                                ));
+                            }
+                            settings.fail_on = Some(value);
+                        }
+                        "default_waiver_days" => {
+                            let days: u16 = value.parse().map_err(|_| {
+                                format!("line {line_no}: default_waiver_days must be an integer")
+                            })?;
+                            if !(1..=365).contains(&days) {
+                                return Err(format!(
+                                    "line {line_no}: default_waiver_days must be 1-365 (got {days})"
+                                ));
+                            }
+                            settings.default_waiver_days = Some(days);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                "override" => {
+                    let Some(pending) = partial_override.as_mut() else {
+                        continue;
+                    };
+                    match key {
+                        "rule_id" => pending.rule_id = value,
+                        "severity" => pending.severity = Some(value),
+                        "enabled" => {
+                            pending.enabled = !value.eq_ignore_ascii_case("false") && value != "0";
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             let Some(ref mut pending) = current else {
                 // Ignore unknown top-level keys for forward compatibility.
                 continue;
             };
-            let key = raw_key.trim();
-            let value = unquote_toml_string(raw_value.trim());
             match key {
                 "rule_id" => pending.rule_id = Some(value),
                 "location_glob" | "location" | "path" => {
@@ -165,7 +320,15 @@ impl PolicyConfig {
             waivers.push(pending.finish(text.lines().count().max(1))?);
         }
 
-        Ok(Self { waivers })
+        if let Some(done) = partial_override.take() {
+            done.validate()?;
+            overrides.push(done);
+        }
+        Ok(Self {
+            waivers,
+            policy: settings,
+            rule_overrides: overrides,
+        })
     }
 
     /// Load and validate a policy file from disk.
@@ -196,6 +359,35 @@ impl PolicyConfig {
 
     /// Apply this policy against `report` using an explicit `today` date (deterministic tests).
     pub fn apply(&self, report: &mut ScanReport, today: Date) -> PolicyApplyOutcome {
+        // Rule overrides first: a disabled rule stops producing actionable
+        // findings, and a severity override retags before waiver matching so a
+        // policy author can waive at the effective severity.
+        for rule_override in &self.rule_overrides {
+            if rule_override
+                .rule_id
+                .trim()
+                .eq_ignore_ascii_case(RuleOverride::PROTECTED_RULE)
+            {
+                continue; // validated at parse time; never weaken the alarm
+            }
+            let target_severity = Severity::parse_lenient(rule_override.severity.as_deref());
+            report.findings.retain_mut(|finding| {
+                if !finding
+                    .rule_id
+                    .eq_ignore_ascii_case(rule_override.rule_id.trim())
+                {
+                    return true;
+                }
+                if !rule_override.enabled {
+                    return false;
+                }
+                if let Some(severity) = target_severity {
+                    finding.severity = severity;
+                }
+                true
+            });
+        }
+
         let mut active: Vec<&Waiver> = Vec::new();
         let mut expired: Vec<&Waiver> = Vec::new();
 

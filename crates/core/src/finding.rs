@@ -46,6 +46,17 @@ impl Severity {
         }
     }
 
+    /// Case-insensitive parse that returns `None` for an unrecognized label.
+    ///
+    /// Used by policy/rule-override parsing, where an unknown severity must be a
+    /// reported error rather than a silent default.
+    pub fn parse_lenient(value: Option<&str>) -> Option<Self> {
+        let value = value?.trim();
+        Self::ALL
+            .into_iter()
+            .find(|severity| severity.as_str().eq_ignore_ascii_case(value))
+    }
+
     /// SARIF level mapping.
     pub const fn sarif_level(self) -> &'static str {
         match self {

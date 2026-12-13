@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use sec_kit_core::{
     AssetScorecard, AuditRun, FLEET_FILENAME, FleetManifest, POLICY_FILENAME, PolicyConfig,
-    Profile, ScanConfig, ScanReport, Severity, Waiver,
+    Profile, ScanConfig, ScanReport, Severity, Waiver, presets,
 };
 use sec_kit_net_probes::{ProbeOptions, audit_domain};
 use sec_kit_os_adapters::current as current_host_adapter;
@@ -69,6 +69,11 @@ enum Command {
     CiGate(CiGateArgs),
     /// Add an audited, expiring risk waiver to `.sec-kit.toml`.
     Waive(WaiveArgs),
+    /// Scaffold or inspect a `.sec-kit.toml` policy preset.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCmd,
+    },
     /// Render a saved scan report as JSON, SARIF, or PDF.
     Report(ReportArgs),
     /// List the read-only checks this build can run.
@@ -246,6 +251,33 @@ struct CiGateArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyCmd {
+    /// List the built-in policy presets.
+    Presets,
+    /// Write a preset to `.sec-kit.toml` (or stdout with --stdout).
+    Init(PolicyInitArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct PolicyInitArgs {
+    /// Preset id: soc2, nist-pqc, ai-agents, or minimal.
+    #[arg(long)]
+    preset: String,
+    /// Directory that receives `.sec-kit.toml`. Defaults to the current directory.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    /// Overwrite an existing `.sec-kit.toml`.
+    #[arg(long)]
+    force: bool,
+    /// Print the generated policy instead of writing a file.
+    #[arg(long)]
+    stdout: bool,
+    /// Waiver expiry in days for the generated placeholders (1-365).
+    #[arg(long, default_value_t = 90)]
+    waiver_days: u16,
+}
+
 #[derive(Debug, clap::Args)]
 struct WaiveArgs {
     /// Rule ID to waive (e.g., `NET-002`, `PERSIST-002`, `CODE-002`).
@@ -374,6 +406,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Guard { action } => guard_cmd(action),
         Command::CiGate(args) => ci_gate_cmd(args),
         Command::Waive(args) => waive_cmd(args),
+        Command::Policy { action } => policy_cmd(action),
         Command::Report(args) => report(args),
         Command::Checks => {
             print_checks();
@@ -588,6 +621,10 @@ async fn scan(args: ScanArgs) -> Result<bool> {
     };
 
     emit(&rendered, args.out.as_deref(), args.quiet)?;
+
+    // GitHub Actions job summary: a reviewer should not have to expand logs to
+    // see posture. Writing is best-effort and never affects the exit code.
+    write_github_step_summary(&report);
 
     Ok(report.has_at_or_above(fail_on) || regression)
 }
@@ -916,6 +953,123 @@ fn undo(args: UndoArgs) -> Result<bool> {
         println!("  {}", path.display());
     }
     Ok(false)
+}
+
+/// Append a compact posture table to `$GITHUB_STEP_SUMMARY` when running in
+/// GitHub Actions. Silently does nothing elsewhere.
+fn write_github_step_summary(report: &ScanReport) {
+    let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
+        return;
+    };
+    let counts = report.counts();
+    // Report data is attacker-influenced (file names, titles), so every cell is
+    // escaped for Markdown table safety.
+    let cell = |text: &str| -> String {
+        text.replace('|', "\\|")
+            .replace(['\n', '\r'], " ")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+
+    let mut summary = String::new();
+    summary.push_str("### sec-kit posture\n\n");
+    summary.push_str(&format!(
+        "| Grade | Critical | High | Medium | Low | Waived |\n|---|---|---|---|---|---|\n| **{}** | {} | {} | {} | {} | {} |\n\n",
+        grade_for(&counts),
+        counts.critical,
+        counts.high,
+        counts.medium,
+        counts.low,
+        report.waived.len()
+    ));
+
+    // Only the highest-severity findings, capped, so the summary stays readable.
+    let mut top: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.severity >= Severity::High)
+        .collect();
+    top.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    if top.is_empty() {
+        summary.push_str("No High or Critical findings.\n");
+    } else {
+        summary.push_str("| Severity | Rule | Finding |\n|---|---|---|\n");
+        for finding in top.iter().take(20) {
+            summary.push_str(&format!(
+                "| {} | {} | {} |\n",
+                finding.severity.as_str(),
+                cell(&finding.rule_id),
+                cell(&finding.title)
+            ));
+        }
+        if top.len() > 20 {
+            summary.push_str(&format!("\n_{} more not shown._\n", top.len() - 20));
+        }
+    }
+
+    // Best effort: a failure to write the summary must never mask the gate.
+    if let Some(path) = std::path::Path::new(&path).to_str() {
+        use std::io::Write as _;
+        if let Ok(mut handle) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = handle.write_all(summary.as_bytes());
+        }
+    }
+}
+
+fn policy_cmd(action: PolicyCmd) -> Result<bool> {
+    match action {
+        PolicyCmd::Presets => {
+            print!("{}", presets::listing());
+            Ok(false)
+        }
+        PolicyCmd::Init(args) => {
+            if !(1..=365).contains(&args.waiver_days) {
+                bail!("--waiver-days must be 1-365");
+            }
+            let preset = presets::preset(&args.preset).with_context(|| {
+                format!("unknown preset `{}`.\n{}", args.preset, presets::listing())
+            })?;
+            let body = presets::render(preset, args.waiver_days);
+            // Never emit a file that would fail validation on first run.
+            presets::validate(&body).map_err(anyhow::Error::msg)?;
+
+            if args.stdout {
+                print!("{body}");
+                return Ok(false);
+            }
+
+            let directory = args
+                .path
+                .canonicalize()
+                .with_context(|| format!("cannot resolve {}", args.path.display()))?;
+            if !directory.is_dir() {
+                bail!("--path is not a directory: {}", directory.display());
+            }
+            let target = directory.join(POLICY_FILENAME);
+            if target.exists() && !args.force {
+                bail!(
+                    "{} already exists; re-run with --force to overwrite it",
+                    target.display()
+                );
+            }
+            std::fs::write(&target, body.as_bytes())
+                .with_context(|| format!("cannot write {}", target.display()))?;
+            println!(
+                "Wrote {} (preset: {}).\nReview the waivers, then run `sec-kit scan --profile pro --path .`.",
+                target.display(),
+                preset.id
+            );
+            Ok(false)
+        }
+    }
 }
 
 fn report(args: ReportArgs) -> Result<bool> {

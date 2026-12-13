@@ -247,12 +247,22 @@ export async function previewRemediation(input: {
   });
 }
 
+export interface WaiverDraft {
+  rule_id: string;
+  location_glob?: string | null;
+  reason: string;
+  owner: string;
+  /** ISO-8601 YYYY-MM-DD; must be in the future. */
+  expires_on: string;
+}
+
 export async function applyRemediation(input: {
   actionIds: string[];
   userConfirmed: boolean;
   repoPath?: string;
   profile?: Profile;
   verify?: boolean;
+  waiverDraft?: WaiverDraft;
 }): Promise<ApplyRemediationResult> {
   return invoke<ApplyRemediationResult>("apply_remediation", {
     request: {
@@ -261,6 +271,7 @@ export async function applyRemediation(input: {
       repo_path: input.repoPath ?? null,
       profile: input.profile ?? null,
       verify: input.verify ?? null,
+      waiver_draft: input.waiverDraft ?? null,
     },
   });
 }

@@ -1269,10 +1269,236 @@ jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/check
     }
 
     #[test]
+    fn waiver_manager_appends_a_validated_block_and_undo_removes_it() {
+        let (workspace, snaps) = sandbox("waiver");
+        let draft = WaiverDraft {
+            rule_id: "PQ-008".to_owned(),
+            location_glob: None,
+            reason: "legacy partner signature".to_owned(),
+            owner: "platform".to_owned(),
+            expires_on: "2099-01-01".to_owned(),
+        };
+        let remediator = WaiverManager::new(&workspace, draft);
+        let finding = finding_for("PQ-008", "sha1", "", "a.rs:1");
+        let action = remediator.plan(&finding).unwrap().expect("should plan");
+
+        // The policy file does not exist yet; plan() must not create it.
+        assert!(!workspace.join(sec_kit_core::POLICY_FILENAME).exists());
+
+        let remediators: Vec<Box<dyn Remediator>> = vec![Box::new(WaiverManager::new(
+            &workspace,
+            remediator.draft.clone(),
+        ))];
+        let directory =
+            crate::apply_all_at(&snaps, &remediators, std::slice::from_ref(&action)).unwrap();
+        let snapshot_id = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let written =
+            std::fs::read_to_string(workspace.join(sec_kit_core::POLICY_FILENAME)).unwrap();
+        let parsed = sec_kit_core::PolicyConfig::parse_toml(&written).expect("must parse");
+        assert_eq!(parsed.waivers.len(), 1);
+        assert_eq!(parsed.waivers[0].rule_id, "PQ-008");
+        assert_eq!(parsed.waivers[0].owner, "platform");
+
+        crate::snapshot::undo_at(&snaps, &snapshot_id, false).unwrap();
+        assert!(
+            !workspace.join(sec_kit_core::POLICY_FILENAME).exists(),
+            "undo must remove a policy file the transaction created"
+        );
+
+        let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+    }
+
+    #[test]
+    fn waiver_manager_rejects_a_past_expiry_and_a_missing_owner() {
+        let (workspace, _snaps) = sandbox("waiver-bad");
+        let finding = finding_for("PQ-008", "sha1", "", "a.rs:1");
+
+        for draft in [
+            WaiverDraft {
+                rule_id: "PQ-008".to_owned(),
+                location_glob: None,
+                reason: "expired".to_owned(),
+                owner: "platform".to_owned(),
+                expires_on: "2000-01-01".to_owned(),
+            },
+            WaiverDraft {
+                rule_id: "PQ-008".to_owned(),
+                location_glob: None,
+                reason: "no owner".to_owned(),
+                owner: String::new(),
+                expires_on: "2099-01-01".to_owned(),
+            },
+        ] {
+            let remediator = WaiverManager::new(&workspace, draft.clone());
+            assert!(
+                remediator.plan(&finding).is_err(),
+                "draft {draft:?} must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+    }
+
+    #[test]
+    fn waiver_manager_ignores_rules_it_was_not_drafted_for() {
+        let (workspace, _snaps) = sandbox("waiver-other");
+        let draft = WaiverDraft {
+            rule_id: "PQ-008".to_owned(),
+            location_glob: None,
+            reason: "scope".to_owned(),
+            owner: "platform".to_owned(),
+            expires_on: "2099-01-01".to_owned(),
+        };
+        let remediator = WaiverManager::new(&workspace, draft);
+        let other = finding_for("PQ-001", "rsa1024", "", "a.rs:1");
+        assert!(remediator.plan(&other).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+    }
+
+    #[test]
     fn mode_only_diff_is_non_empty_so_the_action_is_not_dropped() {
         let diff = mode_only_diff("~/app/.env", 0o644, 0o600);
         assert!(!diff.trim().is_empty());
         assert!(diff.contains("(mode 0644)"));
         assert!(diff.contains("(mode 0600)"));
+    }
+}
+
+// -------------------------------------------------------- waiver manager
+
+/// A proposed risk acceptance, captured from the Desktop waiver manager.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WaiverDraft {
+    pub rule_id: String,
+    #[serde(default)]
+    pub location_glob: Option<String>,
+    pub reason: String,
+    pub owner: String,
+    /// ISO-8601 `YYYY-MM-DD`. Must be in the future.
+    pub expires_on: String,
+}
+
+impl WaiverDraft {
+    /// Validate a *new* risk acceptance.
+    ///
+    /// `Waiver::validate` only checks the date's format, because an already
+    /// expired waiver must still parse (it becomes a `POLICY-001` alarm). A
+    /// freshly drafted waiver with a past date is an operator mistake, so it is
+    /// rejected here at draft time rather than silently accepted as expired.
+    fn validate(&self) -> Result<sec_kit_core::Waiver> {
+        let waiver = self.to_waiver();
+        let expiry = waiver.validate().map_err(anyhow::Error::msg)?;
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .date();
+        if expiry < today {
+            anyhow::bail!(
+                "a new waiver must expire in the future (got {}, today is {})",
+                waiver.expires_on,
+                today
+            );
+        }
+        Ok(waiver)
+    }
+
+    fn to_waiver(&self) -> sec_kit_core::Waiver {
+        sec_kit_core::Waiver {
+            rule_id: self.rule_id.trim().to_owned(),
+            location_glob: self.location_glob.clone(),
+            reason: self.reason.trim().to_owned(),
+            owner: self.owner.trim().to_owned(),
+            expires_on: self.expires_on.trim().to_owned(),
+        }
+    }
+}
+
+/// Appends a validated, expiring `[[waiver]]` block to `.sec-kit.toml`.
+///
+/// Routed through the snapshot transaction like every other remediator, so a
+/// risk acceptance is revertible: an accidental waiver is as undoable as an
+/// accidental fix. The draft goes through `Waiver::validate`, which enforces a
+/// future expiry, a non-empty reason, and an owner.
+pub struct WaiverManager {
+    pub workspace: PathBuf,
+    pub draft: WaiverDraft,
+}
+
+impl WaiverManager {
+    pub fn new(workspace: impl Into<PathBuf>, draft: WaiverDraft) -> Self {
+        Self {
+            workspace: workspace.into(),
+            draft,
+        }
+    }
+
+    fn target(&self) -> PathBuf {
+        self.workspace.join(sec_kit_core::POLICY_FILENAME)
+    }
+}
+
+impl Remediator for WaiverManager {
+    fn id(&self) -> &'static str {
+        "waiver-manager"
+    }
+
+    fn min_profile(&self) -> Profile {
+        Profile::Starter
+    }
+
+    fn can_handle(&self, finding: &Finding) -> bool {
+        // Only the rule the operator explicitly drafted.
+        finding
+            .rule_id
+            .eq_ignore_ascii_case(self.draft.rule_id.trim())
+    }
+
+    fn plan(&self, finding: &Finding) -> Result<Option<PlannedAction>> {
+        if !self.can_handle(finding) {
+            return Ok(None);
+        }
+        let waiver = self.draft.validate()?;
+
+        let target = self.target();
+        let existing = std::fs::read_to_string(&target).unwrap_or_default();
+        let updated = sec_kit_core::PolicyConfig::append_waiver_toml(&existing, &waiver)
+            .map_err(anyhow::Error::msg)?;
+        let diff = unified_diff(&existing, &updated, &display_path(&target), 3);
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PlannedAction {
+            action_id: self.id().to_owned(),
+            finding_id: finding.rule_id.clone(),
+            profile: Profile::Starter,
+            description: format!(
+                "Record a risk acceptance for {} until {} (owner: {})",
+                waiver.rule_id, waiver.expires_on, waiver.owner
+            ),
+            target_path: Some(target),
+            unified_diff: safe_diff(diff),
+            requires_elevation: false,
+        }))
+    }
+
+    fn apply(&self, action: &PlannedAction, tx: &mut SnapshotTransaction) -> Result<()> {
+        let target = action
+            .target_path
+            .as_ref()
+            .context("waiver-manager action has no target path")?;
+        let waiver = self.draft.validate()?;
+
+        let existing = std::fs::read_to_string(target).unwrap_or_default();
+        let updated = sec_kit_core::PolicyConfig::append_waiver_toml(&existing, &waiver)
+            .map_err(anyhow::Error::msg)?;
+
+        tx.capture_or_create(target)?;
+        crate::snapshot::atomic_write_owner_only(target, updated.as_bytes())?;
+        tx.record_post(target)?;
+        Ok(())
     }
 }

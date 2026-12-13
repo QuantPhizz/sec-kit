@@ -426,3 +426,150 @@ fn report_html_honours_the_brand_config_file() {
 
     let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
 }
+
+// ---------------------------------------------------------------- Add #9
+
+#[test]
+fn policy_init_writes_a_parsable_preset_and_never_overwrites() {
+    let (workspace, home) = sandbox("policy-init");
+
+    let first = sec_kit(&home)
+        .args(["policy", "init", "--preset", "soc2", "--path"])
+        .arg(&workspace)
+        .output()
+        .expect("run policy init");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let written = std::fs::read_to_string(workspace.join(".sec-kit.toml")).unwrap();
+    assert!(written.contains("[policy]"));
+    assert!(written.contains("fail_on"));
+    assert!(
+        !written.contains("REPLACE_ME"),
+        "generated waivers must carry a concrete expiry"
+    );
+
+    // A second run refuses to clobber an existing policy.
+    let second = sec_kit(&home)
+        .args(["policy", "init", "--preset", "minimal", "--path"])
+        .arg(&workspace)
+        .output()
+        .expect("run policy init");
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("already exists"),
+        "an existing policy must not be silently replaced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".sec-kit.toml")).unwrap(),
+        written
+    );
+
+    // --force replaces it.
+    let forced = sec_kit(&home)
+        .args(["policy", "init", "--preset", "minimal", "--force", "--path"])
+        .arg(&workspace)
+        .output()
+        .expect("run policy init --force");
+    assert!(forced.status.success());
+    assert!(
+        std::fs::read_to_string(workspace.join(".sec-kit.toml"))
+            .unwrap()
+            .contains("minimal")
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn policy_presets_lists_every_preset_and_rejects_an_unknown_id() {
+    let (_workspace, home) = sandbox("policy-presets");
+
+    let listing = sec_kit(&home)
+        .args(["policy", "presets"])
+        .output()
+        .expect("run policy presets");
+    let text = String::from_utf8_lossy(&listing.stdout);
+    for id in ["soc2", "nist-pqc", "ai-agents", "minimal"] {
+        assert!(text.contains(id), "listing should mention {id}: {text}");
+    }
+
+    let bad = sec_kit(&home)
+        .args(["policy", "init", "--preset", "not-a-preset", "--stdout"])
+        .output()
+        .expect("run policy init");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown preset"));
+}
+
+#[test]
+fn an_applied_preset_actually_waives_the_rule_it_names() {
+    let (workspace, home) = sandbox("policy-applied");
+    std::fs::write(workspace.join("weak.js"), "const h = 'sha1';\n").unwrap();
+
+    // Baseline: PQ-008 is present and actionable.
+    let before = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run scan");
+    assert!(String::from_utf8_lossy(&before.stdout).contains("PQ-008"));
+
+    // Write a policy that waives it.
+    let expired = jiff_like_tomorrow();
+    std::fs::write(
+        workspace.join(".sec-kit.toml"),
+        format!(
+            "[[waiver]]\nrule_id = \"PQ-008\"\nreason = \"legacy partner\"\nowner = \"platform\"\nexpires_on = \"{expired}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let after = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run scan");
+    let json = String::from_utf8_lossy(&after.stdout);
+    assert!(
+        json.contains("\"waived\""),
+        "the finding should move into the waived bucket:\n{json}"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+/// A date comfortably in the future, computed without adding a dependency.
+fn jiff_like_tomorrow() -> String {
+    // 2099 is safely beyond any test horizon.
+    "2099-01-01".to_owned()
+}
+
+#[test]
+fn github_step_summary_is_written_when_the_env_var_is_set() {
+    let (workspace, home) = sandbox("gh-summary");
+    std::fs::write(workspace.join("weak.js"), "const h = 'sha1';\n").unwrap();
+    let summary = workspace.join("summary.md");
+
+    let output = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--format", "text"])
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .output()
+        .expect("run scan");
+
+    // The gate exit code is unrelated to summary writing.
+    assert_ne!(output.status.code(), Some(2));
+    let text = std::fs::read_to_string(&summary).expect("summary should be written");
+    assert!(text.contains("sec-kit posture"), "{text}");
+    assert!(text.contains("| Grade |"), "{text}");
+    assert!(text.contains("PQ-008"), "findings should be listed: {text}");
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}

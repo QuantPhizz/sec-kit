@@ -8,6 +8,7 @@ pub mod config;
 pub mod finding;
 pub mod fleet;
 pub mod policy;
+pub mod presets;
 pub mod profile;
 pub mod redact;
 pub mod report;
@@ -19,7 +20,11 @@ pub use finding::{Domain, Finding, Severity};
 pub use fleet::{
     AssetScorecard, FLEET_FILENAME, FleetDomain, FleetManifest, FleetRepo, grade_for_counts,
 };
-pub use policy::{POLICY_FILENAME, PolicyApplyOutcome, PolicyConfig, WaivedFinding, Waiver};
+pub use policy::{
+    POLICY_FILENAME, PolicyApplyOutcome, PolicyConfig, PolicySettings, RuleOverride, WaivedFinding,
+    Waiver,
+};
+pub use presets::{PRESETS, Preset};
 pub use profile::Profile;
 pub use redact::{
     Redaction, is_sensitive_key, looks_like_high_entropy_secret, match_secret_token_kind, scrub,

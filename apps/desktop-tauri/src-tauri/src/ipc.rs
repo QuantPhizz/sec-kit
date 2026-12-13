@@ -103,6 +103,10 @@ pub struct ApplyRemediationRequest {
     /// Re-scan after applying and return a before/after grade summary.
     #[serde(default)]
     pub verify: Option<bool>,
+    /// A risk acceptance to record instead of (or alongside) fixes. Routed
+    /// through the same snapshot transaction, so it is revertible.
+    #[serde(default)]
+    pub waiver_draft: Option<sec_kit_remediate::code_fixes::WaiverDraft>,
 }
 
 /// Before/after summary returned when `verify` is requested.
@@ -485,13 +489,29 @@ pub(crate) fn apply_remediation_with(
     }
     let verify = request.verify.unwrap_or(false);
 
+    // A risk acceptance is a policy write, so it needs the same confirmed,
+    // non-family context as a mutation.
+    let waiver_draft = request.waiver_draft.clone();
+    if waiver_draft.is_some()
+        && !matches!(profile, Profile::Starter | Profile::Pro | Profile::Agency)
+    {
+        return Err(UiError::forbidden(
+            "this profile cannot record risk acceptances",
+        ));
+    }
+
     let home = home_dir()?;
     let workspace = resolve_workspace(request.repo_path.as_deref())?;
 
     // Recompute the plan from live state; never trust client-supplied diffs.
     let before = scan_for_remediation(profile, workspace.as_deref())?;
-    let remediators =
+    let mut remediators =
         sec_kit_remediate::default_remediators_with_store(&home, workspace.as_deref(), store);
+    if let (Some(draft), Some(workspace)) = (waiver_draft, workspace.as_deref()) {
+        remediators.push(Box::new(sec_kit_remediate::code_fixes::WaiverManager::new(
+            workspace, draft,
+        )));
+    }
     let planned = plan_all(&remediators, &before.findings, profile)?;
 
     let selected: Vec<PlannedAction> = planned
@@ -1186,6 +1206,7 @@ mod tests {
             repo_path: None,
             profile: None,
             verify: None,
+            waiver_draft: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "forbidden");
@@ -1200,6 +1221,7 @@ mod tests {
             repo_path: None,
             profile: None,
             verify: None,
+            waiver_draft: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -1213,9 +1235,97 @@ mod tests {
             repo_path: None,
             profile: None,
             verify: None,
+            waiver_draft: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "invalid_request");
+    }
+
+    #[test]
+    fn apply_records_a_waiver_draft_through_the_snapshot_vault() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let project = temp_workspace("waiver-project");
+        let home = temp_workspace("waiver-home");
+        std::fs::write(project.join("weak.rs"), "let h = \"sha1\";\n").unwrap();
+
+        let previous_home = std::env::var_os("HOME");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_STATE_HOME", home.join("state"));
+        }
+
+        let store = sec_kit_remediate::MemoryKeyStore::default();
+        let result = apply_remediation_with(
+            ApplyRemediationRequest {
+                action_ids: vec!["waiver-manager".to_owned()],
+                user_confirmed: true,
+                repo_path: Some(project.display().to_string()),
+                profile: Some(Profile::Pro),
+                verify: None,
+                waiver_draft: Some(sec_kit_remediate::code_fixes::WaiverDraft {
+                    rule_id: "PQ-008".to_owned(),
+                    location_glob: None,
+                    reason: "legacy partner only signs with SHA-1".to_owned(),
+                    owner: "platform".to_owned(),
+                    expires_on: "2099-01-01".to_owned(),
+                }),
+            },
+            &store,
+        )
+        .expect("waiver apply should succeed");
+
+        let written = std::fs::read_to_string(project.join(sec_kit_core::POLICY_FILENAME)).unwrap();
+        let parsed = sec_kit_core::PolicyConfig::parse_toml(&written).expect("must parse");
+        assert_eq!(parsed.waivers.len(), 1);
+        assert_eq!(parsed.waivers[0].rule_id, "PQ-008");
+        assert!(!result.manifest.entries.is_empty());
+
+        // SAFETY: restore under ENV_LOCK.
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_waiver_draft_with_a_past_expiry_is_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let project = temp_workspace("waiver-past");
+        std::fs::write(project.join("weak.rs"), "let h = \"sha1\";\n").unwrap();
+
+        let store = sec_kit_remediate::MemoryKeyStore::default();
+        let error = apply_remediation_with(
+            ApplyRemediationRequest {
+                action_ids: vec!["waiver-manager".to_owned()],
+                user_confirmed: true,
+                repo_path: Some(project.display().to_string()),
+                profile: Some(Profile::Pro),
+                verify: None,
+                waiver_draft: Some(sec_kit_remediate::code_fixes::WaiverDraft {
+                    rule_id: "PQ-008".to_owned(),
+                    location_glob: None,
+                    reason: "stale".to_owned(),
+                    owner: "platform".to_owned(),
+                    expires_on: "2000-01-01".to_owned(),
+                }),
+            },
+            &store,
+        )
+        .unwrap_err();
+
+        assert!(
+            error.message.contains("expire in the future"),
+            "unexpected: {}",
+            error.message
+        );
+        assert!(!project.join(sec_kit_core::POLICY_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]
@@ -1226,6 +1336,7 @@ mod tests {
             repo_path: None,
             profile: Some(Profile::Family),
             verify: None,
+            waiver_draft: None,
         })
         .unwrap_err();
         assert_eq!(error.code, "forbidden");
@@ -1259,6 +1370,7 @@ mod tests {
                 repo_path: Some(project.display().to_string()),
                 profile: Some(Profile::Starter),
                 verify: Some(true),
+                waiver_draft: None,
             },
             &store,
         )
@@ -1714,6 +1826,7 @@ mod tests {
                 repo_path: Some(repo_path.clone()),
                 profile: None,
                 verify: None,
+                waiver_draft: None,
             },
             &store,
         )
@@ -1885,6 +1998,7 @@ mod tests {
                 repo_path: None,
                 profile: None,
                 verify: None,
+                waiver_draft: None,
             },
             &store,
         )
