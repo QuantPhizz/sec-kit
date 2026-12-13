@@ -15,7 +15,10 @@ pub mod redact;
 pub mod report;
 pub mod tls;
 
-pub use catalog::{apply_all as apply_blast_radius_all, blast_radius_for};
+pub use catalog::{
+    ALL_RULE_IDS, apply_all as apply_blast_radius_all, blast_radius_for, rule_ids_with_prefix,
+    rule_range,
+};
 pub use check::{AuditCheck, AuditRun, CheckContext, CheckOutcome, run_checks};
 pub use config::ScanConfig;
 pub use finding::{Domain, Finding, Severity};

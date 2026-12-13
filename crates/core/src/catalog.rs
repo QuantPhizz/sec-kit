@@ -13,6 +13,151 @@
 
 use crate::finding::Finding;
 
+/// Every rule ID this workspace can emit.
+///
+/// This is the canonical list: `sec-kit checks` derives its ranges from it, and
+/// the completeness test below fails if a rule is added to the catalog without
+/// impact copy. Keep it sorted by prefix then number.
+pub const ALL_RULE_IDS: &[&str] = &[
+    // OS hygiene, persistence, extensions, privacy, network
+    "OS-001",
+    "OS-002",
+    "OS-003",
+    "OS-004",
+    "OS-005",
+    "OS-006",
+    "OS-007",
+    "OS-008",
+    "OS-009",
+    "OS-010",
+    "OS-011",
+    "OS-012",
+    "PERSIST-001",
+    "PERSIST-002",
+    "PERSIST-003",
+    "PERSIST-004",
+    "EXT-001",
+    "EXT-002",
+    "PRIV-001",
+    "PRIV-002",
+    "PRIV-003",
+    "PRIV-004",
+    "NET-001",
+    "NET-002",
+    // Secrets
+    "SECRET-001",
+    "SECRET-002",
+    "SECRET-003",
+    "SECRET-004",
+    "SECRET-005",
+    // Post-quantum
+    "PQ-001",
+    "PQ-002",
+    "PQ-003",
+    "PQ-004",
+    "PQ-005",
+    "PQ-006",
+    "PQ-007",
+    "PQ-008",
+    "PQ-009",
+    "PQ-010",
+    // AI / MCP
+    "MCP-001",
+    "MCP-002",
+    "MCP-003",
+    "MCP-004",
+    "MCP-005",
+    "MCP-006",
+    "MCP-007",
+    "MCP-008",
+    "MCP-009",
+    "MCP-010",
+    "MCP-011",
+    "MCP-012",
+    "MCP-013",
+    // Code, supply chain, IaC, CI
+    "CODE-001",
+    "CODE-002",
+    "CODE-005",
+    "CODE-007",
+    "CODE-008",
+    "CODE-009",
+    "CODE-010",
+    "SUPPLY-001",
+    "SUPPLY-002",
+    "SUPPLY-003",
+    "INFRA-001",
+    "INFRA-002",
+    "INFRA-003",
+    "CI-001",
+    "CI-002",
+    "CI-003",
+    // Edge and DNS
+    "EDGE-001",
+    "EDGE-002",
+    "EDGE-003",
+    "EDGE-004",
+    "DNS-001",
+    "DNS-002",
+    "DNS-003",
+    "DNS-004",
+    // FinOps + policy
+    "FINOPS-001",
+    "FINOPS-002",
+    "FINOPS-003",
+    "FINOPS-004",
+    "POLICY-001",
+];
+/// Rule IDs sharing `prefix`, in list order.
+pub fn rule_ids_with_prefix(prefix: &str) -> Vec<&'static str> {
+    ALL_RULE_IDS
+        .iter()
+        .copied()
+        .filter(|id| id.starts_with(prefix))
+        .collect()
+}
+
+/// Collapse rule IDs sharing `prefix` into a compact, truthful range string.
+///
+/// Non-contiguous runs are kept separate, so a gap (there is no `CODE-006`) is
+/// visible rather than implied away: `CODE-001..005, 007..010, 12`.
+pub fn rule_range(prefix: &str) -> String {
+    let mut numbers: Vec<u32> = rule_ids_with_prefix(prefix)
+        .iter()
+        .filter_map(|id| id.rsplit('-').next()?.parse::<u32>().ok())
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.is_empty() {
+        return String::new();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = numbers[0];
+    let mut previous = numbers[0];
+    for number in numbers.iter().copied().skip(1) {
+        if number == previous + 1 {
+            previous = number;
+            continue;
+        }
+        parts.push(format!("{prefix}{start:03}..{previous:03}"));
+        start = number;
+        previous = number;
+    }
+    parts.push(format!("{prefix}{start:03}..{previous:03}"));
+    parts
+        .drain(..)
+        .map(|part| {
+            // A single-member run reads better as one ID than as `X..X`.
+            match part.split_once("..") {
+                Some((left, right)) if left == right => left.to_owned(),
+                _ => part,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Impact copy for a rule ID.
 ///
 /// Returns `None` for an unknown rule; [`apply`] then leaves the field empty and
@@ -56,6 +201,12 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
         "PERSIST-002" => {
             "Malicious code survives restarts, so simply rebooting will not remove it."
         }
+        "PERSIST-003" => {
+            "A browser extension can read and change what you type and see on every site you visit."
+        }
+        "PERSIST-004" => {
+            "Traffic meant for a real website is silently redirected to somewhere else."
+        }
 
         // ---- Secrets at rest --------------------------------------------
         "SECRET-001" => {
@@ -71,7 +222,6 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
         "SECRET-005" => {
             "A credential you deleted is still readable by anyone who clones the repository."
         }
-        "SECRET-006" => "Encryption keys are stored where backups and other users can copy them.",
 
         // ---- Post-quantum cryptography -----------------------------------
         "PQ-001" => {
@@ -143,8 +293,20 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
         "CODE-002" => {
             "Untrusted input reaches code that can execute it, which is the classic route to a full takeover."
         }
-        "CODE-003" => {
-            "A dependency can run arbitrary code during install, before you ever call it."
+        "CODE-005" => {
+            "Any website can read responses from your application on behalf of a signed-in visitor."
+        }
+        "CODE-007" => {
+            "A container with elevated privileges gives an intruder control of the host machine."
+        }
+        "CODE-008" => {
+            "Anything that can reach this container can start and stop every other container on the machine."
+        }
+        "CODE-009" => {
+            "The container can see and change the host's network or processes as if it were the host."
+        }
+        "CODE-010" => {
+            "A single extra kernel capability is often all it takes to escape a container."
         }
         "SUPPLY-001" => {
             "A compromised or typo-squatted package can run inside your build with your credentials."
@@ -157,6 +319,9 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
             "A container running as root gives an intruder the whole machine, not just the app."
         }
         "INFRA-002" => "Infrastructure is rewritten by hand, so drift and outages are inevitable.",
+        "INFRA-003" => {
+            "A cloud permission that reaches every resource means one leaked key exposes the whole account."
+        }
         "CI-001" => {
             "A mutable action tag can be retargeted upstream to run attacker code with your release secrets."
         }
@@ -173,10 +338,39 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
         "FINOPS-003" => {
             "Storage and egress quietly grow month over month until someone notices the invoice."
         }
+        "FINOPS-004" => {
+            "A loop without a timeout keeps a connection open indefinitely and bills you for the wait."
+        }
 
         // ---- Browser privacy -------------------------------------------------
         "PRIV-001" => "An app can watch or listen without asking again.",
-        "PRIV-002" => "Your location history is shared with services you did not intend.",
+        "PRIV-002" => {
+            "Whatever appears on your screen can be captured, including passwords and private messages."
+        }
+        "PRIV-003" => "An app can listen through your microphone without asking again.",
+        "PRIV-004" => "An app can control other apps and observe everything you type.",
+
+        // ---- Edge and DNS -----------------------------------------------------
+        "EDGE-001" => {
+            "A browser will still connect over plaintext once, and that first request is the one an attacker intercepts."
+        }
+        "EDGE-002" => "Nothing stops an injected script from running in your visitors' browsers.",
+        "EDGE-003" => {
+            "Browsers get no instruction about what they may load, so a single bad link can run code."
+        }
+        "EDGE-004" => "Traffic can be quietly sent to an attacker instead of the real site.",
+        "DNS-001" => {
+            "DNS answers can be forged, so a visitor can be sent to an impostor site without any warning."
+        }
+        "DNS-002" => {
+            "Anyone who can issue a certificate for your domain may be able to, and visitors cannot tell."
+        }
+        "DNS-003" => {
+            "Email claiming to be from your domain can be sent by anyone, and your customers cannot tell."
+        }
+        "DNS-004" => {
+            "Spammers can send email as your domain, damaging your reputation and deliverability."
+        }
 
         // ---- Policy ----------------------------------------------------------
         "POLICY-001" => {
@@ -209,83 +403,6 @@ pub fn apply_all(findings: Vec<Finding>) -> Vec<Finding> {
 mod tests {
     use super::*;
     use crate::finding::{Domain, Severity};
-
-    /// Every rule ID this workspace can emit.
-    ///
-    /// Kept as an explicit list (rather than scraped) so adding a rule without
-    /// impact copy fails here instead of shipping blank text to a client.
-    const ALL_RULE_IDS: &[&str] = &[
-        // OS hygiene + persistence + extensions + privacy
-        "OS-001",
-        "OS-002",
-        "OS-003",
-        "OS-004",
-        "OS-005",
-        "OS-006",
-        "OS-007",
-        "OS-008",
-        "OS-009",
-        "OS-010",
-        "OS-011",
-        "OS-012",
-        "PERSIST-001",
-        "PERSIST-002",
-        "EXT-001",
-        "EXT-002",
-        "PRIV-001",
-        "PRIV-002",
-        "NET-001",
-        "NET-002",
-        // Secrets
-        "SECRET-001",
-        "SECRET-002",
-        "SECRET-003",
-        "SECRET-004",
-        "SECRET-005",
-        "SECRET-006",
-        // Post-quantum
-        "PQ-001",
-        "PQ-002",
-        "PQ-003",
-        "PQ-004",
-        "PQ-005",
-        "PQ-006",
-        "PQ-007",
-        "PQ-008",
-        "PQ-009",
-        "PQ-010",
-        // AI / MCP
-        "MCP-001",
-        "MCP-002",
-        "MCP-003",
-        "MCP-004",
-        "MCP-005",
-        "MCP-006",
-        "MCP-007",
-        "MCP-008",
-        "MCP-009",
-        "MCP-010",
-        "MCP-011",
-        "MCP-012",
-        "MCP-013",
-        // Code, supply chain, IaC, CI
-        "CODE-001",
-        "CODE-002",
-        "CODE-003",
-        "SUPPLY-001",
-        "SUPPLY-002",
-        "SUPPLY-003",
-        "INFRA-001",
-        "INFRA-002",
-        "CI-001",
-        "CI-002",
-        "CI-003",
-        // FinOps + policy
-        "FINOPS-001",
-        "FINOPS-002",
-        "FINOPS-003",
-        "POLICY-001",
-    ];
 
     #[test]
     fn every_workspace_rule_id_has_non_empty_plain_english_copy() {

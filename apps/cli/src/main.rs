@@ -1289,68 +1289,129 @@ fn render_text(report: &ScanReport) -> String {
     out
 }
 
+/// One taxonomy row: rule-id prefix, domain label, and human highlights.
+///
+/// The ID *ranges* are never written here: they are derived from
+/// [`sec_kit_core::ALL_RULE_IDS`] so this listing cannot drift from the rules the
+/// binary actually emits.
+const TAXONOMY: &[(&str, &str, &str)] = &[
+    (
+        "OS-",
+        "os hygiene",
+        "disk encryption, firewall, integrity, updates, login, DoH",
+    ),
+    (
+        "PRIV-",
+        "privacy sensors",
+        "camera, screen recording, microphone, accessibility",
+    ),
+    (
+        "PERSIST-",
+        "persistence",
+        "unsigned/temp startup, remote-access tool, browser extension, hosts override",
+    ),
+    ("EXT-", "browser bridge", "risky native messaging host"),
+    ("POLICY-", "risk waivers", "expired .sec-kit.toml waiver"),
+    (
+        "NET-",
+        "local exposure",
+        "AI/dev port on 0.0.0.0, wildcard listener",
+    ),
+    (
+        "SECRET-",
+        "secrets at rest",
+        "plaintext key, argv secret, provider token, tracked .env, git history",
+    ),
+    (
+        "PQ-",
+        "crypto & PQ",
+        "SSH KEX, TLS hybrid, downgrade, ECH, cert expiry, weak crypto, TLS verification",
+    ),
+    (
+        "EDGE-",
+        "edge & TLS",
+        "HSTS, CSP, baseline headers, redirect",
+    ),
+    ("DNS-", "DNS security", "DNSSEC, CAA, DMARC, SPF"),
+    (
+        "MCP-",
+        "AI & MCP safety",
+        "MCP config/tools, Unicode smuggling, unauth SSE, local AI exposure, agentic payloads",
+    ),
+    (
+        "CODE-",
+        "static code",
+        "injection, authz, container escapes",
+    ),
+    (
+        "SUPPLY-",
+        "supply chain",
+        "risky npm install hooks, unpinned deps, lockfile advisories",
+    ),
+    (
+        "INFRA-",
+        "containers & IaC",
+        "Dockerfile, Compose/K8s, Terraform/IAM",
+    ),
+    (
+        "CI-",
+        "GitHub Actions",
+        "unpinned SHA, pwn-request/injection, write-all",
+    ),
+    (
+        "FINOPS-",
+        "cost leaks",
+        "idle, oversized, storage growth, unbounded wait",
+    ),
+];
+
+/// Render the check catalog.
+///
+/// Returned as a `String` (rather than printed directly) so the drift test can
+/// inspect exactly what a user sees.
+fn checks_report() -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    out.push_str("Read-only check catalog (Spec 01 §4 taxonomy)\n\n");
+    for (prefix, label, highlights) in TAXONOMY {
+        let range = sec_kit_core::rule_range(prefix);
+        let _ = writeln!(out, "{prefix:<10}{label:<20}{range}");
+        let _ = writeln!(out, "{:<30}{highlights}", "");
+    }
+    let _ = writeln!(
+        out,
+        "{:<30}{} checks across {} domains",
+        "",
+        sec_kit_core::ALL_RULE_IDS.len(),
+        TAXONOMY.len()
+    );
+
+    out.push('\n');
+    out.push_str(
+        "Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot> | snapshots\n",
+    );
+    out.push_str(
+        "Complete fix loop (Spec 09): sec-kit fix [--yes] [--proof-out proof.pdf] | apply --verify\n",
+    );
+    out.push_str(
+        "Policy (Spec 07/09): sec-kit waive --rule <ID> --reason <TEXT> --owner <NAME> --expires YYYY-MM-DD\n",
+    );
+    out.push_str("                     sec-kit policy presets | policy init --preset <soc2|nist-pqc|ai-agents|minimal>\n");
+    out.push_str(
+        "Fleet & SBOM (Spec 08):   sec-kit fleet --manifest .sec-kit-fleet.toml | sec-kit sbom --path .\n",
+    );
+    out.push_str(
+        "Keychain runtime (Spec 06): sec-kit run [--env-file .env] -- <command> [args...]\n",
+    );
+    out.push_str("Opt-in depth (Spec 09):   scan --history-depth [N] | --advisory-db <DIR> | --check-advisories\n");
+    out.push_str("Self-update (Spec 09):    sec-kit update [--check] [--prerelease] [--offline]\n");
+    out.push_str("Output formats:           --format text|json|sarif|markdown|html\n");
+    out
+}
+
 fn print_checks() {
-    println!("Read-only check catalog (Spec 01 §4 taxonomy)");
-    println!();
-    println!(
-        "OS-       os hygiene          OS-001 disk encryption, OS-002 firewall, OS-003/004 integrity,"
-    );
-    println!(
-        "                             OS-005 updates, OS-006 login, OS-007 remote access, OS-008 DoH"
-    );
-    println!("PRIV-     privacy sensors     PRIV-001 camera, PRIV-002 screen recording,");
-    println!(
-        "                             PRIV-003 microphone, PRIV-004 accessibility / input monitoring"
-    );
-    println!(
-        "PERSIST-  persistence         PERSIST-001 unsigned/temp startup, PERSIST-002 remote-access tool,"
-    );
-    println!(
-        "                             PERSIST-003 Chromium/Firefox extension, PERSIST-004 hosts override"
-    );
-    println!(
-        "EXT-      browser bridge      EXT-002 risky native messaging host (temp/missing binary or wildcard origin)"
-    );
-    println!("POLICY-   risk waivers        POLICY-001 expired .sec-kit.toml waiver");
-    println!(
-        "NET-      local exposure      NET-001 local AI/dev port on 0.0.0.0, NET-002 wildcard listener" // sec-kit:ignore
-    );
-    println!(
-        "SECRET-   secrets at rest     SECRET-001 plaintext key, SECRET-002 argv secret, SECRET-003 provider token, SECRET-004 tracked .env"
-    );
-    println!(
-        "PQ-       crypto & PQ         PQ-001 SSH KEX/ACLs, PQ-002 TLS hybrid, PQ-003 downgrade,"
-    );
-    println!(
-        "                             PQ-004 ECH, PQ-005/006 certificate expiry, PQ-007..010 weak crypto"
-    );
-    println!(
-        "EDGE-     edge & TLS          EDGE-001 HSTS, EDGE-002 CSP, EDGE-003 baseline headers, EDGE-004 redirect"
-    );
-    println!(
-        "DNS-      DNS security        DNS-001 DNSSEC, DNS-002 CAA, DNS-003 DMARC, DNS-004 SPF"
-    );
-    println!("MCP-      AI & MCP safety     MCP-001..011 (incl. Unicode smuggling & unauth SSE)");
-    println!("CODE-     static code         CODE-001..010");
-    println!(
-        "SUPPLY-   supply chain        SUPPLY-001 risky npm install hooks, SUPPLY-002 plaintext/unpinned deps"
-    );
-    println!(
-        "INFRA-    containers & IaC    INFRA-001 Dockerfile, INFRA-002 Compose/K8s, INFRA-003 Terraform/IAM"
-    );
-    println!(
-        "CI-       GitHub Actions      CI-001 unpinned SHA, CI-002 pwn-request/injection, CI-003 write-all"
-    );
-    println!("FINOPS-   cost leaks          FINOPS-001..004 (agency profile)");
-    println!();
-    println!("Remediation (Spec 04 §3): sec-kit diff | apply --yes | undo <snapshot> | snapshots");
-    println!(
-        "Policy waivers (Spec 07): sec-kit waive --rule <ID> --reason <TEXT> --owner <NAME> --expires YYYY-MM-DD"
-    );
-    println!(
-        "Fleet & SBOM (Spec 08):   sec-kit fleet --manifest .sec-kit-fleet.toml | sec-kit sbom --path ."
-    );
-    println!("Keychain runtime (Spec 06): sec-kit run [--env-file .env] -- <command> [args...]");
+    print!("{}", checks_report());
 }
 
 fn snapshots_cmd(args: SnapshotsArgs) -> Result<bool> {
@@ -1662,4 +1723,96 @@ fn sbom_cmd(args: SbomArgs) -> Result<bool> {
     let rendered = serde_json::to_string_pretty(&bom)?;
     emit(&rendered, args.out.as_deref(), false)?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod checks_tests {
+    use super::*;
+
+    /// Expand a `PREFIX-NNN..PREFIX-MMM` or `PREFIX-NNN` token into rule ids.
+    fn expand(token: &str) -> Vec<String> {
+        let token = token.trim_end_matches(',');
+        match token.split_once("..") {
+            Some((left, right)) => {
+                let prefix = left.rsplit_once('-').map(|(p, _)| p).unwrap_or("");
+                let start: u32 = left
+                    .rsplit_once('-')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(0);
+                // The right half may omit the prefix (`PERSIST-001..004`).
+                let end: u32 = right
+                    .rsplit_once('-')
+                    .map_or_else(|| right.parse().ok(), |(_, n)| n.parse().ok())
+                    .unwrap_or(0);
+                (start..=end).map(|n| format!("{prefix}-{n:03}")).collect()
+            }
+            None => vec![token.to_owned()],
+        }
+    }
+
+    /// Every rule id the CLI reports must actually appear in `sec-kit checks`,
+    /// either literally or inside a reported range. This test is the reason the
+    /// listing cannot drift again: adding a rule to `ALL_RULE_IDS` without
+    /// surfacing it here fails the build.
+    #[test]
+    fn checks_output_covers_every_rule_id() {
+        let report = checks_report();
+        let mut covered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for token in report.split_whitespace() {
+            if token.contains('-') && token.chars().any(|c| c.is_ascii_digit()) {
+                covered.extend(expand(token));
+            }
+        }
+        for rule_id in sec_kit_core::ALL_RULE_IDS {
+            assert!(
+                covered.contains(*rule_id),
+                "{rule_id} is implemented but missing from `sec-kit checks`"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_output_reports_no_rule_the_binary_cannot_emit() {
+        let report = checks_report();
+        let mut claimed: Vec<String> = Vec::new();
+        for token in report.split_whitespace() {
+            let token = token.trim_end_matches(',');
+            if token.contains('-')
+                && token
+                    .rsplit_once('-')
+                    .is_some_and(|(_, n)| n.chars().all(|c| c.is_ascii_digit()) && n.len() == 3)
+            {
+                claimed.extend(expand(token));
+            }
+        }
+        for rule_id in claimed {
+            assert!(
+                sec_kit_core::ALL_RULE_IDS.contains(&rule_id.as_str()),
+                "`sec-kit checks` claims {rule_id}, which no code path emits"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_output_documents_the_new_commands_and_flags() {
+        let report = checks_report();
+        for needle in [
+            "sec-kit fix",
+            "--verify",
+            "--proof-out",
+            "policy init",
+            "policy presets",
+            "--history-depth",
+            "--advisory-db",
+            "--check-advisories",
+            "sec-kit update",
+            "html",
+            "sarif",
+        ] {
+            assert!(
+                report.contains(needle),
+                "`sec-kit checks` should mention {needle}"
+            );
+        }
+    }
 }
