@@ -767,7 +767,7 @@ async fn update_cli(args: UpdateArgs) -> Result<bool> {
 
             // 3. Platform signature, after the digest check.
             let signature = update::verify_platform_signature(&extracted)?;
-            println!("Signature: {signature}");
+            update::report_signature_assurance(&signature);
 
             // 4. Atomic swap next to the running executable.
             let current_exe =

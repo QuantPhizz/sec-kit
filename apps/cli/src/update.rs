@@ -1,10 +1,30 @@
-//! Cryptographically verified self-update (Spec 09 §2 Add #6).
+//! Verified self-update (Spec 09 §2 Add #6).
 //!
 //! Deliberately dependency-light: HTTP reuses the workspace `reqwest` build
 //! (rustls + webpki-roots), archive extraction shells out to the system `tar`
 //! with an explicit single-member list, and every downloaded byte is verified
 //! against the release's `SHA256SUMS.txt` before *any* platform signature check
 //! or filesystem swap happens.
+//!
+//! ## What is actually enforced
+//!
+//! Integrity: the archive digest is checked against `SHA256SUMS.txt` fetched over
+//! TLS. That is the only check that holds on every platform.
+//!
+//! Authorship is **not** established by the platform signature check alone:
+//!
+//! * macOS — the linker ad-hoc signs every binary, and `codesign --verify
+//!   --strict` accepts that. Without `SEC_KIT_APPLE_TEAM_ID` compiled in, the
+//!   check proves "carries a signature", not "was built by sec-kit".
+//! * Windows — `Get-AuthenticodeSignature` must report `Valid`, which at least
+//!   requires a CA-issued certificate, but no signer thumbprint is pinned.
+//! * Linux — no platform code signature exists; `cosign` presence is reported,
+//!   not verified.
+//!
+//! [`verify_platform_signature`] therefore returns an [`Assurance`] level rather
+//! than a boolean, and the caller reports the level honestly. Claiming
+//! cryptographic attribution that the code does not perform would be worse than
+//! claiming nothing.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -335,74 +355,188 @@ fn run_helper(program: &str, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("failed to run `{program}`"))
 }
 
+/// How strongly an update artifact is bound to this project's signing identity.
+///
+/// The updater never claims more than it can prove. `Transport` and
+/// `UnattributedSignature` both leave the artifact *unauthenticated*: neither
+/// rules out a forged release served by someone who controls the download path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Assurance {
+    /// Digest matched over TLS only. No signature identity was established.
+    Transport,
+    /// The OS accepted a signature, but it is not attributable to this project.
+    /// On macOS this is the normal outcome for a linker-signed binary, which
+    /// `codesign --verify --strict` accepts while `TeamIdentifier` stays unset.
+    UnattributedSignature,
+    /// The signature is attributable to a pinned signing identity.
+    Attributed,
+}
+
+impl Assurance {
+    /// True when the artifact is bound to a known signing identity.
+    pub fn is_attributed(self) -> bool {
+        matches!(self, Assurance::Attributed)
+    }
+}
+
+/// Outcome of the platform signature check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureReport {
+    pub assurance: Assurance,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SignatureReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// Extract the signing team and ad-hoc flag from `codesign -dvv` output.
+///
+/// macOS ad-hoc signs every binary the linker produces, so a successful
+/// `codesign --verify --strict` on its own proves only "some binary". A team id
+/// that is absent or `not set` means the artifact carries no attributable
+/// identity.
+fn parse_codesign_details(text: &str) -> (Option<String>, bool) {
+    let mut team = None;
+    let mut adhoc = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            let value = value.trim();
+            if !value.is_empty() && value != "not set" {
+                team = Some(value.to_owned());
+            }
+        }
+        if line.strip_prefix("Signature=").map(str::trim) == Some("adhoc") {
+            adhoc = true;
+        }
+        if line.contains("flags=") && line.contains("adhoc") {
+            adhoc = true;
+        }
+    }
+    (team, adhoc)
+}
+
 /// Platform-specific signature verification, applied *after* the digest check.
 ///
-/// Returns a human-readable description of what was verified.
-pub fn verify_platform_signature(candidate: &Path) -> Result<String> {
+/// Returns what was actually established, never more.
+pub fn verify_platform_signature(candidate: &Path) -> Result<SignatureReport> {
     match std::env::consts::OS {
-        "macos" => {
-            let output = run_helper(
-                "codesign",
-                &[
-                    "--verify",
-                    "--strict",
-                    "--verbose=2",
-                    &candidate.display().to_string(),
-                ],
-            )?;
-            if !output.status.success() {
-                bail!(
-                    "codesign verification failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
+        "macos" => verify_macos_signature(candidate),
+        "windows" => verify_windows_signature(candidate),
+        _ => Ok(verify_linux_signature()),
+    }
+}
 
-            // Team ID pinning: only enforced when the build embeds one.
-            if let Some(expected) = option_env!("SEC_KIT_APPLE_TEAM_ID").filter(|id| !id.is_empty())
-            {
-                let details = run_helper("codesign", &["-dvv", &candidate.display().to_string()])?;
-                let text = String::from_utf8_lossy(&details.stderr).into_owned();
-                let team = text
-                    .lines()
-                    .find_map(|line| line.strip_prefix("TeamIdentifier="))
-                    .unwrap_or("")
-                    .trim();
-                if team != expected {
-                    bail!("signed by team `{team}`, expected `{expected}`. Aborting the update.");
-                }
-                return Ok(format!("codesign verified, TeamIdentifier={expected}"));
-            }
-            Ok("codesign verified".to_owned())
-        }
-        "windows" => {
-            let script = format!(
-                "$s = Get-AuthenticodeSignature -LiteralPath '{}'; if ($s.Status -ne 'Valid') {{ Write-Error $s.Status; exit 1 }}",
-                candidate.display()
-            );
-            let output = run_helper(
-                "powershell",
-                &["-NoProfile", "-NonInteractive", "-Command", &script],
-            )?;
-            if !output.status.success() {
+fn verify_macos_signature(candidate: &Path) -> Result<SignatureReport> {
+    let path = candidate.display().to_string();
+    let output = run_helper("codesign", &["--verify", "--strict", "--verbose=2", &path])?;
+    if !output.status.success() {
+        bail!(
+            "the downloaded binary failed signature verification: {}\n\
+             Nothing was changed. If you are updating from a locally built or \
+             unsigned pre-release, download the release archive manually instead.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let details = run_helper("codesign", &["-dvv", &path])?;
+    let text = String::from_utf8_lossy(&details.stderr).into_owned();
+    let (team, adhoc) = parse_codesign_details(&text);
+
+    let pinned = option_env!("SEC_KIT_APPLE_TEAM_ID").filter(|id| !id.is_empty());
+
+    match (team, pinned) {
+        (Some(team), Some(expected)) => {
+            if team != expected {
                 bail!(
-                    "Authenticode signature is not valid: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    "the downloaded binary is signed by team `{team}`, but this build \
+                     expects `{expected}`. The update was rejected and nothing was changed."
                 );
             }
-            Ok("Authenticode signature valid".to_owned())
+            Ok(SignatureReport {
+                assurance: Assurance::Attributed,
+                detail: format!("codesign verified, team `{team}` pinned"),
+            })
         }
-        _ => {
-            // Linux: cosign attestations are optional in the release pipeline, so
-            // an absent cosign is a warning, never a silent success claim.
-            if run_helper("cosign", &["version"]).is_err() {
-                eprintln!(
-                    "warning: `cosign` is not on PATH. Only the SHA-256 checksum and HTTPS \
-                     transport were verified for this update."
-                );
-                return Ok("sha256 + TLS only (cosign unavailable)".to_owned());
-            }
-            Ok("sha256 + TLS, cosign available".to_owned())
+        (Some(team), None) => Ok(SignatureReport {
+            assurance: Assurance::UnattributedSignature,
+            detail: format!(
+                "codesign verified, signed by team `{team}` (this build pins no team, \
+                 so authorship is not established)"
+            ),
+        }),
+        (None, _) => {
+            let note = if adhoc {
+                "ad-hoc linker signature"
+            } else {
+                "signature with no team identifier"
+            };
+            Ok(SignatureReport {
+                assurance: Assurance::UnattributedSignature,
+                detail: format!(
+                    "codesign verified ({note}); integrity rests on the SHA-256 digest \
+                     over TLS only, because any locally linked binary passes this check"
+                ),
+            })
         }
+    }
+}
+
+fn verify_windows_signature(candidate: &Path) -> Result<SignatureReport> {
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{}'; if ($s.Status -ne 'Valid') {{ Write-Error $s.Status; exit 1 }}",
+        candidate.display()
+    );
+    let output = run_helper(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "the downloaded binary has no valid Authenticode signature: {}\n\
+             Nothing was changed. Unsigned Windows builds cannot be installed through \
+             `sec-kit update`; download the release archive manually instead.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(SignatureReport {
+        assurance: Assurance::UnattributedSignature,
+        detail: "Authenticode signature valid (no signer thumbprint is pinned, so the \
+                 signer identity is not asserted)"
+            .to_owned(),
+    })
+}
+
+/// Linux has no platform code-signing check the updater can rely on.
+fn verify_linux_signature() -> SignatureReport {
+    let cosign = run_helper("cosign", &["version"]).is_ok();
+    SignatureReport {
+        assurance: Assurance::Transport,
+        detail: if cosign {
+            "sha256 over TLS only (`cosign` is present but the Sigstore bundle is not \
+             yet verified by this build)"
+                .to_owned()
+        } else {
+            "sha256 over TLS only (no `cosign` on PATH)".to_owned()
+        },
+    }
+}
+
+/// Print what the signature check did and did not establish.
+///
+/// An unattributed result is not treated as a failure: rejecting it would make the
+/// updater unusable for unsigned pre-releases. It is reported loudly instead, so
+/// the residual risk is visible rather than implied away.
+pub fn report_signature_assurance(report: &SignatureReport) {
+    println!("Signature: {}", report.detail);
+    if !report.assurance.is_attributed() {
+        eprintln!(
+            "warning: this update is not attributable to the sec-kit signing identity. \
+             Provenance was not established; only the digest fetched over TLS was checked."
+        );
     }
 }
 
@@ -510,6 +644,65 @@ pub fn binary_member_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verbatim output of `codesign -dvv` on a freshly linked, unsigned binary.
+    /// This is the case the updater sees for every release built without a
+    /// Developer ID, and `codesign --verify --strict` accepts it.
+    const ADHOC_DETAILS: &str = "\
+Executable=/tmp/sec-kit
+Identifier=sec_kit-3358f04d0f753ced
+Format=Mach-O thin (arm64)
+CodeDirectory v=20400 size=50552 flags=0x20002(adhoc,linker-signed) hashes=1576+0 location=embedded
+Signature=adhoc
+Info.plist=not bound
+TeamIdentifier=not set";
+
+    /// Shape of output from a Developer ID signed app.
+    const DEVELOPER_ID_DETAILS: &str = "\
+Executable=/Applications/Sec-Kit.app/Contents/MacOS/sec-kit
+Identifier=com.quantphizz.sec-kit
+CodeDirectory v=20500 size=90112 flags=0x10000(runtime) hashes=2808+5 location=embedded
+Authority=Developer ID Application: Acme Ltd (TEAMID123)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=TEAMID123";
+
+    #[test]
+    fn parse_codesign_details_detects_adhoc_and_missing_team() {
+        let (team, adhoc) = parse_codesign_details(ADHOC_DETAILS);
+        assert_eq!(team, None, "`not set` must not be read as a team id");
+        assert!(adhoc, "the linker-signed flag must be detected");
+    }
+
+    #[test]
+    fn parse_codesign_details_reads_a_developer_id_team() {
+        let (team, adhoc) = parse_codesign_details(DEVELOPER_ID_DETAILS);
+        assert_eq!(team.as_deref(), Some("TEAMID123"));
+        assert!(!adhoc, "a Developer ID signature is not ad-hoc");
+    }
+
+    #[test]
+    fn parse_codesign_details_tolerates_empty_output() {
+        let (team, adhoc) = parse_codesign_details("");
+        assert_eq!(team, None);
+        assert!(!adhoc);
+    }
+
+    #[test]
+    fn only_a_pinned_team_counts_as_attributed() {
+        assert!(Assurance::Attributed.is_attributed());
+        assert!(!Assurance::UnattributedSignature.is_attributed());
+        assert!(!Assurance::Transport.is_attributed());
+    }
+
+    #[test]
+    fn signature_report_displays_its_detail() {
+        let report = SignatureReport {
+            assurance: Assurance::Transport,
+            detail: "sha256 over TLS only".to_owned(),
+        };
+        assert_eq!(report.to_string(), "sha256 over TLS only");
+    }
 
     #[test]
     fn equal_and_older_versions_are_never_newer() {
