@@ -95,25 +95,52 @@ pub fn is_prerelease(version: &str) -> bool {
 }
 
 /// CLI archive asset name for a platform, matching `release.yml`.
-pub fn asset_name_for(os: &str, arch: &str) -> Option<String> {
-    let target = match (os, arch) {
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
-        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+/// Stem and extension of the published CLI archive for a host.
+///
+/// These follow the *release workflow's* naming
+/// (`.github/workflows/release.yml`), not Rust target triples. The workflow
+/// appends `-unsigned` to builds without signing credentials, so the published
+/// name is not knowable in advance: callers must match by stem, never by exact
+/// name.
+pub fn asset_stem_for(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    let pair = match (os, arch) {
+        ("macos", "aarch64") => ("sec-kit-darwin-arm64-cli", "tar.gz"),
+        ("macos", "x86_64") => ("sec-kit-darwin-x64-cli", "tar.gz"),
+        ("windows", "x86_64") => ("sec-kit-windows-x64", "zip"),
+        ("linux", "x86_64") => ("sec-kit-linux-x64-cli", "tar.gz"),
+        ("linux", "aarch64") => ("sec-kit-linux-arm64-cli", "tar.gz"),
         _ => return None,
     };
-    let extension = if os == "windows" { "zip" } else { "tar.gz" };
-    Some(format!("sec-kit-{target}.{extension}"))
+    Some(pair)
 }
 
-fn host_asset_name() -> Result<String> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    asset_name_for(os, arch).with_context(|| {
-        format!("no published CLI build for {os}/{arch}; update manually from {RELEASES_PAGE}")
-    })
+/// True when `name` is the CLI archive with the given stem and extension.
+///
+/// Accepts an optional `-<suffix>` between the stem and the extension, which is
+/// how unsigned builds are published (`...-cli-unsigned.tar.gz`). The suffix is
+/// constrained to `[A-Za-z0-9_-]` so sibling artefacts cannot match.
+pub fn asset_matches(name: &str, stem: &str, ext: &str) -> bool {
+    if name.contains(".sigstore") {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(stem) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(ext) else {
+        return false;
+    };
+    // `rest` is either the bare separator (".") or a suffixed form that must
+    // close with it ("-unsigned."). Everything between is constrained so that
+    // sibling artefacts cannot match.
+    if rest == "." {
+        return true;
+    }
+    rest.starts_with('-')
+        && rest.ends_with('.')
+        && rest.len() > 2
+        && rest[1..rest.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Pick the best candidate release from a GitHub releases JSON array.
@@ -122,13 +149,10 @@ pub fn select_candidate(
     current: &str,
     allow_prerelease: bool,
 ) -> UpdateCheck {
-    let asset = match host_asset_name() {
-        Ok(name) => name,
-        Err(_) => {
-            return UpdateCheck::NoRelease {
-                current: current.to_owned(),
-            };
-        }
+    let Some((stem, ext)) = asset_stem_for(std::env::consts::OS, std::env::consts::ARCH) else {
+        return UpdateCheck::NoRelease {
+            current: current.to_owned(),
+        };
     };
 
     let mut best: Option<(u64, u64, u64, ReleaseCandidate)> = None;
@@ -153,7 +177,7 @@ pub fn select_candidate(
         }
 
         let assets = release["assets"].as_array().cloned().unwrap_or_default();
-        let Some(asset_url) = find_asset_url(&assets, &asset) else {
+        let Some((asset_name, asset_url)) = find_asset(&assets, stem, ext) else {
             continue;
         };
         let Some(sums_url) = find_suffix_url(&assets, "SHA256SUMS.txt") else {
@@ -169,7 +193,7 @@ pub fn select_candidate(
                 .unwrap_or(RELEASES_PAGE)
                 .to_owned(),
             prerelease,
-            asset_name: asset.clone(),
+            asset_name,
             asset_url,
             sums_url,
             sigstore_url,
@@ -210,12 +234,18 @@ pub fn select_candidate(
     }
 }
 
-fn find_asset_url(assets: &[serde_json::Value], wanted: &str) -> Option<String> {
+/// Find the CLI archive for `stem`/`ext`, returning its real name and URL.
+///
+/// The real name is returned because the checksum file is keyed by the published
+/// name, suffix included.
+fn find_asset(assets: &[serde_json::Value], stem: &str, ext: &str) -> Option<(String, String)> {
     assets.iter().find_map(|asset| {
-        (asset["name"].as_str() == Some(wanted))
-            .then(|| asset["browser_download_url"].as_str())
-            .flatten()
-            .map(std::borrow::ToOwned::to_owned)
+        let name = asset["name"].as_str()?;
+        if !asset_matches(name, stem, ext) {
+            return None;
+        }
+        let url = asset["browser_download_url"].as_str()?;
+        Some((name.to_owned(), url.to_owned()))
     })
 }
 
@@ -725,29 +755,109 @@ TeamIdentifier=TEAMID123";
         assert!(!is_prerelease("0.6.0"));
     }
 
+    /// Regression: this test previously asserted Rust target-triple names
+    /// (`sec-kit-aarch64-apple-darwin.tar.gz`) that the release workflow has
+    /// never produced. It passed while `sec-kit update` could not find any asset
+    /// on any platform, because the assertion described the intent rather than
+    /// the artefacts. The expected values below are taken from the published
+    /// asset list of a real release.
     #[test]
-    fn asset_names_match_the_release_matrix() {
+    fn asset_stems_match_published_release_artefacts() {
         assert_eq!(
-            asset_name_for("macos", "aarch64").as_deref(),
-            Some("sec-kit-aarch64-apple-darwin.tar.gz")
+            asset_stem_for("macos", "aarch64"),
+            Some(("sec-kit-darwin-arm64-cli", "tar.gz"))
         );
         assert_eq!(
-            asset_name_for("macos", "x86_64").as_deref(),
-            Some("sec-kit-x86_64-apple-darwin.tar.gz")
+            asset_stem_for("macos", "x86_64"),
+            Some(("sec-kit-darwin-x64-cli", "tar.gz"))
         );
         assert_eq!(
-            asset_name_for("windows", "x86_64").as_deref(),
-            Some("sec-kit-x86_64-pc-windows-msvc.zip")
+            asset_stem_for("windows", "x86_64"),
+            Some(("sec-kit-windows-x64", "zip"))
         );
         assert_eq!(
-            asset_name_for("linux", "x86_64").as_deref(),
-            Some("sec-kit-x86_64-unknown-linux-gnu.tar.gz")
+            asset_stem_for("linux", "x86_64"),
+            Some(("sec-kit-linux-x64-cli", "tar.gz"))
         );
         assert_eq!(
-            asset_name_for("linux", "aarch64").as_deref(),
-            Some("sec-kit-aarch64-unknown-linux-gnu.tar.gz")
+            asset_stem_for("linux", "aarch64"),
+            Some(("sec-kit-linux-arm64-cli", "tar.gz"))
         );
-        assert!(asset_name_for("freebsd", "x86_64").is_none());
+        assert!(asset_stem_for("freebsd", "x86_64").is_none());
+    }
+
+    #[test]
+    fn asset_matching_accepts_the_unsigned_suffix() {
+        let (stem, ext) = ("sec-kit-darwin-arm64-cli", "tar.gz");
+        assert!(asset_matches("sec-kit-darwin-arm64-cli.tar.gz", stem, ext));
+        assert!(asset_matches(
+            "sec-kit-darwin-arm64-cli-unsigned.tar.gz",
+            stem,
+            ext
+        ));
+        let (stem, ext) = ("sec-kit-windows-x64", "zip");
+        assert!(asset_matches("sec-kit-windows-x64.zip", stem, ext));
+        assert!(asset_matches("sec-kit-windows-x64-unsigned.zip", stem, ext));
+    }
+
+    #[test]
+    fn asset_matching_rejects_siblings_and_other_platforms() {
+        let (stem, ext) = ("sec-kit-windows-x64", "zip");
+        // Sibling artefacts for the same platform must not be mistaken for the CLI.
+        assert!(!asset_matches("sec-kit-windows-x64.mcpb", stem, ext));
+        assert!(!asset_matches(
+            "sec-kit-windows-x64-unsigned.mcpb",
+            stem,
+            ext
+        ));
+        assert!(!asset_matches("SHA256SUMS.txt", stem, ext));
+        // The sigstore bundle describes the checksum file, never the archive.
+        assert!(!asset_matches(
+            "sec-kit-windows-x64-unsigned.zip.sigstore.json",
+            stem,
+            ext
+        ));
+        // A different platform must not match.
+        let (stem, ext) = ("sec-kit-linux-x64-cli", "tar.gz");
+        assert!(!asset_matches("sec-kit-linux-arm64-cli.tar.gz", stem, ext));
+        assert!(!asset_matches("sec-kit-darwin-x64-cli.tar.gz", stem, ext));
+    }
+
+    /// The arm64 and x64 stems differ only by label; neither may match the other.
+    #[test]
+    fn macos_arch_stems_are_not_interchangeable() {
+        let (arm, ext) = ("sec-kit-darwin-arm64-cli", "tar.gz");
+        let (x64, _) = ("sec-kit-darwin-x64-cli", "tar.gz");
+        assert!(!asset_matches("sec-kit-darwin-x64-cli.tar.gz", arm, ext));
+        assert!(!asset_matches("sec-kit-darwin-arm64-cli.tar.gz", x64, ext));
+    }
+
+    /// End-to-end against the asset names of a real published release.
+    #[test]
+    fn selection_finds_a_candidate_in_a_real_release_payload() {
+        let releases = serde_json::json!([{
+            "tag_name": "v0.9.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://example/090",
+            "assets": [
+                { "name": "sec-kit-windows-x64-unsigned.zip", "browser_download_url": "https://example/win.zip" },
+                { "name": "sec-kit-darwin-arm64-cli-unsigned.tar.gz", "browser_download_url": "https://example/mac.tgz" },
+                { "name": "sec-kit-linux-x64-cli.tar.gz", "browser_download_url": "https://example/linux.tgz" },
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://example/sums" }
+            ]
+        }]);
+        // Behaviour depends on the host running the tests; assert it succeeds.
+        match select_candidate(&releases, "0.8.0", false) {
+            UpdateCheck::Available(candidate) => {
+                assert!(
+                    !candidate.asset_name.is_empty(),
+                    "a matched asset must carry its real published name"
+                );
+                assert!(!candidate.asset_name.contains(".sigstore"));
+            }
+            other => panic!("expected a candidate on a supported host, got: {other:?}"),
+        }
     }
 
     #[test]
@@ -803,7 +913,9 @@ TeamIdentifier=TEAMID123";
 
     /// A release fixture that publishes the host asset plus a checksum file.
     fn release_fixture(tag: &str, prerelease: bool) -> serde_json::Value {
-        let host = host_asset_name().expect("tests run on a supported host");
+        let (stem, ext) = asset_stem_for(std::env::consts::OS, std::env::consts::ARCH)
+            .expect("tests run on a supported host");
+        let host = format!("{stem}.{ext}");
         serde_json::json!({
             "tag_name": tag,
             "draft": false,
