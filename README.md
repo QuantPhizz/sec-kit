@@ -61,7 +61,8 @@ Package-manager manifests for **Homebrew** (`Formula` + `Cask`) and **WinGet 1.6
 ## CLI Quickstart
 
 ```bash
-# List all read-only check families (OS, PRIV, PERSIST, NET, SECRET, PQ, EDGE, DNS, MCP, CODE, FINOPS)
+# List all read-only check families — 81 checks across 16 domains
+# (OS, PRIV, PERSIST, EXT, POLICY, NET, SECRET, PQ, MCP, EDGE, DNS, CODE, SUPPLY, INFRA, CI, FINOPS)
 sec-kit checks
 
 # Offline host checkup (Family Shield)
@@ -76,6 +77,27 @@ sec-kit apply --profile starter --path . --yes
 sec-kit snapshots
 sec-kit undo <SNAPSHOT_ID>
 
+# One-shot fix loop with a Before -> After proof certificate
+sec-kit fix --profile pro --path . --yes --proof-out proof.pdf
+sec-kit apply --profile pro --path . --yes --verify --proof-out proof.pdf
+
+# Deep secret history, a local OSV advisory mirror, or live OSV queries
+sec-kit scan --profile pro --path . --history-depth 500
+sec-kit scan --profile pro --path . --advisory-db ./osv-cache
+sec-kit scan --profile pro --path . --check-advisories
+
+# Multi-repo / multi-domain engagement from a declarative manifest
+sec-kit fleet --manifest .sec-kit-fleet.toml --format markdown --out fleet.md
+
+# Offline CycloneDX 1.5 SBOM from local lockfiles (no network, no registry calls)
+sec-kit sbom --path . --out sbom.cdx.json
+
+# Audited, expiring risk waivers and policy presets (expiry re-activates + emits POLICY-001)
+sec-kit policy presets
+sec-kit policy init --preset soc2 --path .
+sec-kit waive --rule NET-002 --reason "Tunnel terminates at the edge proxy" \
+  --owner platform-team --expires 2027-01-31
+
 # Launch any app with OS Keychain secrets injected strictly into child process memory
 sec-kit run --env-file .env -- npm run dev
 
@@ -88,9 +110,37 @@ sec-kit ci-gate --profile agency --out .github/workflows/sec-kit.yml
 sec-kit guard status
 sec-kit guard enable
 
+# Check for, or install, a cryptographically verified release
+sec-kit update --check
+sec-kit update
+
 # Start the strictly read-only 5-tool MCP server over stdio
 sec-kit mcp serve
 ```
+
+### Full Command Surface
+
+| Command | What it does | Writes to disk? |
+| :--- | :--- | :--- |
+| `scan` | Host, repository, AI-stack, and domain audit. `--profile family\|starter\|pro\|agency`, repeatable `--path` / `--domain`. `--format text\|json\|sarif\|markdown\|html`. | Only with `--out`. |
+| `fleet` | Multi-repo / multi-domain engagement from `.sec-kit-fleet.toml`, with per-asset scorecards. `--format text\|json\|sarif\|markdown\|pdf`. | Only with `--out`. |
+| `sbom` | Offline CycloneDX 1.5 JSON from `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `uv.lock`. | Only with `--out`. |
+| `diff` | Redacted unified diffs of every safe remediation. | Never. |
+| `apply` | Apply approved remediations behind an atomic rollback snapshot. `--verify` re-scans and reports drift; `--verify --proof-out <pdf>` also writes a Before→After certificate. | Yes, after `--yes`. |
+| `fix` | Preview → confirm → apply every safe fix in one step (`--proof-out` also writes the certificate). | Yes, after confirmation or `--yes`. |
+| `undo` | Verify snapshot hashes and roll a workspace back (`--force` overwrites locally modified targets). | Restores targets. |
+| `snapshots` | List rollback snapshots in the local vault (`--json` for machines). | Never. |
+| `run` | Launch a child process with `sec-kit://keychain/...` secrets injected into child memory only. | Never. |
+| `guard` | `status` / `enable` / `disable` the opt-in weekly local offline scan. | Scheduler entry only. |
+| `ci-gate` | Emit a drop-in GitHub Actions SARIF PR gate workflow. | Only with `--out`. |
+| `waive` | Add an audited, expiring waiver to `.sec-kit.toml` (`--rule`, `--reason`, `--owner`, `--expires`, optional `--location` glob). | Yes, `.sec-kit.toml`. |
+| `policy` | `presets` lists built-ins; `init --preset soc2\|nist-pqc\|ai-agents\|minimal` scaffolds a policy (`--stdout` to preview, `--force` to overwrite, `--waiver-days` sets placeholder expiry). | Yes, with `policy init`. |
+| `report` | Re-render a saved scan as `json`, `sarif`, `markdown`, `html`, `pdf`, or `proof-pdf` (needs `--baseline`); `--brand-config` applies white-label branding. | Only with `--out`. |
+| `checks` | Print the read-only check catalog this build can run. | Never. |
+| `update` | `--check` reports the available version; plain `update` installs a cryptographically verified release (`--prerelease`, `--offline`). | Replaces the binary. |
+| `mcp` | `serve` starts the read-only, diff-only MCP server over stdio. | Never. |
+
+**Exit codes:** `scan` and `fleet` take `--fail-on <severity>` (default `high`) and exit non-zero when a finding at or above that level exists — ready for CI.
 
 ---
 

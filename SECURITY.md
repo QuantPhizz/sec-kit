@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `0.5.x` | Yes |
-| `< 0.5.0` | No (upgrade to latest `0.5.x`) |
+| `0.8.x` | Yes |
+| `< 0.8.0` | No (upgrade to latest `0.8.x`) |
 
 ---
 
@@ -36,6 +36,8 @@ Sec-Kit enforces its security boundaries both at compile/runtime and in automate
 4. **Atomic, Reversible Remediation:** Every write uses owner-only permissions (`0600` on Unix; current-user NTFS DACL on Windows), SHA-256 pre/post verification, and automatic in-flight rollback if any step in a multi-action transaction fails.
 5. **Zeroized Keychain Runtime (`sec-kit run`):** Migrated secrets are held in `zeroize::Zeroizing<String>` and injected only into child process memory—never written back to disk or logged.
 6. **Strictly Read-Only MCP Server:** `sec-kit mcp serve` exposes exactly five read-only/diff-only tools and never mutates files or OS settings.
+7. **Audited, Expiring Waivers:** `sec-kit waive` is the only command that adds a suppression, and it writes to `.sec-kit.toml` with owner-only permissions via an atomic replace. Each entry carries a mandatory rule id and justification plus an owner handle and an expiry date. Waivers are never silent: they surface as suppressions in JSON and SARIF and as an appendix in PDF reports, and an expired waiver re-activates the underlying finding and emits `POLICY-001`. There is no "ignore forever" path and no global mute switch.
+8. **Offline by Construction:** `sec-kit sbom`, `sec-kit checks`, `sec-kit snapshots`, and `sec-kit ci-gate` perform no network I/O. `sbom` parses committed lockfiles only (no registry calls, no execution). The only commands that reach the network are the ones whose purpose is a live measurement — domain probes in `scan`/`fleet`, `--check-advisories`, and `update` — and each is either skippable (`--offline`) or explicitly opt-in.
 
 ---
 

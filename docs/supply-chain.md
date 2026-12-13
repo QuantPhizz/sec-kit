@@ -104,6 +104,44 @@ three Tauri D-Bus ignores.
 3. **No unbounded layout.** Single words longer than the column are hard-split, because scan targets
    and file paths are attacker-influenced and can be arbitrarily long.
 
+## Consumers of the supply chain: `sbom` and lockfile advisories
+
+Two CLI commands expose the dependency graph to users. Both are offline-first, and neither uploads
+anything.
+
+### `sec-kit sbom` — offline CycloneDX 1.5
+
+`sec-kit sbom --path <dir> [--out <file>]` inventories the lockfiles already committed in a
+repository — `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, and `uv.lock` — and emits
+CycloneDX 1.5 JSON (stdout when `--out` is omitted).
+
+- **No network access of any kind.** There are no registry calls, no package metadata lookups, and
+  no license scraping. The output describes only what the lockfiles say.
+- **No execution.** Lockfiles are parsed, never resolved; a malicious lockfile cannot cause code to
+  run.
+- **Deterministic.** Components are emitted in a stable sorted order, so two runs over the same tree
+  produce identical bytes.
+
+### Lockfile advisories: `--advisory-db` vs `--check-advisories`
+
+`SUPPLY-003` reports known vulnerabilities in libraries a repository ships. It has two mutually
+independent sources:
+
+| Flag | Source | Network |
+| --- | --- | --- |
+| `--advisory-db <dir>` | A local directory of OSV JSON files supplied by the operator | None |
+| `--check-advisories` | Batch query against the public OSV API | Required |
+
+- `--check-advisories` is **refused** under `--offline` and under the `family` profile. It is a
+  deliberate opt-in, not a default.
+- What leaves the machine is the resolved name/version pairs from the lockfile — never paths, host
+  names, findings, or report contents. The privacy contract is enforced structurally in
+  `crates/repo-audit/src/advisories.rs`, not by convention.
+- `--advisory-db` is the air-gapped path: mirror OSV into a directory, point at it, and the audit
+  stays entirely local.
+- Either way the output is `SUPPLY-003` findings, which pass through the same scrub boundary as
+  every other rule and appear in JSON, SARIF, and PDF unchanged.
+
 ## Verification
 
 Run locally before pushing:
