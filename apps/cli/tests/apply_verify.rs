@@ -255,3 +255,101 @@ fn update_check_reports_without_writing_anything() {
 
     let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
 }
+
+// ---------------------------------------------------------------- Add #5
+
+#[test]
+fn scan_with_advisory_db_maps_a_vulnerable_lockfile_to_supply_003() {
+    let (workspace, home) = sandbox("advisory-db");
+    std::fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"sec-kit-core\"\nversion = \"0.5.0\"\n\n[[package]]\nname = \"time\"\nversion = \"0.1.40\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let db = workspace.join("osv");
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        db.join("RUSTSEC-2020-0071.json"),
+        r#"{"id":"RUSTSEC-2020-0071","summary":"Potential segfault in the time crate",
+            "database_specific":{"severity":"MEDIUM"},
+            "affected":[{"package":{"name":"time"},
+              "ranges":[{"type":"SEMVER","events":[{"introduced":"0.0.0"},{"fixed":"0.2.23"}]}]}]}"#,
+    )
+    .unwrap();
+
+    let output = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .arg("--advisory-db")
+        .arg(&db)
+        .args(["--format", "json"])
+        .output()
+        .expect("run sec-kit scan");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("SUPPLY-003"),
+        "expected a SUPPLY-003 finding\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("RUSTSEC-2020-0071"),
+        "the advisory id must appear"
+    );
+    assert!(stdout.contains("0.2.23"), "the fixed version must appear");
+    // Privacy: the workspace-local crate must never be queried or reported.
+    assert!(
+        !stdout.contains("sec-kit-core@0.5.0"),
+        "a source-less workspace member must not be sent to an advisory source"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn check_advisories_is_refused_with_offline_and_for_family() {
+    let (workspace, home) = sandbox("advisory-guard");
+
+    let offline = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--check-advisories", "--offline"])
+        .output()
+        .expect("run sec-kit scan");
+    assert!(
+        !offline.status.success(),
+        "--offline must refuse the online path"
+    );
+    assert!(
+        String::from_utf8_lossy(&offline.stderr)
+            .contains("--check-advisories cannot be combined with --offline")
+    );
+
+    let family = sec_kit(&home)
+        .args(["scan", "--profile", "family", "--path"])
+        .arg(&workspace)
+        .arg("--check-advisories")
+        .output()
+        .expect("run sec-kit scan");
+    assert!(!family.status.success(), "family must never query OSV");
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
+
+#[test]
+fn history_depth_requires_the_pro_profile() {
+    let (workspace, home) = sandbox("history-profile");
+
+    let output = sec_kit(&home)
+        .args(["scan", "--profile", "starter", "--path"])
+        .arg(&workspace)
+        .arg("--history-depth")
+        .output()
+        .expect("run sec-kit scan");
+
+    assert!(!output.status.success(), "starter must not scan history");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires the pro profile"));
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}

@@ -19,7 +19,9 @@ use sec_kit_remediate::pipeline::{
 use sec_kit_remediate::{
     PlannedAction, Remediator, apply_all, default_remediators, plan_all, snapshot,
 };
-use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo, sbom};
+use sec_kit_repo_audit::{
+    RepoAuditOptions, advisories, ai_stack, audit_repo, history as git_history, sbom,
+};
 #[cfg(feature = "pdf")]
 use sec_kit_report::pdf;
 use sec_kit_report::{crosswalk, drift as drift_report, grade_for, history, markdown, sarif};
@@ -98,6 +100,15 @@ struct ScanArgs {
     /// Explicit `.sec-kit.toml` policy file (auto-discovered in `--path` roots by default).
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Scan git history for deleted secrets. Requires the pro profile or higher.
+    #[arg(long, value_name = "COMMITS", default_missing_value = "200", num_args = 0..=1)]
+    history_depth: Option<usize>,
+    /// Match lockfile dependencies against a local directory of OSV JSON files.
+    #[arg(long, value_name = "DIR")]
+    advisory_db: Option<PathBuf>,
+    /// Batch-query OSV for lockfile advisories. Refused with --offline or family.
+    #[arg(long)]
+    check_advisories: bool,
     /// Output format.
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
@@ -396,6 +407,23 @@ async fn scan(args: ScanArgs) -> Result<bool> {
         offline_only: args.offline,
     };
 
+    // Opt-in network/compute features are validated up front so an unusable
+    // combination fails before any work is done.
+    if args.history_depth.is_some() && !profile.includes(Profile::Pro) {
+        bail!("--history-depth requires the pro profile or higher");
+    }
+    if args.check_advisories {
+        if config.offline_only {
+            bail!("--check-advisories cannot be combined with --offline");
+        }
+        if matches!(profile, Profile::Family) {
+            bail!("--check-advisories is refused for the family profile");
+        }
+    }
+    if args.advisory_db.is_some() && args.check_advisories {
+        bail!("--advisory-db and --check-advisories are mutually exclusive");
+    }
+
     let mut report = ScanReport::new(profile, String::new());
     let mut targets: Vec<String> = Vec::new();
     let host_only = config.target_paths.is_empty() && config.target_domains.is_empty();
@@ -423,6 +451,57 @@ async fn scan(args: ScanArgs) -> Result<bool> {
             std::slice::from_ref(&root),
             profile,
         ));
+
+        // SECRET-005: bounded deleted-secret history scan (pro+).
+        if let Some(depth) = args.history_depth
+            && let Some(scan) = git_history::scan_history(&root, depth)
+        {
+            report.checks_run += 1;
+            if scan.truncated {
+                report.push_error(format!(
+                    "git history for {} was truncated at the 16 MiB diff cap",
+                    root.display()
+                ));
+            }
+            // Suppress history hits whose path still has a live secret
+            // finding: rotate the on-disk key first.
+            let active: std::collections::BTreeSet<String> = report
+                .findings
+                .iter()
+                .filter(|finding| {
+                    matches!(
+                        finding.rule_id.as_str(),
+                        "SECRET-001" | "SECRET-002" | "SECRET-003" | "SECRET-004"
+                    )
+                })
+                .filter_map(|finding| finding.location.as_deref())
+                .map(|loc| loc.split(':').next().unwrap_or(loc).to_owned())
+                .collect();
+            report
+                .findings
+                .extend(git_history::findings_from_scan(&scan, &active));
+        }
+
+        // SUPPLY-003: only ever on an explicit flag, because querying reveals
+        // every dependency name and version.
+        if args.advisory_db.is_some() || args.check_advisories {
+            report.checks_run += 1;
+            let packages = advisories::collect_packages(&root);
+            if !packages.is_empty() {
+                let outcome = if let Some(db) = args.advisory_db.as_deref() {
+                    advisories::match_offline(db, &packages).map_err(anyhow::Error::msg)
+                } else {
+                    query_osv(&packages).await
+                };
+                match outcome {
+                    Ok(matches) => report
+                        .findings
+                        .extend(advisories::findings_from_matches(&matches)),
+                    Err(error) => report.push_error(format!("advisories: {error}")),
+                }
+            }
+        }
+
         targets.push(format!("repo:{}", root.display()));
     }
 
@@ -544,6 +623,38 @@ fn diff(args: PlanArgs) -> Result<bool> {
         println!("# dry run: no files were modified. Apply with `sec-kit apply --yes`.");
     }
     Ok(false)
+}
+
+/// Post one batched `querybatch` to OSV. Only ever called behind an explicit
+/// `--check-advisories` flag.
+async fn query_osv(
+    packages: &[advisories::AdvisoryPackage],
+) -> Result<Vec<advisories::AdvisoryMatch>> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("sec-kit/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let mut matches = Vec::new();
+
+    for chunk in packages.chunks(advisories::MAX_BATCH) {
+        let body = advisories::batch_request(chunk);
+        let payload = serde_json::to_string(&body)?;
+        let response = client
+            .post(advisories::OSV_BATCH_URL)
+            .header("Content-Type", "application/json")
+            .body(payload)
+            .send()
+            .await
+            .context("cannot reach the OSV advisory API")?;
+        if !response.status().is_success() {
+            bail!("OSV returned HTTP {}", response.status());
+        }
+        let text = response.text().await?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).context("OSV returned an unexpected response body")?;
+        matches.extend(advisories::parse_osv_response(chunk, &value));
+    }
+    Ok(matches)
 }
 
 /// `sec-kit update` — check for, or install, a verified release.
