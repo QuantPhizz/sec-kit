@@ -40,7 +40,8 @@ fn run_headless_guard_scan(args: &[String]) -> i32 {
         sec_kit_core::ScanReport::new(sec_kit_core::Profile::Family, format!("host:{platform}"));
     report.checks_run = audit.checks_run;
     report.checks_skipped = audit.checks_skipped;
-    report.findings = sec_kit_report::crosswalk::apply_all(audit.findings);
+    report.findings =
+        sec_kit_core::catalog::apply_all(sec_kit_report::crosswalk::apply_all(audit.findings));
     report.errors = audit.errors;
     report.sort();
     let sanitized = report.sanitized();

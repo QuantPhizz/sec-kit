@@ -560,7 +560,10 @@ async fn scan(args: ScanArgs) -> Result<bool> {
 
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+    // Compliance tags and plain-English impact copy travel together, so a
+    // finding can never reach a report with one but not the other.
+    let findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+    report.findings = sec_kit_core::catalog::apply_all(findings);
 
     // Apply explicit `--policy` or auto-discovered `<repo>/.sec-kit.toml` waivers.
     if let Some(policy_path) = &args.policy {
@@ -1497,7 +1500,8 @@ async fn fleet_cmd(args: FleetArgs) -> Result<bool> {
         let adapter = current_host_adapter();
         let mut sub = ScanReport::new(manifest.profile, format!("host:{}", adapter.platform()));
         merge(&mut sub, adapter.audit(manifest.profile));
-        sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        let findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        sub.findings = sec_kit_core::catalog::apply_all(findings);
         if let Some(policy) = &shared_policy {
             policy.apply_today(&mut sub);
         }
@@ -1523,7 +1527,8 @@ async fn fleet_cmd(args: FleetArgs) -> Result<bool> {
             sub.checks_run += 1;
             sub.push(finding);
         }
-        sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        let findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+        sub.findings = sec_kit_core::catalog::apply_all(findings);
         if let Some(policy) = &shared_policy {
             policy.apply_today(&mut sub);
         } else if let Ok(Some(local_policy)) = PolicyConfig::discover(&repo.path) {
@@ -1550,7 +1555,8 @@ async fn fleet_cmd(args: FleetArgs) -> Result<bool> {
                 &mut sub,
                 audit_domain(&domain.host, manifest.profile, &probe_opts).await,
             );
-            sub.findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+            let findings = crosswalk::apply_all(std::mem::take(&mut sub.findings));
+            sub.findings = sec_kit_core::catalog::apply_all(findings);
             if let Some(policy) = &shared_policy {
                 policy.apply_today(&mut sub);
             }

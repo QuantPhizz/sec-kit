@@ -374,7 +374,7 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
         let run = current_host_adapter().audit(profile);
         report.checks_run += run.checks_run;
         report.checks_skipped += run.checks_skipped;
-        report.findings = crosswalk::apply_all(run.findings);
+        report.findings = sec_kit_core::catalog::apply_all(crosswalk::apply_all(run.findings));
         report.errors = run.errors;
         report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         report.sort();
@@ -446,7 +446,8 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
 
     report.target = targets.join(",");
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    report.findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+    let findings = crosswalk::apply_all(std::mem::take(&mut report.findings));
+    report.findings = sec_kit_core::catalog::apply_all(findings);
     for root in &repo_roots {
         match PolicyConfig::discover(root) {
             Ok(Some(policy)) => {

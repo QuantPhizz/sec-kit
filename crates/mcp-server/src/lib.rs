@@ -128,7 +128,7 @@ fn report(
     started: std::time::Instant,
 ) -> ScanReport {
     let mut report = ScanReport::new(profile, target);
-    report.findings = crosswalk::apply_all(run.findings);
+    report.findings = sec_kit_core::catalog::apply_all(crosswalk::apply_all(run.findings));
     report.checks_run = run.checks_run;
     report.checks_skipped = run.checks_skipped;
     report.errors = run.errors;

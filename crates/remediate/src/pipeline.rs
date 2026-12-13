@@ -125,8 +125,10 @@ pub fn remediation_scan(
     }
 
     if options.apply_crosswalk {
-        report.findings =
-            sec_kit_report::crosswalk::apply_all(std::mem::take(&mut report.findings));
+        let findings = sec_kit_report::crosswalk::apply_all(std::mem::take(&mut report.findings));
+        // Impact copy is applied alongside the crosswalk so every surface that
+        // can show a finding already has it.
+        report.findings = sec_kit_core::catalog::apply_all(findings);
     }
 
     // Waived findings must never reach a planner: they are deliberate risk

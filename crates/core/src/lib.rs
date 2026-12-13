@@ -3,6 +3,7 @@
 //! Every value that leaves the engine must pass through the redaction boundary
 //! exposed here: [`Finding::sanitized`] and [`ScanReport::sanitized`].
 
+pub mod catalog;
 pub mod check;
 pub mod config;
 pub mod finding;
@@ -14,6 +15,7 @@ pub mod redact;
 pub mod report;
 pub mod tls;
 
+pub use catalog::{apply_all as apply_blast_radius_all, blast_radius_for};
 pub use check::{AuditCheck, AuditRun, CheckContext, CheckOutcome, run_checks};
 pub use config::ScanConfig;
 pub use finding::{Domain, Finding, Severity};

@@ -181,6 +181,11 @@ pub struct Finding {
     /// Actionable fix guidance.
     #[serde(default)]
     pub remediation: String,
+    /// Plain-English "what happens if ignored" copy, populated centrally by
+    /// [`crate::catalog`] so impact wording never duplicates across builders.
+    /// `#[serde(default)]` keeps historical saved reports readable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blast_radius: String,
     /// True when `crates/remediate` can generate a safe patch.
     #[serde(default)]
     pub auto_fixable: bool,
@@ -212,6 +217,7 @@ impl Finding {
             technical_detail: String::new(),
             location: None,
             remediation: String::new(),
+            blast_radius: String::new(),
             auto_fixable: false,
             compliance_tags: Vec::new(),
             redacted: false,
@@ -243,6 +249,15 @@ impl Finding {
 
     pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
         self.remediation = remediation.into();
+        self
+    }
+
+    /// Set the plain-English impact copy directly.
+    ///
+    /// Most call sites should not use this: `catalog::apply_all` fills it from
+    /// the rule catalog so wording stays consistent across 70+ rules.
+    pub fn with_blast_radius(mut self, blast_radius: impl Into<String>) -> Self {
+        self.blast_radius = blast_radius.into();
         self
     }
 
@@ -286,6 +301,10 @@ impl Finding {
         let technical_detail = scrub(&self.technical_detail);
         redactions += count_of(&technical_detail);
         clean.technical_detail = technical_detail.text;
+
+        let blast_radius = scrub(&self.blast_radius);
+        redactions += count_of(&blast_radius);
+        clean.blast_radius = blast_radius.text;
 
         if let Some(location) = &self.location {
             let scrubbed = scrub(location);

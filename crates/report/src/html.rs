@@ -122,6 +122,7 @@ th {{ text-align: left; font-size: 11px; text-transform: uppercase; letter-spaci
 td {{ padding: 10px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }}
 tr:last-child td {{ border-bottom: 0; }}
 .sev {{ font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }}
+.impact {{ margin: 4px 0 0; font-size: 12px; color: #475569; font-style: italic; }}
 .sev-critical {{ color: #b91c1c; }} .sev-high {{ color: #c2410c; }}
 .sev-medium {{ color: #a16207; }} .sev-low {{ color: #15803d; }}
 .empty {{ color: #64748b; font-style: italic; padding: 18px 4px; }}
@@ -265,7 +266,14 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
       tr.appendChild(el("td", null, f.title || ""));
       tr.appendChild(el("td", null, f.location || ""));
       var fix = el("td");
-      fix.appendChild(document.createTextNode(f.remediation || f.plain_summary || ""));
+      if (f.plain_summary) fix.appendChild(document.createTextNode(f.plain_summary));
+      if (f.blast_radius) {{
+        var impact = el("p", "impact", "If ignored: " + f.blast_radius);
+        fix.appendChild(impact);
+      }}
+      if (f.remediation) {{
+        fix.appendChild(el("p", "impact", "Fix:"));
+      }}
       if (f.remediation) {{
         var pre = el("pre", null, f.remediation);
         pre.style.display = "none";

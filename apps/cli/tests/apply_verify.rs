@@ -573,3 +573,52 @@ fn github_step_summary_is_written_when_the_env_var_is_set() {
 
     let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
 }
+
+// ---------------------------------------------------------------- Add #10
+
+#[test]
+fn scan_json_carries_plain_english_impact_copy_for_every_finding() {
+    let (workspace, home) = sandbox("blast-radius");
+    std::fs::write(workspace.join("weak.js"), "const h = 'sha1';\n").unwrap();
+    std::fs::write(workspace.join(".env"), "PUBLIC_URL=https://example.com\n").unwrap();
+
+    let output = sec_kit(&home)
+        .args(["scan", "--profile", "pro", "--path"])
+        .arg(&workspace)
+        .args(["--format", "json"])
+        .output()
+        .expect("run scan");
+
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        json.contains("blast_radius"),
+        "findings must carry impact copy:\n{json}"
+    );
+    // The copy is a plain sentence, not a rule id or a mechanism.
+    assert!(json.contains("swap one file for another"), "{json}");
+
+    // Every finding with a known rule must have non-empty copy; parse to check.
+    let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    let findings = value["findings"].as_array().expect("findings array");
+    assert!(!findings.is_empty());
+    for finding in findings {
+        let rule = finding["rule_id"].as_str().unwrap_or("");
+        // Unknown/custom rules may legitimately have no copy.
+        if rule.contains('-') && rule.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            let copy = finding["blast_radius"].as_str().unwrap_or("");
+            assert!(
+                !copy.trim().is_empty(),
+                "rule {rule} is missing impact copy: {finding}"
+            );
+        }
+        assert!(
+            !finding["blast_radius"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/Users/"),
+            "impact copy must never contain a home path"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(workspace.parent().unwrap());
+}
