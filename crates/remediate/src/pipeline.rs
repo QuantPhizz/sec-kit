@@ -76,16 +76,17 @@ pub fn remediation_scan(
     surface: ScanSurface,
     options: &RemediationScanOptions,
 ) -> ScanReport {
-    let target = workspace.map_or_else(
-        || format!("host:device [{}]", surface.as_str()),
-        |path| format!("repo:{} [{}]", path.display(), surface.as_str()),
-    );
-    let mut report = ScanReport::new(profile, target);
+    let _ = surface;
+    let mut targets: Vec<String> = Vec::new();
+    let mut report = ScanReport::new(profile, String::new());
 
     if options.include_host {
+        let adapter = sec_kit_os_adapters::current();
+        let platform = adapter.platform();
         let mut host = AuditRun::new();
-        host.merge(sec_kit_os_adapters::current().audit(profile));
+        host.merge(adapter.audit(profile));
         absorb(&mut report, host);
+        targets.push(format!("host:{platform}"));
 
         // MCP-012: passive socket-table read always runs; the active loopback
         // probe is gated on `probe_local_ai` so family/offline never touches a
@@ -106,12 +107,17 @@ pub fn remediation_scan(
         // AI-stack configs (MCP servers, runner hooks, permission guards) live
         // outside `audit_repo`'s file walk, so fold them in explicitly.
         // `scan_ai_configs` also enumerates the standard user-level paths.
-        run.findings
-            .extend(sec_kit_repo_audit::ai_stack::scan_ai_configs(
-                std::slice::from_ref(&workspace.to_path_buf()),
-                profile,
-            ));
+        if profile.includes(Profile::Starter) {
+            run.checks_run += 1;
+            run.findings
+                .extend(sec_kit_repo_audit::ai_stack::scan_ai_configs(
+                    std::slice::from_ref(&workspace.to_path_buf()),
+                    profile,
+                ));
+            targets.push(format!("ai-stack:{}", workspace.display()));
+        }
         absorb(&mut report, run);
+        targets.push(format!("repo:{}", workspace.display()));
 
         if options.apply_policy {
             match PolicyConfig::discover(workspace) {
@@ -122,7 +128,15 @@ pub fn remediation_scan(
                 Err(error) => report.push_error(format!("policy: {error}")),
             }
         }
+    } else if profile.includes(Profile::Starter) {
+        report.checks_run += 1;
+        report
+            .findings
+            .extend(sec_kit_repo_audit::ai_stack::scan_ai_configs(&[], profile));
+        targets.push("ai-stack:global".to_owned());
     }
+
+    report.target = targets.join(",");
 
     if options.apply_crosswalk {
         let findings = sec_kit_report::crosswalk::apply_all(std::mem::take(&mut report.findings));
@@ -164,9 +178,8 @@ pub fn remediation_findings(
     (report, actionable)
 }
 
-/// `MCP-012` host surface: wildcard binds from the socket table (no I/O) plus,
-/// only when explicitly allowed, a bounded loopback probe per AI port.
-fn local_ai_surface(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding> {
+/// Collect `MCP-012` socket-table candidates without touching any sockets.
+fn collect_local_ai_candidates() -> (Vec<(u16, String)>, Vec<u16>) {
     let listeners = sec_kit_os_adapters::current().list_listening_ports();
     let mut wildcard: Vec<(u16, String)> = Vec::new();
     let mut candidates: Vec<u16> = Vec::new();
@@ -183,7 +196,37 @@ fn local_ai_surface(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding>
     }
     candidates.sort_unstable();
     candidates.dedup();
+    (wildcard, candidates)
+}
 
+/// Async `MCP-012` host surface safe to await from Tokio contexts (`cli::scan`, `ipc::run_scan`).
+///
+/// Passive socket-table read always runs for `Starter+`; bounded loopback probing runs only when
+/// `probe` is true (never on `Family` or `--offline`).
+pub async fn local_ai_surface_async(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding> {
+    if matches!(profile, Profile::Family) {
+        return Vec::new();
+    }
+    let (wildcard, candidates) = collect_local_ai_candidates();
+    let mut loopback_results: Vec<(u16, sec_kit_net_probes::ProbeOutcome)> = Vec::new();
+    if probe && !candidates.is_empty() {
+        for port in candidates {
+            let path = sec_kit_net_probes::runtime_for_port(port)
+                .map(|r| r.inventory_path)
+                .unwrap_or("/");
+            let outcome = sec_kit_net_probes::probe_loopback(port, path).await;
+            loopback_results.push((port, outcome));
+        }
+    }
+    sec_kit_net_probes::local_ai_findings(&wildcard, &loopback_results)
+}
+
+/// Synchronous `MCP-012` host surface for blocking remediation contexts.
+pub fn local_ai_surface(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding> {
+    if matches!(profile, Profile::Family) {
+        return Vec::new();
+    }
+    let (wildcard, candidates) = collect_local_ai_candidates();
     let mut loopback_results: Vec<(u16, sec_kit_net_probes::ProbeOutcome)> = Vec::new();
     if probe && !candidates.is_empty() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -201,8 +244,6 @@ fn local_ai_surface(profile: Profile, probe: bool) -> Vec<sec_kit_core::Finding>
             });
         }
     }
-
-    let _ = profile;
     sec_kit_net_probes::local_ai_findings(&wildcard, &loopback_results)
 }
 

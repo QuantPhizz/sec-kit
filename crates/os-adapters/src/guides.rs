@@ -73,7 +73,7 @@ pub fn current_platform() -> &'static str {
 pub fn guide_for(rule_id: &str, platform: &str, profile: Profile) -> Option<OsGuide> {
     let kind = kind_for(rule_id)?;
     let allow_commands = !matches!(profile, Profile::Family);
-    let mut steps = steps_for(kind, platform);
+    let mut steps = steps_for_rule(rule_id, kind, platform);
     if !allow_commands {
         for step in &mut steps {
             step.command = None;
@@ -91,6 +91,217 @@ fn step(title: &str, detail: &str, command: Option<&str>) -> GuideStep {
         title: title.to_owned(),
         detail: detail.to_owned(),
         command: command.map(str::to_owned),
+    }
+}
+
+/// Rule-specific three-step guides so rules like `OS-008` (Encrypted DNS) or `PERSIST-002`
+/// (Remote Access) never show mismatched FileVault/Login-Items boilerplate.
+fn steps_for_rule(rule_id: &str, kind: GuideKind, platform: &str) -> Vec<GuideStep> {
+    match (rule_id, platform) {
+        // ---- OS-002: Firewall ---------------------------------------------
+        ("OS-002", "macos") => vec![
+            step(
+                "Open Firewall settings",
+                "System Settings → Network → Firewall.",
+                Some("open \"x-apple.systempreferences:com.apple.preference.security?Firewall\""),
+            ),
+            step(
+                "Turn on Firewall and Stealth Mode",
+                "Switch Firewall ON, then open Options to enable Stealth Mode (and Block All Incoming Connections if you do not host local services).",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to verify the updated firewall state.",
+                None,
+            ),
+        ],
+        ("OS-002", "windows") => vec![
+            step(
+                "Open Windows Firewall",
+                "Start → Settings → Privacy & security → Windows Security → Firewall & network protection.",
+                Some("start windowsdefender://network"),
+            ),
+            step(
+                "Enable every firewall profile",
+                "Turn Windows Defender Firewall ON for Domain, Private, and Public networks.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to verify the updated firewall state.",
+                None,
+            ),
+        ],
+
+        // ---- OS-005 / OS-009: Automatic updates & OS baseline -------------
+        ("OS-005" | "OS-009", "macos") => vec![
+            step(
+                "Open Software Update",
+                "System Settings → General → Software Update.",
+                Some(
+                    "open \"x-apple.systempreferences:com.apple.Software-Update-Settings.extension\"",
+                ),
+            ),
+            step(
+                "Enable automatic security responses",
+                "Click the info button next to Automatic Updates and turn on security responses, system files, and automatic downloads.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Install any pending updates, then click \"Re-check this machine\".",
+                None,
+            ),
+        ],
+        ("OS-005" | "OS-009", "windows") => vec![
+            step(
+                "Open Windows Update",
+                "Start → Settings → Windows Update.",
+                Some("start ms-settings:windowsupdate"),
+            ),
+            step(
+                "Resume automatic updates",
+                "Check for updates and ensure automatic updates are not paused or disabled by policy.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Reboot if required, then click \"Re-check this machine\".",
+                None,
+            ),
+        ],
+
+        // ---- OS-007: Remote Login / Screen Sharing / RDP / SSH ------------
+        ("OS-007", "macos") => vec![
+            step(
+                "Open Sharing settings",
+                "System Settings → General → Sharing.",
+                Some("open \"x-apple.systempreferences:com.apple.Sharing-Settings.extension\""),
+            ),
+            step(
+                "Disable unused remote access",
+                "Turn off Remote Login (SSH) and Screen Sharing unless you actively need them.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to verify those daemons are unloaded.",
+                None,
+            ),
+        ],
+        ("OS-007", "windows") => vec![
+            step(
+                "Open Remote Desktop settings",
+                "Start → Settings → System → Remote Desktop.",
+                Some("start ms-settings:remotedesktop"),
+            ),
+            step(
+                "Disable Remote Desktop",
+                "Turn Remote Desktop OFF unless required (or restrict it behind a VPN and NLA).",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to verify Remote Desktop is disabled.",
+                None,
+            ),
+        ],
+
+        // ---- OS-008: Encrypted DNS (DoH) ----------------------------------
+        ("OS-008", "macos") => vec![
+            step(
+                "Configure encrypted DNS",
+                "Install a DNS-over-HTTPS profile (Cloudflare 1.1.1.1, Quad9, or NextDNS) or enable Secure DNS in your browser settings.",
+                Some("open \"x-apple.systempreferences:com.apple.Network-Settings.extension\""),
+            ),
+            step(
+                "Verify active profile",
+                "Check System Settings → Privacy & Security → Profiles (or Network → DNS) to confirm encrypted DNS is active.",
+                Some("scutil --dns | head -n 25"),
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to re-read active network DNS settings.",
+                None,
+            ),
+        ],
+        ("OS-008", "windows") => vec![
+            step(
+                "Open Network DNS settings",
+                "Start → Settings → Network & internet → Wi-Fi / Ethernet → DNS server assignment.",
+                Some("start ms-settings:network-status"),
+            ),
+            step(
+                "Enable DNS over HTTPS",
+                "Set DNS servers to 1.1.1.1 or 9.9.9.9 and switch DNS over HTTPS to On (automatic template).",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to confirm DoH is enabled.",
+                None,
+            ),
+        ],
+        ("OS-008", _) => vec![
+            step(
+                "Configure systemd-resolved DoT/DoH",
+                "Enable DNSOverTLS=yes in /etc/systemd/resolved.conf with a DoT-capable resolver.",
+                Some("resolvectl status | head -n 25"),
+            ),
+            step(
+                "Restart resolver",
+                "Reload systemd-resolved and verify DNS queries use encrypted transport.",
+                Some("sudo systemctl restart systemd-resolved"),
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to confirm encrypted DNS.",
+                None,
+            ),
+        ],
+
+        // ---- PERSIST-002: Remote Access Software --------------------------
+        ("PERSIST-002", "macos") => vec![
+            step(
+                "Identify the remote-access app",
+                "Check the listed LaunchAgent/LaunchDaemon path to see which remote-access vendor is installed.",
+                Some("ls -la ~/Library/LaunchAgents /Library/LaunchAgents"),
+            ),
+            step(
+                "Uninstall or disable unattended access",
+                "Run that vendor's uninstaller (macOS Sharing settings cannot remove third-party tools), or require MFA and disable unattended access.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to confirm the background agent is gone.",
+                None,
+            ),
+        ],
+        ("PERSIST-002", "windows") => vec![
+            step(
+                "Open Installed Apps",
+                "Start → Settings → Apps → Installed apps.",
+                Some("start ms-settings:appsfeatures"),
+            ),
+            step(
+                "Uninstall or lock down the tool",
+                "Uninstall any remote-access tool you do not use, or require MFA and disable unattended background access.",
+                None,
+            ),
+            step(
+                "Confirm",
+                "Click \"Re-check this machine\" to confirm the service is removed.",
+                None,
+            ),
+        ],
+
+        // ---- PERSIST-003: Browser Extensions ------------------------------
+        ("PERSIST-003", _) => steps_for(GuideKind::BrowserExtension, platform),
+
+        // Fallback to platform family guide.
+        _ => steps_for(kind, platform),
     }
 }
 

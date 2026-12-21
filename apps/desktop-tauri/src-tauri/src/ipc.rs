@@ -123,6 +123,9 @@ pub struct VerificationSummary {
     pub remaining_count: usize,
     /// Always sanitized before it crosses IPC.
     pub post_report: ScanReport,
+    /// Sanitized pre-fix report so "Export Proof PDF" diffs the exact before/after pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_report: Option<ScanReport>,
 }
 
 /// `apply_remediation` result: the rollback manifest plus optional verification.
@@ -265,6 +268,8 @@ pub struct DriftSummary {
     pub new_count: usize,
     pub resolved_count: usize,
     pub unchanged_count: usize,
+    #[serde(default)]
+    pub unscanned_count: usize,
     pub has_baseline_for_proof: bool,
     #[serde(default)]
     pub new_findings: Vec<Finding>,
@@ -374,7 +379,13 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
         let run = current_host_adapter().audit(profile);
         report.checks_run += run.checks_run;
         report.checks_skipped += run.checks_skipped;
-        report.findings = sec_kit_core::catalog::apply_all(crosswalk::apply_all(run.findings));
+        let mut findings = run.findings;
+        if profile.includes(Profile::Starter) {
+            // Passive socket-table read only (`probe = false`) to stay fast and offline.
+            findings
+                .extend(sec_kit_remediate::pipeline::local_ai_surface_async(profile, false).await);
+        }
+        report.findings = sec_kit_core::catalog::apply_all(crosswalk::apply_all(findings));
         report.errors = run.errors;
         report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         report.sort();
@@ -388,6 +399,12 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     let adapter = current_host_adapter();
     let platform = adapter.platform();
     merge(&mut report, adapter.audit(profile));
+    if profile.includes(Profile::Starter) {
+        report.checks_run += 1;
+        report
+            .findings
+            .extend(sec_kit_remediate::pipeline::local_ai_surface_async(profile, true).await);
+    }
     targets.push(format!("host:{platform}"));
 
     // 2. Optional project folder(s), validated before use. When absent we never
@@ -617,6 +634,7 @@ fn verification_summary(before: &ScanReport, after: &ScanReport) -> Verification
             .filter(|finding| finding.auto_fixable)
             .count(),
         post_report: after_clean,
+        before_report: Some(before_clean),
     }
 }
 
@@ -686,9 +704,12 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
                 Some(explicit) => explicit.sanitized(),
                 None => {
                     let cur_ts = report.generated_at.to_string();
-                    let (_, base) =
-                        history::load_previous_and_baseline(report.profile, Some(&cur_ts))
-                            .unwrap_or((None, None));
+                    let (_, base) = history::load_previous_and_baseline_for_target(
+                        report.profile,
+                        &report.target,
+                        Some(&cur_ts),
+                    )
+                    .unwrap_or((None, None));
                     base.unwrap_or_else(|| report.clone())
                 }
             };
@@ -924,11 +945,16 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
 
     let drift_summary = if let Some(ref cur) = current {
         let cur_ts = cur.generated_at.to_string();
-        let (prev, base) = history::load_previous_and_baseline(request.profile, Some(&cur_ts))
-            .unwrap_or((None, None));
+        let (prev, base) = history::load_previous_and_baseline_for_target(
+            request.profile,
+            &cur.target,
+            Some(&cur_ts),
+        )
+        .unwrap_or((None, None));
         prev.map(|previous| {
             let d = drift::drift(cur, &previous);
             let (new_count, resolved_count, unchanged_count) = d.counts();
+            let unscanned_count = d.unscanned_findings.len();
             DriftSummary {
                 previous_grade: grade_for(&previous.counts()).to_owned(),
                 baseline_at: Some(
@@ -940,6 +966,7 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
                 new_count,
                 resolved_count,
                 unchanged_count,
+                unscanned_count,
                 has_baseline_for_proof: base.is_some(),
                 new_findings: d
                     .new_findings

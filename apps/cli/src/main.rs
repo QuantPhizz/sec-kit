@@ -469,6 +469,13 @@ async fn scan(args: ScanArgs) -> Result<bool> {
         let adapter = current_host_adapter();
         let platform = adapter.platform();
         merge(&mut report, adapter.audit(profile));
+        if profile.includes(Profile::Starter) {
+            report.checks_run += 1;
+            report.findings.extend(
+                sec_kit_remediate::pipeline::local_ai_surface_async(profile, !config.offline_only)
+                    .await,
+            );
+        }
         targets.push(format!("host:{platform}"));
     }
 
@@ -1209,8 +1216,14 @@ fn home_dir() -> Result<PathBuf> {
 
 fn render_drift(drift: &drift_report::DriftReport) -> String {
     let (new, resolved, unchanged) = drift.counts();
-    let mut out =
-        format!("\ndrift vs baseline: {new} new, {resolved} resolved, {unchanged} unchanged\n");
+    let unscanned = drift.unscanned_findings.len();
+    let mut out = if unscanned > 0 {
+        format!(
+            "\ndrift vs baseline: {new} new, {resolved} resolved, {unchanged} unchanged, {unscanned} out of scope\n"
+        )
+    } else {
+        format!("\ndrift vs baseline: {new} new, {resolved} resolved, {unchanged} unchanged\n")
+    };
     for finding in &drift.new_findings {
         out.push_str(&format!(
             "  + [{}] {}\n",
@@ -1220,6 +1233,9 @@ fn render_drift(drift: &drift_report::DriftReport) -> String {
     }
     for finding in &drift.resolved_findings {
         out.push_str(&format!("  - {}\n", finding.rule_id));
+    }
+    for finding in &drift.unscanned_findings {
+        out.push_str(&format!("  ? {} (out of scope)\n", finding.rule_id));
     }
     out
 }

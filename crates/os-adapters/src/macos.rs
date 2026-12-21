@@ -258,6 +258,7 @@ fn check_sip(run: &mut AuditRun) {
         )
         .with_plain_summary("SIP protects system binaries and configuration from modification by privileged processes.")
         .with_technical_detail("csrutil status reports disabled")
+        .with_location("macOS SIP")
         .with_remediation("Boot into Recovery, run `csrutil enable`, and reboot.")
         .with_compliance_tag("platform-integrity"),
     );
@@ -276,6 +277,7 @@ fn check_firewall(run: &mut AuditRun) {
             )
             .with_plain_summary("Inbound connections are not filtered by the application firewall.")
             .with_technical_detail("socketfilterfw: firewall=disabled")
+            .with_location("macOS Firewall")
             .with_remediation("Enable the firewall in System Settings > Network > Firewall.")
             .with_compliance_tag("ingress"),
         );
@@ -301,6 +303,7 @@ fn check_firewall(run: &mut AuditRun) {
                 }
             ))
             .with_remediation("Enable stealth mode in the firewall options.")
+            .with_location("macOS Firewall")
             .with_compliance_tag("ingress"),
         );
     }
@@ -335,6 +338,7 @@ fn check_firewall(run: &mut AuditRun) {
             .with_remediation(
                 "Enable block-all mode unless a specific inbound service is required.",
             )
+            .with_location("macOS Firewall")
             .with_compliance_tag("ingress"),
         );
     }
@@ -359,6 +363,7 @@ fn check_gatekeeper(run: &mut AuditRun) {
             "Unsigned or unnotarised applications can launch without an assessment.",
         )
         .with_technical_detail("spctl --status reports assessments disabled")
+        .with_location("macOS Gatekeeper")
         .with_remediation("Re-enable Gatekeeper with `spctl --master-enable` (requires admin).")
         .with_compliance_tag("platform-integrity"),
     );
@@ -385,6 +390,7 @@ fn check_automatic_updates(run: &mut AuditRun) {
                 Domain::OsHygiene,
             )
             .with_plain_summary("The host does not check for security updates automatically.")
+            .with_location("macOS Software Update")
             .with_remediation(
                 "Enable automatic update checks in System Settings > General > Software Update.",
             )
@@ -402,6 +408,7 @@ fn check_automatic_updates(run: &mut AuditRun) {
             .with_plain_summary(
                 "Critical fixes wait for manual installation, extending exposure windows.",
             )
+            .with_location("macOS Software Update")
             .with_remediation("Enable automatic security responses and critical updates.")
             .with_compliance_tag("patching"),
         );
@@ -415,6 +422,7 @@ fn check_automatic_updates(run: &mut AuditRun) {
                 Domain::OsHygiene,
             )
             .with_plain_summary("Updates are not pre-staged, delaying installation.")
+            .with_location("macOS Software Update")
             .with_remediation("Enable automatic downloads for updates.")
             .with_compliance_tag("patching"),
         );
@@ -449,6 +457,7 @@ fn check_auto_login(run: &mut AuditRun) {
         )
         .with_plain_summary("The host signs a user in without a password after boot, defeating disk encryption pre-boot protection.")
         .with_technical_detail("autoLoginUser is configured")
+        .with_location("macOS Login Window")
         .with_remediation("Disable automatic login in System Settings > Users & Groups.")
         .with_compliance_tag("authentication"),
     );
@@ -477,6 +486,7 @@ fn check_guest_account(run: &mut AuditRun) {
                 Domain::OsHygiene,
             )
             .with_plain_summary("A passwordless guest session is available at the login window.")
+            .with_location("macOS Login Window")
             .with_remediation("Disable the guest account in System Settings > Users & Groups.")
             .with_compliance_tag("authentication"),
         );
@@ -500,6 +510,7 @@ fn check_remote_login(run: &mut AuditRun) {
             )
             .with_plain_summary("The SSH daemon is loaded and accepts remote sessions.")
             .with_technical_detail("launchd service com.openssh.sshd is active")
+            .with_location("macOS Sharing (SSH)")
             .with_remediation("Disable Remote Login in System Settings > General > Sharing.")
             .with_compliance_tag("remote-access"),
         );
@@ -523,6 +534,7 @@ fn check_screen_sharing(run: &mut AuditRun) {
             )
             .with_plain_summary("A remote screen-sharing service is listening on this host.")
             .with_technical_detail("launchd service com.apple.screensharing is active")
+            .with_location("macOS Screen Sharing")
             .with_remediation("Disable Screen Sharing in System Settings > General > Sharing.")
             .with_compliance_tag("remote-access"),
         );
@@ -546,6 +558,7 @@ fn check_os_version(run: &mut AuditRun) {
                 "The host runs a macOS major release that no longer receives security updates.",
             )
             .with_technical_detail(format!("macOS {major}.{minor}.{patch}"))
+            .with_location(format!("macOS {major}.{minor}.{patch}"))
             .with_remediation("Upgrade to a supported macOS release.")
             .with_compliance_tag("patching"),
         );

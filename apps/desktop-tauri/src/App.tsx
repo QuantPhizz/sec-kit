@@ -19,6 +19,7 @@ const DEFAULT_BRAND: BrandInput = {
 export default function App() {
   const [tab, setTab] = useState<Tab>("family");
   const [report, setReport] = useState<ScanReport | null>(null);
+  const [proofBaseline, setProofBaseline] = useState<ScanReport | null>(null);
   const [projectPath, setProjectPath] = useState<string | null>(null);
   const [portfolioPaths, setPortfolioPaths] = useState<string[]>([]);
   const [brand, setBrand] = useState<BrandInput>(DEFAULT_BRAND);
@@ -52,6 +53,7 @@ export default function App() {
           ...(hostOnly === true ? { hostOnly: true } : {}),
         });
         setReport(result);
+        setProofBaseline(null);
       } catch (caught) {
         setError(toUiError(caught).message);
       } finally {
@@ -70,6 +72,13 @@ export default function App() {
     },
     [scan, tab],
   );
+
+  const handleReportUpdated = useCallback((next: ScanReport, baseline?: ScanReport | null) => {
+    setReport(next);
+    if (baseline !== undefined) {
+      setProofBaseline(baseline);
+    }
+  }, []);
 
   const selectTab = useCallback(
     (next: Tab) => {
@@ -134,6 +143,7 @@ export default function App() {
             projectPath={projectPath}
             scanning={scanning}
             onSelectProject={changeProject}
+            onReportUpdated={handleReportUpdated}
             error={error}
           />
         )}
@@ -148,6 +158,7 @@ export default function App() {
             scanning={scanning}
             error={error}
             onSelectProject={changeProject}
+            onReportUpdated={handleReportUpdated}
             onChangePortfolio={setPortfolioPaths}
             onChangeBrand={setBrand}
             onChangeDomains={setDomains}
@@ -168,6 +179,7 @@ export default function App() {
         <ReportModal
           report={report}
           initialFormat={exportFormat}
+          {...(proofBaseline !== null ? { baselineReport: proofBaseline } : {})}
           {...(tab === "agency" ? { brand } : {})}
           onClose={() => setExportFormat(null)}
         />

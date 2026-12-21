@@ -133,6 +133,24 @@ pub fn load_previous_and_baseline(
     load_previous_and_baseline_at(&default_root(), profile, current_generated_at)
 }
 
+/// Target-aware variant of [`load_previous_and_baseline`].
+///
+/// Only pairs `current_target` against prior scans of the same target so a
+/// host-only re-check (`host:macos`) or a scan of Project B never diffs against
+/// an unrelated scan of `host:macos,ai-stack:global` or Project A.
+pub fn load_previous_and_baseline_for_target(
+    profile: Profile,
+    current_target: &str,
+    current_generated_at: Option<&str>,
+) -> Result<(Option<ScanReport>, Option<ScanReport>)> {
+    load_previous_and_baseline_for_target_at(
+        &default_root(),
+        profile,
+        current_target,
+        current_generated_at,
+    )
+}
+
 pub fn load_previous_and_baseline_at(
     root: &Path,
     profile: Profile,
@@ -150,6 +168,28 @@ pub fn load_previous_and_baseline_at(
         .collect();
     let baseline = prior.first().cloned();
     let previous = prior.last().cloned();
+    Ok((previous, baseline))
+}
+
+pub fn load_previous_and_baseline_for_target_at(
+    root: &Path,
+    profile: Profile,
+    current_target: &str,
+    current_generated_at: Option<&str>,
+) -> Result<(Option<ScanReport>, Option<ScanReport>)> {
+    let reports = load_reports_at(root, profile)?;
+    let matching: Vec<ScanReport> = reports
+        .into_iter()
+        .map(|(_, rep)| rep)
+        .filter(|rep| {
+            rep.target == current_target
+                && current_generated_at
+                    .map(|cur| !is_same_instant(rep.generated_at, cur))
+                    .unwrap_or(true)
+        })
+        .collect();
+    let baseline = matching.first().cloned();
+    let previous = matching.last().cloned();
     Ok((previous, baseline))
 }
 
@@ -256,6 +296,27 @@ mod tests {
             load_previous_and_baseline_at(&root, Profile::Pro, Some(&p2.generated_at)).unwrap();
         assert_eq!(prev.unwrap().findings.len(), 1);
         assert_eq!(base.unwrap().findings.len(), 1);
+
+        // Target-aware lookup ignores unrelated targets (e.g. host-only recheck vs repo scan).
+        let (prev_host, base_host) = load_previous_and_baseline_for_target_at(
+            &root,
+            Profile::Pro,
+            "host:macos",
+            Some(&p2.generated_at),
+        )
+        .unwrap();
+        assert!(prev_host.is_none());
+        assert!(base_host.is_none());
+
+        let (prev_repo, base_repo) = load_previous_and_baseline_for_target_at(
+            &root,
+            Profile::Pro,
+            &p2.target,
+            Some(&p2.generated_at),
+        )
+        .unwrap();
+        assert_eq!(prev_repo.unwrap().findings.len(), 1);
+        assert_eq!(base_repo.unwrap().findings.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

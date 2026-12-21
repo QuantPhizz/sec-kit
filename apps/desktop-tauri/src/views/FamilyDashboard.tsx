@@ -356,6 +356,13 @@ export default function FamilyDashboard({
                       {finding.plain_summary !== "" && (
                         <span className="block text-shield-muted">{finding.plain_summary}</span>
                       )}
+                      {finding.blast_radius !== undefined &&
+                        finding.blast_radius !== "" &&
+                        finding.blast_radius !== finding.plain_summary && (
+                          <span className="mt-0.5 block text-xs italic text-shield-muted">
+                            Why it matters: {finding.blast_radius}
+                          </span>
+                        )}
                       {finding.technical_detail !== "" && (
                         <details className="mt-1">
                           <summary className="cursor-pointer text-xs text-shield-accent">

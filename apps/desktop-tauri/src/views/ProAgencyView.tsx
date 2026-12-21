@@ -42,6 +42,7 @@ interface Props {
   scanning: boolean;
   error: string | null;
   onSelectProject: (path: string | null) => void;
+  onReportUpdated?: (next: ScanReport, baseline?: ScanReport | null) => void;
   onChangePortfolio: (paths: string[]) => void;
   onChangeBrand: (brand: BrandInput) => void;
   onChangeDomains: (domains: string[]) => void;
@@ -228,6 +229,7 @@ export default function ProAgencyView({
   scanning,
   error: scanError,
   onSelectProject,
+  onReportUpdated,
   onChangePortfolio,
   onChangeBrand,
   onChangeDomains,
@@ -396,6 +398,9 @@ export default function ProAgencyView({
       setManifest(result.manifest);
       setActions([]);
       const verification = result.verification ?? null;
+      if (verification !== null) {
+        onReportUpdated?.(verification.post_report, verification.before_report ?? null);
+      }
       setNotice(
         verification === null
           ? `Applied ${result.manifest.actions_applied.length} change(s). Rollback snapshot ${result.manifest.snapshot_id} is ready.`
@@ -789,6 +794,7 @@ export default function ProAgencyView({
         portfolioPaths={portfolioPaths}
         brand={brand}
         scanning={scanning}
+        insights={insights}
         onChangePortfolio={onChangePortfolio}
         onChangeBrand={onChangeBrand}
         onRunPortfolioScan={(paths) => onRunScan(undefined, paths)}
@@ -845,6 +851,11 @@ export default function ProAgencyView({
 
                   {finding.plain_summary !== "" && (
                     <p className="mt-2 text-sm text-shield-muted">{finding.plain_summary}</p>
+                  )}
+                  {finding.blast_radius !== undefined && finding.blast_radius !== "" && (
+                    <p className="mt-1 text-xs italic text-shield-muted">
+                      If ignored: {finding.blast_radius}
+                    </p>
                   )}
                   {guideByRule.get(finding.rule_id) !== undefined && (
                     <OsGuideSteps guide={guideByRule.get(finding.rule_id)!} />

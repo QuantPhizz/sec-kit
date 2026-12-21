@@ -87,6 +87,13 @@ impl RemoteAccessTool {
 
     pub fn detect(haystack: &str) -> Option<Self> {
         let lower = haystack.to_ascii_lowercase();
+        // LogMeIn owns GoToMeeting / GoToWebinar video-conferencing apps whose
+        // updater LaunchAgents (`com.logmein.GoToMeeting.G2MUpdate`) are not
+        // unattended remote-control daemons.
+        let is_goto_meeting = lower.contains("gotomeeting")
+            || lower.contains("g2mupdate")
+            || lower.contains("gotowebinar")
+            || lower.contains("gotoopener");
         const TABLE: &[(&str, RemoteAccessTool)] = &[
             ("anydesk", RemoteAccessTool::AnyDesk),
             ("teamviewer", RemoteAccessTool::TeamViewer),
@@ -97,7 +104,12 @@ impl RemoteAccessTool {
         ];
         TABLE
             .iter()
-            .find(|(needle, _)| lower.contains(needle))
+            .find(|(needle, _)| {
+                if *needle == "logmein" && is_goto_meeting {
+                    return false;
+                }
+                lower.contains(needle)
+            })
             .map(|(_, tool)| *tool)
     }
 }
@@ -161,6 +173,7 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
     let mut staged: Vec<String> = Vec::new();
     let mut staged_sources: Vec<String> = Vec::new();
     let mut argv_secrets: Vec<String> = Vec::new();
+    let mut argv_secret_sources: Vec<String> = Vec::new();
 
     for entry in entries {
         let program_lower = entry.program.to_ascii_lowercase();
@@ -169,6 +182,7 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
             entry.signature,
             SignatureState::Unsigned | SignatureState::Invalid
         ) && (is_risky_source(&entry.source) || is_risky_location(&program_lower))
+            && !is_self_guard_entry(entry)
         {
             let kind = describe_unsigned_reason(&entry.program, entry.signature);
             unsigned.push(format!(
@@ -194,6 +208,9 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
         }
         if secret_flag(&entry.arguments) {
             argv_secrets.push(entry.name.clone());
+            if !entry.source.is_empty() {
+                argv_secret_sources.push(entry.source.clone());
+            }
         }
     }
 
@@ -265,29 +282,59 @@ pub fn persistence_findings(entries: &[PersistenceEntry]) -> Vec<Finding> {
     }
 
     if !argv_secrets.is_empty() {
-        findings.push(
-            Finding::named(
-                "SECRET-002",
-                "Secret passed on a startup command line",
-                Severity::High,
-            )
-            .with_min_profile(Profile::Starter)
-            .with_plain_summary(
-                "A password or token appears in a command that launches at boot. Any process on the machine can read it, and it may be copied into logs.",
-            )
-            .with_technical_detail(format!(
-                "{} startup item(s) expose a credential in argv: {}",
-                argv_secrets.len(),
-                truncate_list(&argv_secrets, 6)
-            ))
-            .with_remediation(
-                "Move the credential into the OS keychain or a protected environment file and rotate it.",
-            )
-            .with_compliance_tag("SOC2-CC6.1"),
-        );
+        let mut finding = Finding::named(
+            "SECRET-002",
+            "Secret passed on a startup command line",
+            Severity::High,
+        )
+        .with_min_profile(Profile::Starter)
+        .with_plain_summary(
+            "A password or token appears in a command that launches at boot. Any process on the machine can read it, and it may be copied into logs.",
+        )
+        .with_technical_detail(format!(
+            "{} startup item(s) expose a credential in argv: {}",
+            argv_secrets.len(),
+            truncate_list(&argv_secrets, 6)
+        ))
+        .with_remediation(
+            "Move the credential into the OS keychain or a protected environment file and rotate it.",
+        )
+        .with_compliance_tag("SOC2-CC6.1");
+        if let Some(loc) = pick_source(&argv_secret_sources) {
+            finding = finding.with_location(loc);
+        }
+        findings.push(finding);
     }
 
     findings
+}
+
+/// True only for Sec-Kit's own opt-in Scheduled Posture Guard (`dev.seckit.guard`)
+/// running an offline `scan` from a non-staging install path, so unsigned
+/// pre-release builds do not self-flag as malware persistence.
+fn is_self_guard_entry(entry: &PersistenceEntry) -> bool {
+    if entry.name != "dev.seckit.guard" {
+        return false;
+    }
+    let program_lower = entry.program.to_ascii_lowercase();
+    if is_risky_location(&program_lower) {
+        return false;
+    }
+    let invokes_offline_scan = entry.arguments.iter().any(|a| a == "scan")
+        && entry.arguments.iter().any(|a| a == "--offline");
+    if !invokes_offline_scan {
+        return false;
+    }
+    let matches_current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.canonicalize().ok())
+        .zip(Path::new(&entry.program).canonicalize().ok())
+        .is_some_and(|(cur, target)| cur == target);
+    let matches_known_bundle = entry
+        .program
+        .ends_with("/Sec-Kit.app/Contents/MacOS/sec-kit-desktop")
+        || entry.program.ends_with("/sec-kit");
+    matches_current_exe || matches_known_bundle
 }
 
 /// Classify why a startup target failed `codesign` validation so users can
@@ -416,6 +463,7 @@ pub fn browser_extension_findings(
     ];
 
     let mut risky = Vec::new();
+    let mut locations = Vec::new();
     for (browser, id, name, permissions) in extensions {
         let broad: Vec<&String> = permissions
             .iter()
@@ -426,6 +474,7 @@ pub fn browser_extension_findings(
             })
             .collect();
         if broad.len() >= 2 || permissions.iter().any(|p| p == "debugger") {
+            locations.push(format!("{browser}/{name}"));
             risky.push(format!(
                 "{browser}/{name} [{id}] ({})",
                 broad
@@ -441,6 +490,12 @@ pub fn browser_extension_findings(
         return Vec::new();
     }
 
+    let loc = if locations.len() == 1 {
+        locations[0].clone()
+    } else {
+        format!("{} (+{} more)", locations[0], locations.len() - 1)
+    };
+
     vec![
         Finding::named(
             "PERSIST-003",
@@ -448,6 +503,7 @@ pub fn browser_extension_findings(
             Severity::Medium,
         )
         .with_min_profile(Profile::Family)
+        .with_location(loc)
         .with_plain_summary(
             "A browser extension can read every page you visit and may be able to change traffic or run privileged browser features. Extensions like this are a common way for session cookies and passwords to be stolen.",
         )
@@ -474,6 +530,12 @@ pub fn local_port_findings(ports: &[ListeningPort]) -> Vec<Finding> {
         return Vec::new();
     }
 
+    let loc = if exposed.len() == 1 {
+        exposed[0].clone()
+    } else {
+        format!("{} (+{} more)", exposed[0], exposed.len() - 1)
+    };
+
     vec![
         Finding::named(
             "NET-001",
@@ -481,6 +543,7 @@ pub fn local_port_findings(ports: &[ListeningPort]) -> Vec<Finding> {
             Severity::High,
         )
         .with_min_profile(Profile::Starter)
+        .with_location(loc)
         .with_plain_summary(
             "A local AI tool is listening on every network interface, so other devices on your Wi-Fi can reach it. Many of these tools have no login by default.",
         )
@@ -577,6 +640,7 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
     }
 
     if !system_groups.is_empty() {
+        let mut short_names: Vec<String> = Vec::new();
         let grouped: Vec<String> = system_groups
             .into_iter()
             .map(|((proc_name, role), mut pnums)| {
@@ -587,9 +651,11 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
                     .map(|p| format!("*:{p}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                short_names.push(format!("{proc_name} ({ports_str})"));
                 format!("{proc_name} ({ports_str} — {role})")
             })
             .collect();
+        let loc = truncate_list(&short_names, 2);
         findings.push(
             Finding::named(
                 "NET-002",
@@ -597,6 +663,7 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
                 Severity::Info,
             )
             .with_min_profile(Profile::Family)
+            .with_location(loc)
             .with_plain_summary(
                 "A service that came with your Mac accepts connections from other devices on your network. This is normal for AirPlay and Continuity, and you can turn it off if you do not use those features.",
             )
@@ -621,6 +688,11 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
             Severity::Medium
         };
         let rendered: Vec<String> = third_party.iter().map(|(_, line)| line.clone()).collect();
+        let loc = if rendered.len() == 1 {
+            rendered[0].clone()
+        } else {
+            format!("{} (+{} more)", rendered[0], rendered.len() - 1)
+        };
         findings.push(
             Finding::named(
                 "NET-002",
@@ -628,6 +700,7 @@ pub fn wildcard_listener_findings(ports: &[ListeningPort]) -> Vec<Finding> {
                 severity,
             )
             .with_min_profile(Profile::Family)
+            .with_location(loc)
             .with_plain_summary(
                 "A service on this computer accepts connections from other devices on the network instead of only from this machine.",
             )
@@ -735,6 +808,7 @@ pub fn dns_integrity_findings(
                 Severity::Low,
             )
             .with_min_profile(Profile::Family)
+            .with_location("OS Network DNS")
             .with_plain_summary(
                 "Your DNS lookups travel unencrypted, so your internet provider or anyone on the network can see which sites you visit.",
             )
@@ -757,6 +831,7 @@ pub fn dns_integrity_findings(
                 Severity::High,
             )
             .with_min_profile(Profile::Family)
+            .with_location("hosts file")
             .with_plain_summary(
                 "A system file is redirecting well-known websites to a local address. This is used to block security updates or intercept logins.",
             )
@@ -825,7 +900,13 @@ fn truncate_list(values: &[String], limit: usize) -> String {
 }
 
 /// Parse a launchd `.plist` (XML or binary-as-text) into a persistence entry.
+///
+/// Explicitly disabled agents (`<key>Disabled</key><true/>`) are skipped because
+/// launchd does not launch them at login.
 pub fn parse_launchd_plist(source: &str, contents: &str) -> Option<PersistenceEntry> {
+    if plist_bool(contents, "Disabled") == Some(true) {
+        return None;
+    }
     let label = plist_value(contents, "Label").unwrap_or_else(|| {
         Path::new(source)
             .file_stem()
@@ -849,6 +930,19 @@ pub fn parse_launchd_plist(source: &str, contents: &str) -> Option<PersistenceEn
         signature: SignatureState::Unknown,
         remote_access,
     })
+}
+
+fn plist_bool(contents: &str, key: &str) -> Option<bool> {
+    let needle = format!("<key>{key}</key>");
+    let start = contents.find(&needle)? + needle.len();
+    let rest = contents[start..].trim_start();
+    if rest.starts_with("<true/>") {
+        Some(true)
+    } else if rest.starts_with("<false/>") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn plist_value(contents: &str, key: &str) -> Option<String> {
@@ -1620,6 +1714,72 @@ mod tests {
             RemoteAccessTool::detect("com.teamviewer.service"),
             Some(RemoteAccessTool::TeamViewer)
         );
+        assert_eq!(
+            RemoteAccessTool::detect("com.logmein.logmeingui"),
+            Some(RemoteAccessTool::LogMeIn)
+        );
+        assert_eq!(
+            RemoteAccessTool::detect("com.logmein.GoToMeeting.G2MUpdate"),
+            None,
+            "GoToMeeting updater must not be flagged as an unattended remote-access daemon"
+        );
         assert_eq!(RemoteAccessTool::detect("nothing here"), None);
+    }
+
+    #[test]
+    fn disabled_launchd_plist_is_skipped() {
+        let disabled = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.disabled</string>
+    <key>ProgramArguments</key>
+    <array><string>/usr/local/bin/tool</string></array>
+    <key>Disabled</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert!(
+            parse_launchd_plist("/Users/alice/Library/LaunchAgents/x.plist", disabled).is_none()
+        );
+    }
+
+    #[test]
+    fn sec_kit_own_guard_is_not_self_flagged_unless_staged_in_temp() {
+        let legitimate = PersistenceEntry {
+            name: "dev.seckit.guard".to_owned(),
+            program: "/Applications/Sec-Kit.app/Contents/MacOS/sec-kit-desktop".to_owned(),
+            arguments: vec![
+                "/Applications/Sec-Kit.app/Contents/MacOS/sec-kit-desktop".to_owned(),
+                "scan".to_owned(),
+                "--profile".to_owned(),
+                "family".to_owned(),
+                "--offline".to_owned(),
+            ],
+            source: "/Users/alice/Library/LaunchAgents/dev.seckit.guard.plist".to_owned(),
+            signature: SignatureState::Unsigned,
+            remote_access: None,
+        };
+        assert!(
+            persistence_findings(&[legitimate]).is_empty(),
+            "legitimate sec-kit guard must not self-flag"
+        );
+
+        let spoofed = PersistenceEntry {
+            name: "dev.seckit.guard".to_owned(),
+            program: "/tmp/evil".to_owned(),
+            arguments: vec![
+                "/tmp/evil".to_owned(),
+                "scan".to_owned(),
+                "--offline".to_owned(),
+            ],
+            source: "/Users/alice/Library/LaunchAgents/dev.seckit.guard.plist".to_owned(),
+            signature: SignatureState::Unsigned,
+            remote_access: None,
+        };
+        assert!(
+            !persistence_findings(&[spoofed]).is_empty(),
+            "spoofed temp binary using sec-kit label must still be flagged"
+        );
     }
 }

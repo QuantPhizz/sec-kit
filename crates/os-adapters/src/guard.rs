@@ -149,16 +149,45 @@ pub fn status_at(home: &Path) -> GuardStatus {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_gui_domain() -> Option<String> {
+    let out = crate::command::run("/usr/bin/id", &["-u"]);
+    let uid = out.stdout.trim();
+    if out.success && !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("gui/{uid}"))
+    } else {
+        None
+    }
+}
+
 /// Enable the opt-in weekly local guard (and register with launchd on macOS).
 pub fn enable_weekly() -> Result<GuardStatus> {
     let home = home_dir().context("cannot determine home directory")?;
+    #[cfg(target_os = "macos")]
+    {
+        // Unload any prior registration BEFORE rewriting the plist so we never
+        // stamp `<key>Disabled</key><true/>` onto the newly written file.
+        let plist = home.join(format!("Library/LaunchAgents/{MACOS_LABEL}.plist"));
+        let plist_str = plist.display().to_string();
+        if let Some(domain) = macos_gui_domain() {
+            let service = format!("{domain}/{MACOS_LABEL}");
+            let _ = crate::command::run("/bin/launchctl", &["bootout", &service]);
+        } else if plist.is_file() {
+            let _ = crate::command::run("/bin/launchctl", &["unload", &plist_str]);
+        }
+    }
     let status = enable_weekly_at(&home, &default_binary_path())?;
     #[cfg(target_os = "macos")]
     {
         let plist = home.join(format!("Library/LaunchAgents/{MACOS_LABEL}.plist"));
         let plist_str = plist.display().to_string();
-        let _ = crate::command::run("/bin/launchctl", &["unload", "-w", &plist_str]);
-        let _ = crate::command::run("/bin/launchctl", &["load", "-w", &plist_str]);
+        if let Some(domain) = macos_gui_domain() {
+            let service = format!("{domain}/{MACOS_LABEL}");
+            let _ = crate::command::run("/bin/launchctl", &["enable", &service]);
+            let _ = crate::command::run("/bin/launchctl", &["bootstrap", &domain, &plist_str]);
+        } else {
+            let _ = crate::command::run("/bin/launchctl", &["load", &plist_str]);
+        }
     }
     Ok(status)
 }
@@ -225,9 +254,12 @@ pub fn disable() -> Result<GuardStatus> {
     #[cfg(target_os = "macos")]
     {
         let plist = home.join(format!("Library/LaunchAgents/{MACOS_LABEL}.plist"));
-        if plist.is_file() {
+        if let Some(domain) = macos_gui_domain() {
+            let service = format!("{domain}/{MACOS_LABEL}");
+            let _ = crate::command::run("/bin/launchctl", &["bootout", &service]);
+        } else if plist.is_file() {
             let plist_str = plist.display().to_string();
-            let _ = crate::command::run("/bin/launchctl", &["unload", "-w", &plist_str]);
+            let _ = crate::command::run("/bin/launchctl", &["unload", &plist_str]);
         }
     }
     disable_at(&home)

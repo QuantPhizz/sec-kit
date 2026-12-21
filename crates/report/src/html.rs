@@ -124,7 +124,7 @@ tr:last-child td {{ border-bottom: 0; }}
 .sev {{ font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }}
 .impact {{ margin: 4px 0 0; font-size: 12px; color: #475569; font-style: italic; }}
 .sev-critical {{ color: #b91c1c; }} .sev-high {{ color: #c2410c; }}
-.sev-medium {{ color: #a16207; }} .sev-low {{ color: #15803d; }}
+.sev-medium {{ color: #a16207; }} .sev-low {{ color: #15803d; }} .sev-info {{ color: #475569; }}
 .empty {{ color: #64748b; font-style: italic; padding: 18px 4px; }}
 pre {{ background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto;
   font-size: 12px; white-space: pre-wrap; word-break: break-word; }}
@@ -170,7 +170,7 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
   }}
 
   // ---- summary cards
-  var counts = {{ critical: 0, high: 0, medium: 0, low: 0 }};
+  var counts = {{ critical: 0, high: 0, medium: 0, low: 0, info: 0 }};
   FINDINGS.forEach(function (f) {{
     var key = String(f.severity || "").toLowerCase();
     if (counts[key] !== undefined) counts[key] += 1;
@@ -182,6 +182,7 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
     ["High", counts.high],
     ["Medium", counts.medium],
     ["Low", counts.low],
+    ["Info", counts.info],
     ["Waived", WAIVED.length]
   ].forEach(function (pair) {{
     var card = el("div", "card");
@@ -191,7 +192,7 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
   }});
 
   // ---- filter state
-  var activeSeverities = {{ critical: true, high: true, medium: true, low: true }};
+  var activeSeverities = {{ critical: true, high: true, medium: true, low: true, info: true }};
   var activeTab = "findings";
 
   function severityCount(severity) {{
@@ -200,7 +201,7 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
     }}).length;
   }}
 
-  ["critical", "high", "medium", "low"].forEach(function (severity) {{
+  ["critical", "high", "medium", "low", "info"].forEach(function (severity) {{
     var pill = el("button", "pill");
     pill.type = "button";
     pill.setAttribute("aria-pressed", "true");
@@ -366,6 +367,7 @@ button.copy {{ font-size: 11px; border: 1px solid #cbd5e1; background: #fff; bor
     }}
     add("New", d.new_findings);
     add("Resolved", d.resolved_findings);
+    add("Out of Scope", d.unscanned_findings);
     add("Unchanged", d.unchanged_findings);
     if (!body.children.length) return el("p", "empty", "No drift recorded.");
     table.appendChild(body);

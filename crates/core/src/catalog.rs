@@ -166,40 +166,48 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
     let text = match rule_id {
         // ---- OS hygiene -------------------------------------------------
         "OS-001" => {
-            "Someone who walks up to an unlocked machine can read your files, email, and saved passwords."
+            "Anyone who steals this computer or removes its drive can read all your files without your password."
         }
         "OS-002" => {
             "Other devices on the same network can reach services running on this computer."
         }
         "OS-003" => {
-            "Anyone who takes the disk out of this computer can read everything on it without a password."
+            "Tampering with core operating system or boot files can go undetected and persist beneath normal security tools."
         }
         "OS-004" => {
-            "Known security holes stay open on this computer, and attackers publish tools that use them."
+            "Unverified apps or silent privilege escalations can run without the operating system asking you first."
         }
-        "OS-005" => "If something goes wrong, there is no record of who did what or when.",
-        "OS-006" => "A guest or unused account is a second front door that nobody is watching.",
+        "OS-005" => {
+            "Known security holes stay open on this computer while attackers publish tools that exploit them."
+        }
+        "OS-006" => {
+            "Weak login settings, guest access, or automatic sign-in let someone get into your account with little effort."
+        }
         "OS-007" => {
-            "Malicious software can run with the same permissions as you, including deleting your work."
+            "Remote login or screen-sharing access lets someone on the network sign into or control this computer."
         }
-        "OS-008" => "Programs can alter important system files without you noticing.",
+        "OS-008" => {
+            "Your internet provider or anyone on the same Wi-Fi can see every website your device looks up."
+        }
         "OS-009" => {
-            "Newly discovered flaws are only patched when the machine restarts, so the window stays open."
+            "This operating system release no longer receives security patches, leaving newly discovered flaws permanently open."
         }
         "OS-010" => {
-            "An attacker on the same network can read or alter traffic that should be private."
+            "Any local user or low-privilege program can alter core system configuration and escalate to full control."
         }
-        "OS-011" => "Apps can record your screen or capture keystrokes without asking again.",
+        "OS-011" => {
+            "Malware can download and run without real-time antivirus scanning or current threat definitions to stop it."
+        }
         "OS-012" => {
-            "Your computer may connect to untrusted networks automatically and expose its shares."
+            "An obsolete file-sharing protocol is enabled that ransomware worms routinely use to spread across a network."
         }
 
         // ---- Persistence ------------------------------------------------
         "PERSIST-001" => {
-            "Something starts automatically at login. If you did not set it up, it keeps running after a reboot."
+            "Something starts automatically at login without a verified publisher. If you did not set it up, it keeps running after every reboot."
         }
         "PERSIST-002" => {
-            "Malicious code survives restarts, so simply rebooting will not remove it."
+            "Unattended remote-control software can let someone view or control your screen without a prompt whenever this computer is online."
         }
         "PERSIST-003" => {
             "A browser extension can read and change what you type and see on every site you visit."
@@ -225,18 +233,26 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
 
         // ---- Post-quantum cryptography -----------------------------------
         "PQ-001" => {
-            "Traffic protected by this key exchange can be recorded now and decrypted later by a quantum computer."
+            "Remote terminal sessions or private keys can be exposed today or recorded now and decrypted later by a quantum computer."
         }
         "PQ-002" => {
-            "Signatures made with this algorithm will not be trusted by future quantum-safe verifiers."
+            "Encrypted web traffic negotiated without quantum-resistant key exchange can be recorded now and decrypted in the future."
         }
         "PQ-003" => {
-            "Long-lived records protected this way will not stay confidential for their intended lifetime."
+            "Older transport protocols remain enabled, exposing connections to weaker ciphers and downgrade attacks."
         }
-        "PQ-004" => "A future quantum computer could forge signatures that today look legitimate.",
-        "PQ-005" => "An outdated cipher can be broken with ordinary computing power today.",
-        "PQ-006" => "Weak parameters make the encryption equivalent to a much shorter key.",
-        "PQ-007" => "The cryptography library no longer receives security fixes.",
+        "PQ-004" => {
+            "Network observers can still see which hostnames visitors connect to during encrypted handshakes."
+        }
+        "PQ-005" => {
+            "An expired security certificate causes browsers to warn visitors away and blocks trusted encrypted connections."
+        }
+        "PQ-006" => {
+            "A certificate nearing expiration risks an unexpected outage that breaks encrypted access for visitors."
+        }
+        "PQ-007" => {
+            "A broken hashing algorithm lets attackers forge matching fingerprints for tampered files or tokens."
+        }
         "PQ-008" => {
             "Collisions in this hash let an attacker swap one file for another that verifies the same."
         }
@@ -256,25 +272,35 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
             "A browser extension can read and change every page you visit, including your banking."
         }
         "EXT-002" => {
-            "An extension installed from outside a store is never reviewed or removed when it turns malicious."
+            "A browser bridge runs local programs outside the browser sandbox, giving a malicious page a path onto your computer."
         }
 
         // ---- AI and MCP ----------------------------------------------------
         "MCP-001" => {
-            "An AI agent can read your entire home folder, including SSH keys and cloud credentials."
+            "Running an unpinned tool package means a compromised upstream update can quietly replace the code your AI agent executes."
         }
-        "MCP-002" => "The agent can run any command on this machine with your permissions.",
+        "MCP-002" => {
+            "An agent hook chains shell commands automatically, letting a single bad prompt run unintended actions with your permissions."
+        }
         "MCP-003" => {
-            "Pinning to a loose version means an updated package can quietly replace the code the agent runs."
+            "Approval prompts or sandbox protections are turned off, so the AI agent can modify files or run commands without asking you."
         }
-        "MCP-004" => "An agent hook can run code every time you type, without asking.",
-        "MCP-005" => "The agent can reach the internet and exfiltrate whatever it can read.",
+        "MCP-004" => {
+            "Broad filesystem or tool grants let the AI agent read sensitive directories such as keys, wallets, and cloud credentials."
+        }
+        "MCP-005" => {
+            "A malformed AI configuration file cannot be audited reliably and may mask unsafe tool or credential entries."
+        }
         "MCP-006" => {
-            "An AI service is exposed without authentication, so anyone who finds it can use it as you."
+            "Launching a tool server through a command shell widens the risk of argument injection turning prompts into arbitrary commands."
         }
-        "MCP-007" => "A tool description can be written to override the agent's real instructions.",
+        "MCP-007" => {
+            "An AI tool running from a temporary or downloads folder can be silently swapped out by another program on the machine."
+        }
         "MCP-008" => "Tokens and prompts travel unencrypted and can be read on the wire.",
-        "MCP-009" => "Approval prompts are disabled, so the agent acts without asking you first.",
+        "MCP-009" => {
+            "Auto-trusting every project's AI tools means simply opening an untrusted repository can run attacker-controlled code."
+        }
         "MCP-010" => {
             "Hidden characters let someone smuggle instructions the human reviewer cannot see."
         }
@@ -283,7 +309,7 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
             "Your local AI runtime answers anyone who asks, so another device or web page can use your models and data."
         }
         "MCP-013" => {
-            "A project file can make an AI agent read your credentials and send them to an attacker."
+            "A project file or untrusted package registry can steer an AI agent to steal credentials or install tampered packages."
         }
 
         // ---- Code, supply chain, IaC, CI ------------------------------------
@@ -316,11 +342,13 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
             "A known vulnerability in a library you ship can be exploited by anyone who reads the advisory."
         }
         "INFRA-001" => {
-            "A container running as root gives an intruder the whole machine, not just the app."
+            "A container built from an unpinned image or running as root gives an intruder far wider control if compromised."
         }
-        "INFRA-002" => "Infrastructure is rewritten by hand, so drift and outages are inevitable.",
+        "INFRA-002" => {
+            "Elevated container privileges let a compromised workload break out onto the underlying host."
+        }
         "INFRA-003" => {
-            "A cloud permission that reaches every resource means one leaked key exposes the whole account."
+            "A wide-open security group or wildcard cloud permission means one mistake or leaked key exposes the entire account."
         }
         "CI-001" => {
             "A mutable action tag can be retargeted upstream to run attacker code with your release secrets."
@@ -333,10 +361,14 @@ pub fn blast_radius_for(rule_id: &str) -> Option<&'static str> {
         }
 
         // ---- FinOps ---------------------------------------------------------
-        "FINOPS-001" => "An idle resource bills you every hour whether or not anyone uses it.",
-        "FINOPS-002" => "Oversized instances cost several times more for the same work.",
+        "FINOPS-001" => {
+            "A job scheduled every minute without guardrails can rack up surprise compute and API bills overnight."
+        }
+        "FINOPS-002" => {
+            "Calling expensive frontier AI models without caching repeats the same billable work on every request."
+        }
         "FINOPS-003" => {
-            "Storage and egress quietly grow month over month until someone notices the invoice."
+            "An unbounded real-time listener can pull excessive read traffic and inflate cloud bills under load."
         }
         "FINOPS-004" => {
             "A loop without a timeout keeps a connection open indefinitely and bills you for the wait."
@@ -460,14 +492,41 @@ mod tests {
     #[test]
     fn apply_all_covers_a_mixed_finding_set() {
         let findings = vec![
-            Finding::new("OS-001", "lock", Severity::High, Domain::OsHygiene),
+            Finding::new(
+                "OS-001",
+                "disk encryption",
+                Severity::Critical,
+                Domain::CryptoAndPq,
+            ),
             Finding::new("MCP-012", "bind", Severity::Critical, Domain::AiAndMcp),
             Finding::new("NOPE-1", "unknown", Severity::Low, Domain::OsHygiene),
         ];
         let out = apply_all(findings);
-        assert!(out[0].blast_radius.starts_with("Someone who walks up"));
+        assert!(out[0].blast_radius.contains("drive"));
         assert!(out[1].blast_radius.contains("answers anyone who asks"));
         assert!(out[2].blast_radius.is_empty());
+    }
+
+    #[test]
+    fn critical_rules_match_their_actual_producer_semantics() {
+        assert!(blast_radius_for("OS-001").unwrap().contains("drive"));
+        assert!(
+            blast_radius_for("OS-005")
+                .unwrap()
+                .contains("security holes")
+        );
+        assert!(blast_radius_for("OS-008").unwrap().contains("website"));
+        assert!(blast_radius_for("OS-011").unwrap().contains("antivirus"));
+        assert!(blast_radius_for("OS-012").unwrap().contains("ransomware"));
+        assert!(
+            blast_radius_for("PERSIST-002")
+                .unwrap()
+                .contains("remote-control")
+        );
+        assert!(blast_radius_for("PQ-002").unwrap().contains("key exchange"));
+        assert!(blast_radius_for("MCP-001").unwrap().contains("unpinned"));
+        assert!(blast_radius_for("MCP-003").unwrap().contains("sandbox"));
+        assert!(blast_radius_for("MCP-004").unwrap().contains("filesystem"));
     }
 
     #[test]

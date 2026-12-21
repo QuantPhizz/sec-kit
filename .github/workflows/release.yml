@@ -219,11 +219,27 @@ jobs:
         if: steps.signing.outputs.mode == 'unsigned'
         working-directory: apps/desktop-tauri
         run: |
+          set -euo pipefail
           npx --no-install tauri build \
             --target ${{ matrix.target }} \
-            --bundles dmg,app \
+            --bundles app \
             --no-sign \
             --config '{"bundle":{"macOS":{"signingIdentity":null}}}'
+          APP="$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/macos/Sec-Kit.app"
+          test -d "$APP"
+          # Ad-hoc seal the bundle so `_CodeSignature/CodeResources` is valid on
+          # macOS (prevents "code has no resources" failures while remaining an
+          # explicitly unsigned pre-release artifact).
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          DMG_DIR="$CARGO_WORKSPACE_TARGET_DIR/${{ matrix.target }}/release/bundle/dmg"
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage-${{ matrix.arch_label }}"
+          rm -rf "$DMG_DIR" "$DMG_STAGE"
+          mkdir -p "$DMG_DIR" "$DMG_STAGE"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Sec-Kit" -srcfolder "$DMG_STAGE" -ov -format UDZO \
+            "$DMG_DIR/Sec-Kit_${{ matrix.arch_label }}_unsigned.dmg"
 
       - name: Verify code signature and Hardened Runtime
         if: steps.signing.outputs.mode == 'signed'

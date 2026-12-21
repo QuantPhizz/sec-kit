@@ -29,27 +29,16 @@ interface Props {
   projectPath: string | null;
   scanning: boolean;
   onSelectProject: (path: string | null) => void;
+  onReportUpdated?: (next: ScanReport, baseline?: ScanReport | null) => void;
   error: string | null;
 }
 
-const MCP_RULES = [
-  "MCP-001",
-  "MCP-002",
-  "MCP-003",
-  "MCP-004",
-  "MCP-006",
-  "MCP-007",
-  "MCP-009",
-  "MCP-010",
-  "MCP-011",
-];
-const SECRET_RULES = ["SECRET-001", "SECRET-002", "SECRET-003", "SECRET-004"];
 const STARTER_EXTRA_RULES = ["NET-001", "NET-002", "PERSIST-001"];
 
 function isAiRule(ruleId: string): boolean {
   return (
-    MCP_RULES.includes(ruleId) ||
-    SECRET_RULES.includes(ruleId) ||
+    ruleId.startsWith("MCP-") ||
+    ruleId.startsWith("SECRET-") ||
     STARTER_EXTRA_RULES.includes(ruleId)
   );
 }
@@ -59,6 +48,7 @@ export default function StarterWizard({
   projectPath,
   scanning,
   onSelectProject,
+  onReportUpdated,
   error: scanError,
 }: Props) {
   const [actions, setActions] = useState<PlannedAction[]>([]);
@@ -129,9 +119,13 @@ export default function StarterWizard({
         ...(projectPath !== null ? { repoPath: projectPath } : {}),
       });
       setManifest(result.manifest);
-      setVerification(result.verification ?? null);
+      const nextVerification = result.verification ?? null;
+      setVerification(nextVerification);
+      if (nextVerification !== null) {
+        onReportUpdated?.(nextVerification.post_report, nextVerification.before_report ?? null);
+      }
       setActions([]);
-      setNotice(describeVerification(result.manifest, result.verification ?? null));
+      setNotice(describeVerification(result.manifest, nextVerification));
       await refreshVault();
     } catch (caught) {
       setError(toUiError(caught).message);
@@ -148,7 +142,6 @@ export default function StarterWizard({
       setNotice(`Restored ${result.restored.length} file(s) from snapshot ${result.snapshot_id}.`);
       if (manifest?.snapshot_id === snapshotId) {
         setManifest(null);
-    setVerification(null);
         setVerification(null);
       }
       await refreshVault();
@@ -183,6 +176,9 @@ export default function StarterWizard({
         report: verification.post_report,
         format: "proof-pdf",
         destPath,
+        ...(verification.before_report !== null && verification.before_report !== undefined
+          ? { baselineReport: verification.before_report }
+          : {}),
       });
       setNotice(`Proof PDF written to ${shortenPath(result.path)}.`);
     } catch (caught) {
@@ -208,7 +204,6 @@ export default function StarterWizard({
         setActions([]);
         setSelected([]);
         setManifest(null);
-    setVerification(null);
         setVerification(null);
         setNotice(null);
         onSelectProject(chosen);
@@ -324,6 +319,11 @@ export default function StarterWizard({
                   <span className="badge bg-shield-line text-shield-text">{finding.rule_id}</span>
                 </div>
                 <p className="mt-1 text-sm text-shield-muted">{finding.plain_summary}</p>
+                {finding.blast_radius !== undefined && finding.blast_radius !== "" && (
+                  <p className="mt-1 text-xs italic text-shield-muted">
+                    If ignored: {finding.blast_radius}
+                  </p>
+                )}
                 {finding.technical_detail !== "" && (
                   <p className="mt-1 font-mono text-xs text-shield-muted">
                     {finding.technical_detail}

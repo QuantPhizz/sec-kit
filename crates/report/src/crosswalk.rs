@@ -22,12 +22,13 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "OS-012" => &["SOC2-CC6.6"],
         "POLICY-001" => &["SOC2-CC6.1"],
 
-        // Persistence and local exposure
+        // Persistence, privacy, and local exposure
         "PERSIST-001" => &["SOC2-CC7.1", "OWASP-AGENTIC-05"],
         "PERSIST-002" => &["SOC2-CC6.6"],
         "PERSIST-003" => &["OWASP-AGENTIC-05"],
         "PERSIST-004" => &["SOC2-CC6.8"],
         "EXT-001" | "EXT-002" => &["OWASP-AGENTIC-05"],
+        "PRIV-001" | "PRIV-002" | "PRIV-003" | "PRIV-004" => &["SOC2-CC6.1"],
         "NET-001" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
         "NET-002" => &["SOC2-CC6.6"],
 
@@ -36,6 +37,7 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "SECRET-002" => &["SOC2-CC6.1"],
         "SECRET-003" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
         "SECRET-004" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
+        "SECRET-005" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
 
         // Post-quantum cryptography
         "PQ-001" => &["NIST-PQC-203", "NIST-IR-8547"],
@@ -64,21 +66,25 @@ pub fn tags_for(rule_id: &str) -> &'static [&'static str] {
         "MCP-009" => &["OWASP-AGENTIC-01"],
         "MCP-010" => &["OWASP-AGENTIC-01", "OWASP-AGENTIC-04"],
         "MCP-011" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
+        "MCP-012" => &["SOC2-CC6.6", "OWASP-AGENTIC-02"],
+        "MCP-013" => &["OWASP-AGENTIC-01", "OWASP-AGENTIC-05"],
 
         // Static code, supply chain, IaC, and CI
         "CODE-001" => &["SOC2-CC6.1"],
         "CODE-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-06"],
         "CODE-003" => &["SOC2-CC6.1"],
+        "CODE-004" => &["OWASP-AGENTIC-03"],
+        "CODE-005" => &["SOC2-CC6.7"],
+        "CODE-007" | "CODE-008" | "CODE-009" | "CODE-010" => &["SOC2-CC6.6", "OWASP-AGENTIC-05"],
         "SUPPLY-001" => &["SOC2-CC7.1"],
         "SUPPLY-002" => &["SOC2-CC6.7", "SOC2-CC7.1"],
+        "SUPPLY-003" => &["SOC2-CC7.1", "OWASP-AGENTIC-05"],
         "INFRA-001" => &["SOC2-CC6.1", "SOC2-CC6.6"],
         "INFRA-002" => &["SOC2-CC6.6", "OWASP-AGENTIC-05"],
         "INFRA-003" => &["SOC2-CC6.1", "SOC2-CC6.6"],
         "CI-001" => &["SOC2-CC7.1"],
         "CI-002" => &["SOC2-CC6.1", "OWASP-AGENTIC-04"],
         "CI-003" => &["SOC2-CC6.1"],
-        "CODE-004" => &["OWASP-AGENTIC-03"],
-        "CODE-005" => &["SOC2-CC6.7"],
 
         // FinOps
         "FINOPS-001" | "FINOPS-002" => &["FINOPS-COST-LEAK"],
@@ -255,6 +261,17 @@ mod tests {
             1
         );
         assert!(tagged.compliance_tags.iter().any(|tag| tag == "CUSTOM"));
+    }
+
+    #[test]
+    fn every_canonical_rule_id_has_at_least_one_formal_compliance_tag() {
+        for rule_id in sec_kit_core::catalog::ALL_RULE_IDS {
+            let tags = formal_tags(tags_for(rule_id).iter().copied());
+            assert!(
+                !tags.is_empty(),
+                "{rule_id} is in ALL_RULE_IDS but missing formal compliance tags in crosswalk.rs"
+            );
+        }
     }
 
     #[test]

@@ -8,11 +8,18 @@ import { exportReport, toUiError } from "../ipc";
 interface Props {
   report: ScanReport;
   initialFormat?: ReportFormat;
+  baselineReport?: ScanReport | null;
   brand?: BrandInput;
   onClose: () => void;
 }
 
-export default function ReportModal({ report, initialFormat = "pdf", brand, onClose }: Props) {
+export default function ReportModal({
+  report,
+  initialFormat = "pdf",
+  baselineReport,
+  brand,
+  onClose,
+}: Props) {
   const [format, setFormat] = useState<ReportFormat>(initialFormat);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -58,6 +65,7 @@ export default function ReportModal({ report, initialFormat = "pdf", brand, onCl
         format,
         destPath: destination,
         ...(brand !== undefined ? { brand } : {}),
+        ...(baselineReport !== null && baselineReport !== undefined ? { baselineReport } : {}),
       });
       setMessage(`Saved ${result.path} (${Math.max(1, Math.round(result.bytes / 1024))} KB).`);
     } catch (caught) {

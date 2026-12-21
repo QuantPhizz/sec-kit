@@ -201,6 +201,11 @@ export default function SolutionsPanel({
                 <span className="rounded-md bg-shield-bg px-2 py-0.5 text-shield-muted">
                   {insights.drift.unchanged_count} unchanged
                 </span>
+                {(insights.drift.unscanned_count ?? 0) > 0 && (
+                  <span className="rounded-md bg-yellow-950/60 px-2 py-0.5 text-yellow-200">
+                    {insights.drift.unscanned_count} out of scope
+                  </span>
+                )}
               </div>
             )}
           </div>

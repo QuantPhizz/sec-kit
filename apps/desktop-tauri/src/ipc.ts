@@ -30,6 +30,7 @@ export interface Finding {
   technical_detail: string;
   location: string | null;
   remediation: string;
+  blast_radius?: string;
   auto_fixable: boolean;
   compliance_tags: string[];
 }
@@ -86,6 +87,7 @@ export interface VerificationSummary {
   resolved_count: number;
   remaining_count: number;
   post_report: ScanReport;
+  before_report?: ScanReport | null;
 }
 
 export interface ApplyRemediationResult {
@@ -134,6 +136,7 @@ export interface DriftSummary {
   new_count: number;
   resolved_count: number;
   unchanged_count: number;
+  unscanned_count?: number;
   has_baseline_for_proof: boolean;
   new_findings?: Finding[];
   resolved_findings?: Finding[];

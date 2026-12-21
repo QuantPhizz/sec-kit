@@ -234,6 +234,7 @@ pub fn findings_from_grants(grants: &[PrivacyGrant]) -> Vec<Finding> {
 
         let mut finding = Finding::new(sensor.rule_id(), title, severity, Domain::OsHygiene)
             .with_min_profile(Profile::Family)
+            .with_location(format!("privacy:{}", sensor.label()))
             .with_plain_summary(plain_summary)
             .with_technical_detail(detail_parts.join("; "))
             .with_remediation(remediation);
@@ -318,6 +319,7 @@ pub fn macos_tcc_notice_finding() -> Finding {
         Domain::OsHygiene,
     )
     .with_min_profile(Profile::Family)
+    .with_location("macOS TCC.db")
     .with_plain_summary(
         "macOS protects its privacy permission database (TCC.db) from apps without Full Disk Access, so Sec-Kit cannot automatically list apps granted Camera, Microphone, or Screen Recording access.",
     )
