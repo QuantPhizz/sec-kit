@@ -190,6 +190,9 @@ describe("Sec-Kit Desktop 4-tier HUD DOM verification", () => {
     assert.ok(html.includes("owner: qa-team"));
     assert.ok(html.includes("expires: 2027-12-31"));
     assert.ok(html.includes("Isolated local lab fixture"));
+    assert.ok(html.includes("Accept Risk / Waive"), "ProAgencyView must expose Accept Risk / Waive action");
+    assert.ok(html.includes("SECRET-005"), "ProAgencyView must expose opt-in git history toggle");
+    assert.ok(html.includes("SUPPLY-003"), "ProAgencyView must expose opt-in OSV advisory toggle");
   });
 
   it("App shell renders tier tabs and zero inline styles", async () => {

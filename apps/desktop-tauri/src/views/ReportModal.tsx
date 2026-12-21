@@ -9,6 +9,7 @@ interface Props {
   report: ScanReport;
   initialFormat?: ReportFormat;
   baselineReport?: ScanReport | null;
+  baselineId?: string | null;
   brand?: BrandInput;
   onClose: () => void;
 }
@@ -17,6 +18,7 @@ export default function ReportModal({
   report,
   initialFormat = "pdf",
   baselineReport,
+  baselineId,
   brand,
   onClose,
 }: Props) {
@@ -66,6 +68,9 @@ export default function ReportModal({
         destPath: destination,
         ...(brand !== undefined ? { brand } : {}),
         ...(baselineReport !== null && baselineReport !== undefined ? { baselineReport } : {}),
+        ...(baselineId !== null && baselineId !== undefined && baselineId !== ""
+          ? { baselineId }
+          : {}),
       });
       setMessage(`Saved ${result.path} (${Math.max(1, Math.round(result.bytes / 1024))} KB).`);
     } catch (caught) {

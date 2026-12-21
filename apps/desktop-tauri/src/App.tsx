@@ -20,8 +20,11 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("family");
   const [report, setReport] = useState<ScanReport | null>(null);
   const [proofBaseline, setProofBaseline] = useState<ScanReport | null>(null);
+  const [selectedBaselineId, setSelectedBaselineId] = useState<string | null>(null);
   const [projectPath, setProjectPath] = useState<string | null>(null);
   const [portfolioPaths, setPortfolioPaths] = useState<string[]>([]);
+  const [scanHistory, setScanHistory] = useState(false);
+  const [checkAdvisories, setCheckAdvisories] = useState(false);
   const [brand, setBrand] = useState<BrandInput>(DEFAULT_BRAND);
   const [domains, setDomains] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -42,6 +45,14 @@ export default function App() {
         profile === "pro" || profile === "agency" ? (domainList ?? domains) : [];
       const activePortfolio =
         profile === "agency" ? (portfolioOverride ?? portfolioPaths) : [];
+      const hasRepoTarget = target !== null || activePortfolio.length > 0;
+      const useHistory =
+        hostOnly !== true &&
+        hasRepoTarget &&
+        scanHistory &&
+        (profile === "pro" || profile === "agency");
+      const useAdvisories =
+        hostOnly !== true && hasRepoTarget && checkAdvisories && profile !== "family";
       setScanning(true);
       setError(null);
       try {
@@ -51,6 +62,8 @@ export default function App() {
           ...(target !== null ? { repoPath: target } : {}),
           ...(activePortfolio.length > 0 ? { repoPaths: activePortfolio } : {}),
           ...(hostOnly === true ? { hostOnly: true } : {}),
+          ...(useHistory ? { historyDepth: 50 } : {}),
+          ...(useAdvisories ? { checkAdvisories: true } : {}),
         });
         setReport(result);
         setProofBaseline(null);
@@ -60,12 +73,13 @@ export default function App() {
         setScanning(false);
       }
     },
-    [tab, projectPath, domains, portfolioPaths],
+    [tab, projectPath, domains, portfolioPaths, scanHistory, checkAdvisories],
   );
 
   const changeProject = useCallback(
     (path: string | null) => {
       setProjectPath(path);
+      setSelectedBaselineId(null);
       setReport(null);
       const targetProfile: Profile = tab === "family" ? "starter" : tab;
       void scan(targetProfile, path);
@@ -83,6 +97,7 @@ export default function App() {
   const selectTab = useCallback(
     (next: Tab) => {
       setTab(next);
+      setSelectedBaselineId(null);
       if (report === null || report.profile !== next) {
         void scan(next);
       }
@@ -157,6 +172,12 @@ export default function App() {
             domains={domains}
             scanning={scanning}
             error={error}
+            scanHistory={scanHistory}
+            checkAdvisories={checkAdvisories}
+            selectedBaselineId={selectedBaselineId}
+            onChangeScanHistory={setScanHistory}
+            onChangeCheckAdvisories={setCheckAdvisories}
+            onSelectBaselineId={setSelectedBaselineId}
             onSelectProject={changeProject}
             onReportUpdated={handleReportUpdated}
             onChangePortfolio={setPortfolioPaths}
@@ -180,6 +201,7 @@ export default function App() {
           report={report}
           initialFormat={exportFormat}
           {...(proofBaseline !== null ? { baselineReport: proofBaseline } : {})}
+          {...(selectedBaselineId !== null ? { baselineId: selectedBaselineId } : {})}
           {...(tab === "agency" ? { brand } : {})}
           onClose={() => setExportFormat(null)}
         />

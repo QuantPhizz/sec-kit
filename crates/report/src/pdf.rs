@@ -562,6 +562,13 @@ pub fn render_proof_pdf(
     };
 
     let digest = certificate_digest(&baseline, &current);
+    let same_minute = baseline.generated_at.strftime("%Y-%m-%d %H:%M").to_string()
+        == current.generated_at.strftime("%Y-%m-%d %H:%M").to_string();
+    let ts_fmt = if same_minute {
+        "%Y-%m-%d %H:%M:%S UTC"
+    } else {
+        "%Y-%m-%d %H:%M UTC"
+    };
 
     let payload = serde_json::json!({
         "agency_name": brand.agency_name,
@@ -577,8 +584,8 @@ pub fn render_proof_pdf(
         "after_grade": after_grade,
         "before_total": before_counts.total(),
         "after_total": after_counts.total(),
-        "before_at": baseline.generated_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
-        "after_at": current.generated_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        "before_at": baseline.generated_at.strftime(ts_fmt).to_string(),
+        "after_at": current.generated_at.strftime(ts_fmt).to_string(),
         "resolved_count": resolved_count,
         "unchanged_count": unchanged_count,
         "new_count": new_count,
@@ -808,6 +815,16 @@ fn header(canvas: &mut Canvas, theme: &Theme, title: &str, payload: &serde_json:
 /// Draw a section heading followed by a clean hairline with descender clearance.
 fn section(canvas: &mut Canvas, theme: &Theme, title: &str) {
     canvas.reserve(46.0);
+    canvas.y -= 8.0;
+    canvas.line(title, Face::Bold, 12.5, theme.primary, 16.0);
+    canvas.rule(0.75, theme.hairline);
+}
+
+/// Draw a table section heading reserving enough room for the heading, shaded
+/// column header row, and at least one data row so a table header is never
+/// orphaned at the bottom of a page.
+fn table_section(canvas: &mut Canvas, theme: &Theme, title: &str) {
+    canvas.reserve(92.0);
     canvas.y -= 8.0;
     canvas.line(title, Face::Bold, 12.5, theme.primary, 16.0);
     canvas.rule(0.75, theme.hairline);
@@ -1222,7 +1239,7 @@ fn render_blueprint(payload: &serde_json::Value) -> Vec<u8> {
         number(payload, "checks_skipped"),
     );
 
-    section(&mut canvas, &theme, "Findings");
+    table_section(&mut canvas, &theme, "Findings");
     let findings = rows(payload, "findings");
     if findings.is_empty() {
         canvas.paragraph(
@@ -1363,7 +1380,7 @@ fn render_blueprint(payload: &serde_json::Value) -> Vec<u8> {
 
     let crosswalk = rows(payload, "crosswalk");
     if !crosswalk.is_empty() {
-        section(&mut canvas, &theme, "Control Crosswalk");
+        table_section(&mut canvas, &theme, "Control Crosswalk");
         let cw_headers: &[(f32, &str)] = &[
             (64.0, "Rule"),
             (230.0, "Finding"),
@@ -1413,7 +1430,7 @@ fn render_blueprint(payload: &serde_json::Value) -> Vec<u8> {
 
     let waived = rows(payload, "waived");
     if !waived.is_empty() {
-        section(&mut canvas, &theme, "Accepted Risks");
+        table_section(&mut canvas, &theme, "Accepted Risks");
         let waived_headers: &[(f32, &str)] = &[
             (62.0, "Rule"),
             (152.0, "Finding"),
@@ -1504,7 +1521,7 @@ fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
         field(payload, "verdict_detail"),
     );
 
-    section(&mut canvas, &theme, "Outcome");
+    table_section(&mut canvas, &theme, "Outcome");
     let outcome_headers: &[(f32, &str)] = &[
         (142.0, "Profile"),
         (170.0, "Before (Baseline)"),
@@ -1603,7 +1620,7 @@ fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
 
     let resolved = rows(payload, "resolved");
     if !resolved.is_empty() {
-        section(&mut canvas, &theme, "Resolved");
+        table_section(&mut canvas, &theme, "Resolved");
         let res_headers: &[(f32, &str)] =
             &[(64.0, "Rule"), (230.0, "Finding"), (188.0, "Controls")];
         table_row(
@@ -1649,7 +1666,7 @@ fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
 
     let unscanned = rows(payload, "unscanned");
     if !unscanned.is_empty() {
-        section(&mut canvas, &theme, "Not Re-Checked (Out of Scope)");
+        table_section(&mut canvas, &theme, "Not Re-Checked (Out of Scope)");
         let out_headers: &[(f32, &str)] = &[
             (62.0, "Rule"),
             (54.0, "Severity"),
@@ -1707,7 +1724,7 @@ fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
 
     let remaining = rows(payload, "remaining");
     if !remaining.is_empty() {
-        section(&mut canvas, &theme, "Remaining");
+        table_section(&mut canvas, &theme, "Remaining");
         let rem_headers: &[(f32, &str)] = &[
             (62.0, "Rule"),
             (54.0, "Severity"),
@@ -1766,7 +1783,7 @@ fn render_proof(payload: &serde_json::Value) -> Vec<u8> {
 
     let waived = rows(payload, "waived");
     if !waived.is_empty() {
-        section(&mut canvas, &theme, "Accepted Risks");
+        table_section(&mut canvas, &theme, "Accepted Risks");
         let waived_headers: &[(f32, &str)] = &[
             (64.0, "Rule"),
             (196.0, "Finding"),
@@ -2167,6 +2184,41 @@ mod tests {
         assert!(
             !ops.contains("(Resolved)"),
             "No finding was actually resolved, so Resolved section must not appear"
+        );
+    }
+
+    #[test]
+    fn proof_pdf_shows_seconds_when_baseline_and_current_share_the_same_minute() {
+        let mut before = ScanReport::new(Profile::Pro, "host:macos");
+        before.generated_at = "2026-12-21T21:08:12Z".parse().unwrap();
+        before.push(Finding::named("MCP-002", "Hooks", Severity::Medium));
+
+        let mut after = ScanReport::new(Profile::Pro, "host:macos");
+        after.generated_at = "2026-12-21T21:08:19Z".parse().unwrap();
+
+        let bytes = render_proof_pdf(&before, &after, &BrandConfig::default()).unwrap();
+        let ops = extract_pdf_streams(&bytes);
+        assert!(
+            ops.contains("21:08:12 UTC"),
+            "expected seconds on baseline: {ops}"
+        );
+        assert!(
+            ops.contains("21:08:19 UTC"),
+            "expected seconds on current: {ops}"
+        );
+    }
+
+    #[test]
+    fn table_section_never_orphans_header_without_data_row() {
+        let mut canvas = Canvas::new("Pro".to_owned());
+        let theme = Theme::from_payload(&serde_json::json!({}));
+        // Position cursor so heading+header (46pt) would fit, but heading+header+row1 (92pt) must break.
+        canvas.y = MARGIN_BOTTOM + 70.0;
+        table_section(&mut canvas, &theme, "Control Crosswalk");
+        assert_eq!(
+            canvas.pages.len(),
+            2,
+            "table_section must break before drawing an orphaned header with no room for row 1"
         );
     }
 

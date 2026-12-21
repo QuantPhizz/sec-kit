@@ -46,6 +46,12 @@ interface Props {
   onChangePortfolio: (paths: string[]) => void;
   onChangeBrand: (brand: BrandInput) => void;
   onChangeDomains: (domains: string[]) => void;
+  scanHistory?: boolean;
+  checkAdvisories?: boolean;
+  selectedBaselineId?: string | null;
+  onChangeScanHistory?: (enabled: boolean) => void;
+  onChangeCheckAdvisories?: (enabled: boolean) => void;
+  onSelectBaselineId?: (id: string | null) => void;
   onRunScan: (domainsOverride?: string[], portfolioOverride?: string[]) => void;
   /** Re-run only the host adapter: no repository walk, no domain probes. */
   onRecheckHost: () => void;
@@ -233,6 +239,12 @@ export default function ProAgencyView({
   onChangePortfolio,
   onChangeBrand,
   onChangeDomains,
+  scanHistory = false,
+  checkAdvisories = false,
+  selectedBaselineId = null,
+  onChangeScanHistory,
+  onChangeCheckAdvisories,
+  onSelectBaselineId,
   onRunScan,
   onExport,
   onExportProof,
@@ -250,6 +262,15 @@ export default function ProAgencyView({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [insights, setInsights] = useState<PostureInsights | null>(null);
+  const [waiverTarget, setWaiverTarget] = useState<Finding | null>(null);
+  const [waiverOwner, setWaiverOwner] = useState<string>("");
+  const [waiverReason, setWaiverReason] = useState<string>("");
+  const [waiverExpires, setWaiverExpires] = useState<string>(() => {
+    const dt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
+    return dt.toISOString().slice(0, 10);
+  });
+  const [waiverScopeLocation, setWaiverScopeLocation] = useState<boolean>(true);
+  const [waiverError, setWaiverError] = useState<string | null>(null);
 
   // One posture fetch serves both the plan cards and the Findings Inspector, so
   // a re-scan never issues two identical IPC calls.
@@ -257,7 +278,11 @@ export default function ProAgencyView({
     let alive = true;
     void (async () => {
       try {
-        const res = await getPostureInsights({ profile: mode, currentReport: report });
+        const res = await getPostureInsights({
+          profile: mode,
+          currentReport: report,
+          baselineId: selectedBaselineId,
+        });
         if (alive) setInsights(res);
       } catch {
         // Guides are additive; a failure must not break the findings list.
@@ -267,7 +292,7 @@ export default function ProAgencyView({
     return () => {
       alive = false;
     };
-  }, [mode, report]);
+  }, [mode, report, selectedBaselineId]);
 
   const guideByRule = useMemo(() => {
     const map = new Map<string, OsGuide>();
@@ -428,6 +453,57 @@ export default function ProAgencyView({
     }
   }
 
+  function openWaiverModal(finding: Finding): void {
+    setWaiverTarget(finding);
+    setWaiverReason("");
+    setWaiverError(null);
+    setWaiverScopeLocation(finding.location !== null && finding.location !== "");
+  }
+
+  async function submitWaiver(): Promise<void> {
+    if (waiverTarget === null || projectPath === null) return;
+    if (waiverOwner.trim() === "" || waiverReason.trim() === "" || waiverExpires.trim() === "") {
+      setWaiverError("Owner, expiry date (YYYY-MM-DD), and reason are all required.");
+      return;
+    }
+    setBusy(true);
+    setWaiverError(null);
+    setRemError(null);
+    try {
+      const locationGlob =
+        waiverScopeLocation && waiverTarget.location !== null && waiverTarget.location !== ""
+          ? waiverTarget.location.replace(/:\d+$/, "")
+          : null;
+      const result = await applyRemediation({
+        actionIds: ["waiver-manager"],
+        userConfirmed: true,
+        profile: mode === "agency" ? "agency" : "pro",
+        repoPath: projectPath,
+        verify: true,
+        waiverDraft: {
+          rule_id: waiverTarget.rule_id,
+          location_glob: locationGlob,
+          reason: waiverReason.trim(),
+          owner: waiverOwner.trim(),
+          expires_on: waiverExpires.trim(),
+        },
+      });
+      setManifest(result.manifest);
+      const verification = result.verification ?? null;
+      if (verification !== null) {
+        onReportUpdated?.(verification.post_report, verification.before_report ?? null);
+      }
+      setNotice(
+        `Recorded waiver for ${waiverTarget.rule_id} until ${waiverExpires.trim()} in .sec-kit.toml (rollback snapshot ${result.manifest.snapshot_id}).`,
+      );
+      setWaiverTarget(null);
+    } catch (caught) {
+      setWaiverError(toUiError(caught).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function toggleAction(actionId: string): void {
     setSelectedActions((current) =>
       current.includes(actionId)
@@ -524,6 +600,35 @@ export default function ProAgencyView({
               className="mt-2 w-full rounded border border-shield-line bg-shield-panel px-2.5 py-1.5 font-mono text-xs text-shield-text placeholder:text-shield-muted"
             />
           </div>
+        </div>
+
+        <div className="flex flex-wrap gap-4 rounded-lg border border-shield-line bg-shield-bg px-3 py-2.5 text-xs">
+          <label className="flex items-center gap-2 text-shield-text">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-blue-600"
+              checked={scanHistory}
+              disabled={scanning || (projectPath === null && portfolioPaths.length === 0)}
+              onChange={(event) => onChangeScanHistory?.(event.target.checked)}
+            />
+            <span>
+              Scan git history for deleted secrets (<span className="font-mono">SECRET-005</span> ·
+              last 50 commits)
+            </span>
+          </label>
+          <label className="flex items-center gap-2 text-shield-text">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-blue-600"
+              checked={checkAdvisories}
+              disabled={scanning || (projectPath === null && portfolioPaths.length === 0)}
+              onChange={(event) => onChangeCheckAdvisories?.(event.target.checked)}
+            />
+            <span>
+              Check OSV advisories (<span className="font-mono">SUPPLY-003</span> · sends package
+              names/versions over Rust TLS)
+            </span>
+          </label>
         </div>
 
         {scanError !== null && (
@@ -795,6 +900,8 @@ export default function ProAgencyView({
         brand={brand}
         scanning={scanning}
         insights={insights}
+        selectedBaselineId={selectedBaselineId}
+        {...(onSelectBaselineId !== undefined ? { onSelectBaselineId } : {})}
         onChangePortfolio={onChangePortfolio}
         onChangeBrand={onChangeBrand}
         onRunPortfolioScan={(paths) => onRunScan(undefined, paths)}
@@ -844,9 +951,21 @@ export default function ProAgencyView({
                       </span>
                       <span className="text-sm font-semibold">{finding.title}</span>
                     </div>
-                    <span className="rounded bg-shield-bg px-2 py-0.5 text-xs text-shield-muted">
-                      {domainLabel(finding.domain)}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-shield-bg px-2 py-0.5 text-xs text-shield-muted">
+                        {domainLabel(finding.domain)}
+                      </span>
+                      {projectPath !== null && finding.rule_id !== "POLICY-001" && (
+                        <button
+                          type="button"
+                          className="rounded border border-shield-line px-2 py-0.5 text-xs font-semibold text-shield-muted hover:bg-shield-line hover:text-shield-text disabled:opacity-50"
+                          disabled={busy}
+                          onClick={() => openWaiverModal(finding)}
+                        >
+                          Accept Risk / Waive
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {finding.plain_summary !== "" && (
@@ -933,6 +1052,105 @@ export default function ProAgencyView({
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {waiverTarget !== null && (
+        <div className="fixed inset-0 flex items-center justify-center bg-black/70 p-6">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="waiver-modal-title"
+            className="w-full max-w-lg rounded-2xl border border-shield-line bg-shield-panel p-6"
+          >
+            <h2 id="waiver-modal-title" className="text-lg font-bold">
+              Accept Risk — {waiverTarget.rule_id}
+            </h2>
+            <p className="mt-1 text-sm text-shield-muted">{waiverTarget.title}</p>
+            <p className="mt-2 text-xs text-shield-muted">
+              Appends an expiring <span className="font-mono">[[waiver]]</span> entry to{" "}
+              <span className="font-mono">.sec-kit.toml</span> inside an undoable rollback snapshot.
+              Expired waivers automatically re-activate and raise{" "}
+              <span className="font-mono">POLICY-001</span>.
+            </p>
+
+            <div className="mt-4 space-y-3 text-xs">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-shield-muted">Owner</span>
+                  <input
+                    type="text"
+                    value={waiverOwner}
+                    placeholder="e.g. platform-sec"
+                    onChange={(event) => setWaiverOwner(event.target.value)}
+                    className="mt-1 w-full rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1.5 text-xs text-shield-text"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-shield-muted">Expires on (YYYY-MM-DD)</span>
+                  <input
+                    type="date"
+                    value={waiverExpires}
+                    onChange={(event) => setWaiverExpires(event.target.value)}
+                    className="mt-1 w-full rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1.5 font-mono text-xs text-shield-text"
+                  />
+                </label>
+              </div>
+
+              {waiverTarget.location !== null && waiverTarget.location !== "" && (
+                <label className="flex items-center gap-2 text-shield-text">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-blue-600"
+                    checked={waiverScopeLocation}
+                    onChange={(event) => setWaiverScopeLocation(event.target.checked)}
+                  />
+                  <span>
+                    Limit waiver to{" "}
+                    <span className="font-mono">
+                      {waiverTarget.location.replace(/:\d+$/, "")}
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              <label className="block">
+                <span className="text-shield-muted">Justification / compensating control</span>
+                <textarea
+                  rows={3}
+                  value={waiverReason}
+                  placeholder="Why is this risk accepted and what compensating control mitigates it?"
+                  onChange={(event) => setWaiverReason(event.target.value)}
+                  className="mt-1 w-full rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1.5 text-xs text-shield-text"
+                />
+              </label>
+            </div>
+
+            {waiverError !== null && (
+              <p className="mt-3 rounded-lg border border-shield-bad bg-red-950/40 p-2.5 text-xs text-red-200">
+                {waiverError}
+              </p>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn-quiet text-xs"
+                onClick={() => setWaiverTarget(null)}
+                disabled={busy}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                onClick={() => void submitWaiver()}
+                disabled={busy}
+              >
+                {busy ? "Recording…" : "Record Expiring Waiver"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>

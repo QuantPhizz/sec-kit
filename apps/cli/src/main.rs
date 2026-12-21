@@ -171,6 +171,10 @@ struct UpdateArgs {
     /// Refuse all network access.
     #[arg(long)]
     offline: bool,
+    /// Require keyless Sigstore provenance verification (`cosign verify-blob`)
+    /// on `SHA256SUMS.txt.sigstore.json` pinned to GitHub Actions OIDC.
+    #[arg(long)]
+    verify_provenance: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -752,8 +756,41 @@ async fn update_cli(args: UpdateArgs) -> Result<bool> {
             );
             if args.check {
                 println!("Asset: {}", candidate.asset_name);
+                if args.verify_provenance {
+                    println!(
+                        "Provenance bundle: {}",
+                        if candidate.sigstore_url.is_some() {
+                            "SHA256SUMS.txt.sigstore.json attached"
+                        } else {
+                            "missing on this release"
+                        }
+                    );
+                    println!(
+                        "Local cosign: {}",
+                        if update::cosign_available() {
+                            "available on PATH"
+                        } else {
+                            "NOT installed (required when running with --verify-provenance)"
+                        }
+                    );
+                }
                 println!("Re-run `sec-kit update` without --check to install.");
                 return Ok(false);
+            }
+
+            if args.verify_provenance {
+                if candidate.sigstore_url.is_none() {
+                    bail!(
+                        "--verify-provenance requested, but release {} has no SHA256SUMS.txt.sigstore.json bundle. Nothing was changed.",
+                        candidate.tag
+                    );
+                }
+                if !update::cosign_available() {
+                    bail!(
+                        "--verify-provenance requires `cosign` on PATH, but it was not found. \
+                         Install cosign (e.g. `brew install cosign`) or re-run without --verify-provenance."
+                    );
+                }
             }
 
             let staging = update::private_staging_dir()?;
@@ -763,6 +800,23 @@ async fn update_cli(args: UpdateArgs) -> Result<bool> {
             println!("Downloading {}", candidate.asset_name);
             update::download(&candidate.asset_url, &archive).await?;
             update::download(&candidate.sums_url, &sums_path).await?;
+
+            // 0. Optional keyless Sigstore provenance verification on SHA256SUMS.txt
+            //    before trusting the checksums inside it.
+            let provenance_report = if args.verify_provenance {
+                let bundle_url = candidate
+                    .sigstore_url
+                    .as_deref()
+                    .context("missing Sigstore bundle URL")?;
+                let bundle_path = staging.join("SHA256SUMS.txt.sigstore.json");
+                update::download(bundle_url, &bundle_path).await?;
+                Some(update::verify_sigstore_provenance(
+                    &sums_path,
+                    &bundle_path,
+                )?)
+            } else {
+                None
+            };
 
             // 1. Authenticate the bytes against the published checksum.
             let sums = std::fs::read_to_string(&sums_path)?;
@@ -785,7 +839,12 @@ async fn update_cli(args: UpdateArgs) -> Result<bool> {
 
             // 3. Platform signature, after the digest check.
             let signature = update::verify_platform_signature(&extracted)?;
-            update::report_signature_assurance(&signature);
+            if let Some(prov) = provenance_report {
+                update::report_signature_assurance(&prov);
+                println!("Platform check: {}", signature.detail);
+            } else {
+                update::report_signature_assurance(&signature);
+            }
 
             // 4. Atomic swap next to the running executable.
             let current_exe =

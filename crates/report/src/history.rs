@@ -123,6 +123,38 @@ fn is_same_instant(recorded: Timestamp, current: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Validate a history snapshot ID strictly so path traversal is unrepresentable.
+pub fn is_valid_history_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Load a specific recorded scan report by its snapshot ID for `profile`.
+///
+/// Rejects invalid IDs (path traversal, slashes, control chars) before touching disk.
+pub fn load_report_by_id(profile: Profile, id: &str) -> Result<Option<ScanReport>> {
+    load_report_by_id_at(&default_root(), profile, id)
+}
+
+pub fn load_report_by_id_at(root: &Path, profile: Profile, id: &str) -> Result<Option<ScanReport>> {
+    if !is_valid_history_id(id) {
+        return Ok(None);
+    }
+    let path = root.join(profile.as_str()).join(format!("{id}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes =
+        fs::read(&path).with_context(|| format!("cannot read history entry {}", path.display()))?;
+    let report: ScanReport = serde_json::from_slice(&bytes)
+        .with_context(|| format!("corrupt history entry {}", path.display()))?;
+    Ok(Some(report))
+}
+
 /// Load the previous scan report for drift comparison (second-most-recent if
 /// `current` was just recorded, or most-recent otherwise) and the earliest
 /// baseline report for Before -> After Remediation Proof PDFs.
@@ -317,6 +349,22 @@ mod tests {
         .unwrap();
         assert_eq!(prev_repo.unwrap().findings.len(), 1);
         assert_eq!(base_repo.unwrap().findings.len(), 1);
+
+        // Explicit snapshot ID lookup loads the exact report and refuses traversal.
+        let exact = load_report_by_id_at(&root, Profile::Pro, &p1.id)
+            .unwrap()
+            .expect("snapshot p1 should load");
+        assert_eq!(exact.findings.len(), 1);
+        assert!(
+            load_report_by_id_at(&root, Profile::Pro, "../pro/secret")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_report_by_id_at(&root, Profile::Pro, "does-not-exist")
+                .unwrap()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

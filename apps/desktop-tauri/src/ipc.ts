@@ -240,6 +240,10 @@ export async function runScan(input: {
   domains: string[];
   /** Re-run only the host adapter ("Re-check Now"). Skips the repo walk. */
   hostOnly?: boolean;
+  /** Opt-in git history depth for SECRET-005 deleted-secret scan (Pro+ only). */
+  historyDepth?: number;
+  /** Opt-in OSV vulnerability query for SUPPLY-003 (Starter+ only). */
+  checkAdvisories?: boolean;
 }): Promise<ScanReport> {
   return invoke<ScanReport>("run_scan", {
     request: {
@@ -248,6 +252,8 @@ export async function runScan(input: {
       repo_paths: input.repoPaths ?? [],
       domains: input.domains,
       host_only: input.hostOnly ?? null,
+      history_depth: input.historyDepth ?? null,
+      check_advisories: input.checkAdvisories ?? null,
     },
   });
 }
@@ -310,6 +316,7 @@ export async function exportReport(input: {
   destPath: string;
   brand?: BrandInput;
   baselineReport?: ScanReport;
+  baselineId?: string;
 }): Promise<ExportResult> {
   return invoke<ExportResult>("export_report", {
     request: {
@@ -318,6 +325,7 @@ export async function exportReport(input: {
       dest_path: input.destPath,
       brand: input.brand ?? null,
       baseline_report: input.baselineReport ?? null,
+      baseline_id: input.baselineId ?? null,
     },
   });
 }
@@ -337,11 +345,13 @@ export async function openSystemSetting(
 export async function getPostureInsights(input: {
   profile: Profile;
   currentReport?: ScanReport | null;
+  baselineId?: string | null;
 }): Promise<PostureInsights> {
   return invoke<PostureInsights>("get_posture_insights", {
     request: {
       profile: input.profile,
       current_report: input.currentReport ?? null,
+      baseline_id: input.baselineId ?? null,
     },
   });
 }

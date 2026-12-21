@@ -14,7 +14,9 @@ use sec_kit_os_adapters::guard::{self, GuardStatus};
 use sec_kit_remediate::snapshot::{self, SnapshotManifest};
 use sec_kit_remediate::solutions::{self, FixSnippet};
 use sec_kit_remediate::{PlannedAction, apply_all, plan_all};
-use sec_kit_repo_audit::{RepoAuditOptions, ai_stack, audit_repo};
+use sec_kit_repo_audit::{
+    RepoAuditOptions, advisories, ai_stack, audit_repo, history as git_history,
+};
 #[cfg(feature = "pdf")]
 use sec_kit_report::pdf;
 use sec_kit_report::{crosswalk, drift, grade_for, history};
@@ -78,6 +80,12 @@ pub struct RunScanRequest {
     /// probes external domains.
     #[serde(default)]
     pub host_only: Option<bool>,
+    /// Opt-in git history depth for `SECRET-005` deleted-secret scanning (Pro+ only).
+    #[serde(default)]
+    pub history_depth: Option<usize>,
+    /// Opt-in OSV vulnerability query for `SUPPLY-003` (Starter+ only; sends package names/versions).
+    #[serde(default)]
+    pub check_advisories: Option<bool>,
 }
 
 /// `preview_remediation` request.
@@ -210,6 +218,10 @@ pub struct ExportReportRequest {
     pub brand: Option<BrandInput>,
     #[serde(default)]
     pub baseline_report: Option<ScanReport>,
+    /// Optional recorded local history snapshot ID to use as the baseline for
+    /// Proof PDF / HTML drift when `baseline_report` is not explicitly supplied.
+    #[serde(default)]
+    pub baseline_id: Option<String>,
 }
 
 /// `export_report` response.
@@ -256,6 +268,9 @@ pub struct PostureInsightsRequest {
     pub profile: Profile,
     #[serde(default)]
     pub current_report: Option<ScanReport>,
+    /// Optional local history snapshot ID to compute drift against instead of the latest prior scan.
+    #[serde(default)]
+    pub baseline_id: Option<String>,
 }
 
 /// Compact drift summary between the current scan and the previous recorded scan,
@@ -372,6 +387,19 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
     let started = Instant::now();
     let profile = request.profile;
 
+    // Validate opt-in deep-scan tier boundaries before doing any work.
+    if request.history_depth.is_some() && !profile.includes(Profile::Pro) {
+        return Err(UiError::forbidden(
+            "git history secret scanning requires the pro profile or higher",
+        ));
+    }
+    let check_advisories = request.check_advisories.unwrap_or(false);
+    if check_advisories && !profile.allows_network_probes() {
+        return Err(UiError::forbidden(
+            "OSV advisory checks are refused for the family profile",
+        ));
+    }
+
     // "Re-check Now" path: the host adapter alone. Deliberately returns before
     // any repository walk or domain probe so a UI refresh stays fast and offline.
     if request.host_only.unwrap_or(false) {
@@ -441,6 +469,50 @@ pub async fn run_scan(request: RunScanRequest) -> Result<ScanReport, UiError> {
             &mut report,
             audit_repo(root, profile, &RepoAuditOptions::default()),
         );
+
+        // Opt-in SECRET-005: bounded deleted-secret git history scan (Pro+ only).
+        if let Some(raw_depth) = request.history_depth {
+            let depth = raw_depth.clamp(1, 500);
+            if let Some(scan) = git_history::scan_history(root, depth) {
+                report.checks_run += 1;
+                if scan.truncated {
+                    report.push_error(format!(
+                        "git history for {} was truncated at the 16 MiB diff cap",
+                        root.display()
+                    ));
+                }
+                let active: std::collections::BTreeSet<String> = report
+                    .findings
+                    .iter()
+                    .filter(|finding| {
+                        matches!(
+                            finding.rule_id.as_str(),
+                            "SECRET-001" | "SECRET-002" | "SECRET-003" | "SECRET-004"
+                        )
+                    })
+                    .filter_map(|finding| finding.location.as_deref())
+                    .map(|loc| loc.split(':').next().unwrap_or(loc).to_owned())
+                    .collect();
+                report
+                    .findings
+                    .extend(git_history::findings_from_scan(&scan, &active));
+            }
+        }
+
+        // Opt-in SUPPLY-003: Rust-only OSV batch advisory query (Starter+ only).
+        if check_advisories {
+            report.checks_run += 1;
+            let packages = advisories::collect_packages(root);
+            if !packages.is_empty() {
+                match query_osv_desktop(&packages).await {
+                    Ok(matches) => report
+                        .findings
+                        .extend(advisories::findings_from_matches(&matches)),
+                    Err(error) => report.push_error(format!("advisories: {error}")),
+                }
+            }
+        }
+
         targets.push(format!("repo:{}", root.display()));
     }
 
@@ -690,7 +762,12 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
                 .brand
                 .map(BrandInput::into_brand_config)
                 .unwrap_or_default();
-            let baseline = request.baseline_report.map(|report| report.sanitized());
+            let baseline = resolve_export_baseline(
+                &report,
+                request.baseline_report,
+                request.baseline_id.as_deref(),
+                false,
+            )?;
             let drift = baseline.as_ref().map(|base| drift::drift(&report, base));
             sec_kit_report::to_html(&report, &brand, drift.as_ref()).into_bytes()
         }
@@ -700,19 +777,13 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
                 .brand
                 .map(BrandInput::into_brand_config)
                 .unwrap_or_default();
-            let baseline = match request.baseline_report {
-                Some(explicit) => explicit.sanitized(),
-                None => {
-                    let cur_ts = report.generated_at.to_string();
-                    let (_, base) = history::load_previous_and_baseline_for_target(
-                        report.profile,
-                        &report.target,
-                        Some(&cur_ts),
-                    )
-                    .unwrap_or((None, None));
-                    base.unwrap_or_else(|| report.clone())
-                }
-            };
+            let baseline = resolve_export_baseline(
+                &report,
+                request.baseline_report,
+                request.baseline_id.as_deref(),
+                true,
+            )?
+            .unwrap_or_else(|| report.clone());
             pdf::render_proof_pdf(&baseline, &report, &brand).map_err(UiError::from)?
         }
         #[cfg(not(feature = "pdf"))]
@@ -735,6 +806,70 @@ pub fn export_report(request: ExportReportRequest) -> Result<ExportResult, UiErr
         format: request.format,
         bytes: bytes.len() as u64,
     })
+}
+
+/// Resolve an export baseline in strict priority order:
+/// 1. Explicit `baseline_report` passed by the caller (e.g. from `Apply & Verify`),
+/// 2. Explicit `baseline_id` selected in the Baseline Picker (validated against traversal),
+/// 3. Optional auto-fallback to earliest matching-target scan in local history.
+fn resolve_export_baseline(
+    report: &ScanReport,
+    explicit: Option<ScanReport>,
+    baseline_id: Option<&str>,
+    fallback_to_history: bool,
+) -> Result<Option<ScanReport>, UiError> {
+    if let Some(base) = explicit {
+        return Ok(Some(base.sanitized()));
+    }
+    if let Some(raw_id) = baseline_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !history::is_valid_history_id(raw_id) {
+            return Err(UiError::invalid("invalid baseline_id"));
+        }
+        let loaded = history::load_report_by_id(report.profile, raw_id)
+            .map_err(UiError::from)?
+            .ok_or_else(|| UiError::invalid("requested baseline_id was not found"))?;
+        return Ok(Some(loaded.sanitized()));
+    }
+    if fallback_to_history {
+        let cur_ts = report.generated_at.to_string();
+        let (_, base) = history::load_previous_and_baseline_for_target(
+            report.profile,
+            &report.target,
+            Some(&cur_ts),
+        )
+        .unwrap_or((None, None));
+        return Ok(base);
+    }
+    Ok(None)
+}
+
+/// Rust-only OSV `querybatch` helper invoked only when the user opts into
+/// `check_advisories` on `Starter+` profiles (never from WebView).
+async fn query_osv_desktop(
+    packages: &[advisories::AdvisoryPackage],
+) -> anyhow::Result<Vec<advisories::AdvisoryMatch>> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("sec-kit/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let mut matches = Vec::new();
+    for chunk in packages.chunks(advisories::MAX_BATCH) {
+        let body = advisories::batch_request(chunk);
+        let payload = serde_json::to_string(&body)?;
+        let response = client
+            .post(advisories::OSV_BATCH_URL)
+            .header("Content-Type", "application/json")
+            .body(payload)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!("OSV returned HTTP {}", response.status());
+        }
+        let text = response.text().await?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        matches.extend(advisories::parse_osv_response(chunk, &value));
+    }
+    Ok(matches)
 }
 
 /// Resolve the project folder a remediation should target.
@@ -951,7 +1086,18 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
             Some(&cur_ts),
         )
         .unwrap_or((None, None));
-        prev.map(|previous| {
+        let explicit_baseline = request
+            .baseline_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                history::load_report_by_id(request.profile, id)
+                    .ok()
+                    .flatten()
+            });
+        let compare_target = explicit_baseline.or(prev);
+        compare_target.map(|previous| {
             let d = drift::drift(cur, &previous);
             let (new_count, resolved_count, unchanged_count) = d.counts();
             let unscanned_count = d.unscanned_findings.len();
@@ -967,7 +1113,7 @@ pub fn get_posture_insights(request: PostureInsightsRequest) -> Result<PostureIn
                 resolved_count,
                 unchanged_count,
                 unscanned_count,
-                has_baseline_for_proof: base.is_some(),
+                has_baseline_for_proof: base.is_some() || request.baseline_id.is_some(),
                 new_findings: d
                     .new_findings
                     .into_iter()
@@ -1347,6 +1493,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: Some(true),
+            history_depth: None,
+            check_advisories: None,
         }))
         .expect("host-only scan should succeed");
 
@@ -1639,6 +1787,7 @@ mod tests {
             dest_path: String::new(),
             brand: None,
             baseline_report: None,
+            baseline_id: None,
         };
         assert_eq!(
             export_report(base.clone()).unwrap_err().code,
@@ -1674,6 +1823,7 @@ mod tests {
             dest_path: destination.display().to_string(),
             brand: None,
             baseline_report: None,
+            baseline_id: None,
         })
         .unwrap();
 
@@ -1700,6 +1850,7 @@ mod tests {
             dest_path: destination.display().to_string(),
             brand: None,
             baseline_report: None,
+            baseline_id: None,
         })
         .unwrap();
 
@@ -1724,6 +1875,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         };
         let report = tauri_block_on(run_scan(request)).expect("scan should succeed");
         let json = serde_json::to_string(&report).unwrap();
@@ -1766,6 +1919,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         }));
 
         // SAFETY: restores the value captured under the same lock.
@@ -1825,6 +1980,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         }));
 
         // SAFETY: restore process-global state under the same lock.
@@ -1889,6 +2046,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         }));
 
         // SAFETY: restore under the same lock.
@@ -1958,6 +2117,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         }))
         .expect("scan should succeed");
         assert!(
@@ -2093,6 +2254,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         };
         let report = tauri_block_on(run_scan(request)).unwrap();
         assert!(!report.target.contains("ai-stack"));
@@ -2113,6 +2276,8 @@ mod tests {
             repo_paths: Vec::new(),
             domains: Vec::new(),
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
         assert_eq!(error.code, "invalid_request");
@@ -2127,9 +2292,63 @@ mod tests {
             repo_paths: Vec::new(),
             domains: vec!["example.com".to_owned()],
             host_only: None,
+            history_depth: None,
+            check_advisories: None,
         };
         let error = tauri_block_on(run_scan(request)).unwrap_err();
         assert_eq!(error.code, "forbidden");
+    }
+
+    #[test]
+    fn run_scan_enforces_tier_gates_for_history_and_advisories() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let starter_history = RunScanRequest {
+            profile: Profile::Starter,
+            repo_path: None,
+            repo_paths: Vec::new(),
+            domains: Vec::new(),
+            host_only: None,
+            history_depth: Some(50),
+            check_advisories: None,
+        };
+        assert_eq!(
+            tauri_block_on(run_scan(starter_history)).unwrap_err().code,
+            "forbidden"
+        );
+
+        let family_advisories = RunScanRequest {
+            profile: Profile::Family,
+            repo_path: None,
+            repo_paths: Vec::new(),
+            domains: Vec::new(),
+            host_only: None,
+            history_depth: None,
+            check_advisories: Some(true),
+        };
+        assert_eq!(
+            tauri_block_on(run_scan(family_advisories))
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+    }
+
+    #[test]
+    fn export_report_rejects_path_traversal_in_baseline_id() {
+        let workspace = temp_workspace("baseline-traversal");
+        let dest = workspace.join("out.html");
+        let report = ScanReport::new(Profile::Pro, "host:macos");
+        let err = export_report(ExportReportRequest {
+            report,
+            format: ReportFormat::Html,
+            dest_path: dest.display().to_string(),
+            brand: None,
+            baseline_report: None,
+            baseline_id: Some("../secret".to_owned()),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[cfg(target_os = "macos")]

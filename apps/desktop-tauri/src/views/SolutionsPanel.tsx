@@ -25,6 +25,8 @@ interface Props {
   onChangeBrand: (brand: BrandInput) => void;
   onRunPortfolioScan: (paths: string[]) => void;
   onExportProof: () => void;
+  selectedBaselineId?: string | null;
+  onSelectBaselineId?: (id: string | null) => void;
   /** Fetched by the parent so the Findings Inspector can reuse it. */
   insights?: PostureInsights | null;
 }
@@ -76,6 +78,8 @@ export default function SolutionsPanel({
   onChangeBrand,
   onRunPortfolioScan,
   onExportProof,
+  selectedBaselineId,
+  onSelectBaselineId,
   insights: providedInsights,
 }: Props) {
   const [fetchedInsights, setFetchedInsights] = useState<PostureInsights | null>(null);
@@ -117,6 +121,21 @@ export default function SolutionsPanel({
     () => sparklinePoints(insights?.history ?? []),
     [insights?.history],
   );
+
+  // Prior scans matching the active report's target scope (newest first) for the Baseline Picker.
+  const matchingBaselines = useMemo(() => {
+    if (!report) return [];
+    const curMs = Date.parse(report.generated_at);
+    return (insights?.history ?? [])
+      .filter((pt) => {
+        if (pt.target !== report.target) return false;
+        const ptMs = Date.parse(pt.generated_at);
+        if (!Number.isNaN(curMs) && !Number.isNaN(ptMs) && ptMs === curMs) return false;
+        return pt.generated_at !== report.generated_at;
+      })
+      .slice()
+      .reverse();
+  }, [insights?.history, report]);
 
   const activeSnippet = useMemo(() => {
     const list = insights?.fix_snippets ?? [];
@@ -243,7 +262,28 @@ export default function SolutionsPanel({
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {matchingBaselines.length > 0 && onSelectBaselineId !== undefined && (
+            <label className="flex items-center gap-2 text-xs text-shield-muted">
+              <span>Baseline:</span>
+              <select
+                aria-label="Baseline snapshot for drift and Proof PDF"
+                value={selectedBaselineId ?? ""}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  onSelectBaselineId(next === "" ? null : next);
+                }}
+                className="rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1 text-xs text-shield-text"
+              >
+                <option value="">Auto (earliest matching scan)</option>
+                {matchingBaselines.map((pt) => (
+                  <option key={pt.id} value={pt.id}>
+                    {pt.generated_at.slice(0, 16).replace("T", " ")} UTC · Grade {pt.grade} ({pt.total})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {insights?.drift !== null &&
             insights?.drift !== undefined &&
             ((insights.drift.new_findings?.length ?? 0) > 0 ||
@@ -264,16 +304,14 @@ export default function SolutionsPanel({
           >
             Export GitHub Actions CI Gate (.yml)
           </button>
-          {mode === "agency" && (
-            <button
-              type="button"
-              className="btn-primary text-xs"
-              onClick={onExportProof}
-              disabled={report === null}
-            >
-              Export Before → After Proof PDF
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn-primary text-xs"
+            onClick={onExportProof}
+            disabled={report === null}
+          >
+            Export Before → After Proof PDF
+          </button>
         </div>
 
         {showDriftDiff && insights?.drift !== null && insights?.drift !== undefined && (

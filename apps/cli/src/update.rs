@@ -33,6 +33,10 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 pub const REPO: &str = "QuantPhizz/sec-kit";
+/// Pinned Sigstore certificate identity pattern matching the official release workflow.
+pub const PROVENANCE_IDENTITY_REGEXP: &str = "https://github.com/QuantPhizz/sec-kit/.*";
+/// Pinned GitHub Actions OIDC issuer for keyless Sigstore verification.
+pub const PROVENANCE_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
 const API_RELEASES: &str = "https://api.github.com/repos/QuantPhizz/sec-kit/releases?per_page=20";
 const RELEASES_PAGE: &str = "https://github.com/QuantPhizz/sec-kit/releases";
 
@@ -544,14 +548,72 @@ fn verify_windows_signature(candidate: &Path) -> Result<SignatureReport> {
     })
 }
 
+/// True when `cosign` is installed and executable on PATH.
+pub fn cosign_available() -> bool {
+    run_helper("cosign", &["version"]).is_ok_and(|out| out.status.success())
+}
+
+/// Build the exact pinned argument slice passed to `cosign verify-blob`.
+pub fn cosign_verify_args(sums_path: &Path, bundle_path: &Path) -> Vec<String> {
+    vec![
+        "verify-blob".to_owned(),
+        "--bundle".to_owned(),
+        bundle_path.display().to_string(),
+        "--certificate-identity-regexp".to_owned(),
+        PROVENANCE_IDENTITY_REGEXP.to_owned(),
+        "--certificate-oidc-issuer".to_owned(),
+        PROVENANCE_OIDC_ISSUER.to_owned(),
+        sums_path.display().to_string(),
+    ]
+}
+
+/// Verify `SHA256SUMS.txt` against its keyless Sigstore bundle using `cosign`,
+/// pinned strictly to `QuantPhizz/sec-kit` + GitHub Actions OIDC.
+///
+/// Fails closed if `cosign` is missing or verification does not succeed.
+pub fn verify_sigstore_provenance(sums_path: &Path, bundle_path: &Path) -> Result<SignatureReport> {
+    if !sums_path.is_file() {
+        bail!("checksum file missing: {}", sums_path.display());
+    }
+    if !bundle_path.is_file() {
+        bail!("Sigstore bundle missing: {}", bundle_path.display());
+    }
+    if !cosign_available() {
+        bail!(
+            "--verify-provenance requires `cosign` on PATH, but it was not found. \
+             Install cosign (e.g. `brew install cosign`) or re-run without --verify-provenance."
+        );
+    }
+
+    let args = cosign_verify_args(sums_path, bundle_path);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_helper("cosign", &arg_refs)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!(
+            "Sigstore provenance verification failed for {}: {detail}\n\
+             Nothing was changed.",
+            sums_path.display()
+        );
+    }
+
+    Ok(SignatureReport {
+        assurance: Assurance::Attributed,
+        detail: format!(
+            "Sigstore keyless provenance verified (cosign verify-blob pinned to {PROVENANCE_IDENTITY_REGEXP} via GitHub Actions OIDC)"
+        ),
+    })
+}
+
 /// Linux has no platform code-signing check the updater can rely on.
 fn verify_linux_signature() -> SignatureReport {
-    let cosign = run_helper("cosign", &["version"]).is_ok();
+    let cosign = cosign_available();
     SignatureReport {
         assurance: Assurance::Transport,
         detail: if cosign {
-            "sha256 over TLS only (`cosign` is present but the Sigstore bundle is not \
-             yet verified by this build)"
+            "sha256 over TLS only (`cosign` is present; re-run with `--verify-provenance` to verify the Sigstore bundle)"
                 .to_owned()
         } else {
             "sha256 over TLS only (no `cosign` on PATH)".to_owned()
@@ -746,6 +808,30 @@ TeamIdentifier=TEAMID123";
         assert!(is_strictly_newer("0.6.0", "0.5.0"));
         assert!(is_strictly_newer("v0.10.0", "0.9.9"));
         assert!(!is_strictly_newer("not-a-version", "0.5.0"));
+    }
+
+    #[test]
+    fn cosign_verify_args_pin_repo_identity_and_github_oidc_issuer() {
+        let args = cosign_verify_args(
+            Path::new("/tmp/SHA256SUMS.txt"),
+            Path::new("/tmp/SHA256SUMS.txt.sigstore.json"),
+        );
+        assert_eq!(args[0], "verify-blob");
+        assert!(args.contains(&"--certificate-identity-regexp".to_owned()));
+        assert!(args.contains(&PROVENANCE_IDENTITY_REGEXP.to_owned()));
+        assert!(args.contains(&"--certificate-oidc-issuer".to_owned()));
+        assert!(args.contains(&PROVENANCE_OIDC_ISSUER.to_owned()));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn verify_sigstore_provenance_fails_closed_when_files_are_missing() {
+        let err = verify_sigstore_provenance(
+            Path::new("/nonexistent/SHA256SUMS.txt"),
+            Path::new("/nonexistent/SHA256SUMS.txt.sigstore.json"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("checksum file missing"));
     }
 
     #[test]
