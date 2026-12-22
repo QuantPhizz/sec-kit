@@ -3983,6 +3983,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "sec-kit-core",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tracing",

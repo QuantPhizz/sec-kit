@@ -6,6 +6,8 @@
 pub mod dns;
 pub mod headers;
 pub mod local_ai;
+pub mod osv;
+pub mod releases;
 pub mod target;
 pub mod tls;
 
