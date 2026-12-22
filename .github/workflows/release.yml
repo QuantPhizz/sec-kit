@@ -47,7 +47,7 @@ jobs:
       is_prerelease: ${{ steps.release_policy.outputs.is_prerelease }}
       allow_unsigned: ${{ steps.release_policy.outputs.allow_unsigned }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Determine release signing policy
         id: release_policy
@@ -86,10 +86,10 @@ jobs:
 
           echo "Release policy: ref_type=$REF_TYPE ref=$REF_NAME is_stable_tag=$is_stable_tag is_prerelease=$is_prerelease allow_unsigned=$allow_unsigned"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -124,16 +124,16 @@ jobs:
       # Both legs derive this from the same policy, so the value is identical either way.
       signed: ${{ steps.signing.outputs.signed }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # One cache per architecture: both matrix legs otherwise resolve to the same
           # job-based key and overwrite each other on every run.
           shared-key: macos-${{ matrix.arch_label }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -323,7 +323,7 @@ jobs:
           mv "$RUNNER_TEMP/SHA256SUMS-macos-${{ matrix.arch_label }}.txt" "dist/SHA256SUMS-macos-${{ matrix.arch_label }}.txt"
           ls -la dist
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-${{ matrix.arch_label }}
           path: dist/*
@@ -337,10 +337,10 @@ jobs:
     outputs:
       signed: ${{ steps.signing.outputs.signed }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -439,7 +439,7 @@ jobs:
       # Signs desktop .msi/.exe installers AND sec-kit.exe before zipping.
       - name: Sign installers and CLI with Azure Trusted Signing
         if: steps.signing.outputs.mode == 'signed'
-        uses: azure/trusted-signing-action@v0
+        uses: azure/trusted-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293 # v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -511,7 +511,7 @@ jobs:
           )
           Get-ChildItem dist | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows
           path: dist/*
@@ -531,14 +531,14 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             arch_label: arm64
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-${{ matrix.arch_label }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
           node-version: 22
@@ -614,7 +614,7 @@ jobs:
 
       # Keyless Sigstore signing via GitHub Actions OIDC.
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign artifacts (keyless)
         run: |
@@ -631,11 +631,11 @@ jobs:
 
       - name: Attest build provenance (SLSA level 2)
         if: github.event.repository.private == false
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: "dist/*"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-${{ matrix.target }}
           path: dist/*
@@ -651,7 +651,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Enforce stable-release signing gate
         env:
@@ -667,11 +667,11 @@ jobs:
 
       # `generate_package_manifests.py` uses Python 3.10+ syntax, so pin the
       # interpreter instead of depending on whatever the runner image ships.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
 
@@ -702,7 +702,7 @@ jobs:
           done
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Verify Linux signatures
         run: |
@@ -811,7 +811,7 @@ jobs:
           cat release-notes.md
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: true
           prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}

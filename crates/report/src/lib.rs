@@ -1,4 +1,4 @@
-//! Reporting: JSON, SARIF 2.1.0, Markdown, baseline drift, crosswalks, Typst PDF.
+//! Reporting: JSON, SARIF 2.1.0, Markdown, baseline drift, crosswalks, pure-Rust PDF.
 pub mod brand;
 pub mod crosswalk;
 pub mod drift;

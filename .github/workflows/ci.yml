@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -36,12 +36,12 @@ jobs:
           sudo apt-get install -y cmake pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Rust toolchain (stable >= 1.88)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # PRs restore from main's cache but must not write one. Every PR writing its own entries
           # is what evicts the useful ones and leaves runs with a cold cache anyway.
@@ -70,13 +70,31 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           python3 -m json.tool packs/mcpb/manifest.json >/dev/null
           echo "packs/mcpb/manifest.json is valid JSON."
           python3 -m py_compile scripts/generate_package_manifests.py
           echo "scripts/generate_package_manifests.py compiled cleanly."
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          HEX="$(printf 'a%.0s' {1..64})"
+          cat > "$TMP_DIR/SHA256SUMS.txt" <<EOF
+          ${HEX}  sec-kit-darwin-arm64-cli-unsigned.tar.gz
+          ${HEX}  sec-kit-darwin-x64-cli-unsigned.tar.gz
+          ${HEX}  sec-kit-darwin-arm64-unsigned.dmg
+          ${HEX}  sec-kit-darwin-x64-unsigned.dmg
+          ${HEX}  sec-kit-linux-x64-cli.tar.gz
+          ${HEX}  sec-kit-linux-arm64-cli.tar.gz
+          ${HEX}  Sec-Kit_0.8.0_x64_en-US-unsigned.msi
+          ${HEX}  Sec-Kit_0.8.0_x64-setup-unsigned.exe
+          ${HEX}  sec-kit-windows-x64-unsigned.zip
+          EOF
+          python3 scripts/generate_package_manifests.py \
+            --version 0.8.0-rc.6 --tag v0.8.0-rc.6 \
+            --checksums "$TMP_DIR/SHA256SUMS.txt" --out-dir "$TMP_DIR/out"
           if command -v ruby >/dev/null 2>&1; then
-            ruby -c packaging/homebrew/Formula/sec-kit.rb
-            ruby -c packaging/homebrew/Casks/sec-kit.rb
+            ruby -c "$TMP_DIR/out/homebrew/Formula/sec-kit.rb"
+            ruby -c "$TMP_DIR/out/homebrew/Casks/sec-kit.rb"
           fi
 
   # Supply-chain gate. A security product must not ship un-audited dependencies, and an advisory
@@ -88,11 +106,11 @@ jobs:
     name: Supply chain (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # Pinned: a cargo-deny release must not be able to change what the gate means without review.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-deny@0.22
       - name: Audit advisories, licenses, bans and sources
@@ -102,7 +120,7 @@ jobs:
       - name: Record the advisory snapshot
         if: always()
         run: cargo deny --all-features check advisories --format json > deny-advisories.json || true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: deny-advisories
@@ -114,7 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Check Tauri v2 security invariants
         shell: bash
@@ -125,9 +143,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm

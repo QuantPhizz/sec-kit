@@ -6,24 +6,28 @@ containing ready-to-publish Homebrew and WinGet manifests.
 
 ## Layout
 
-- `packaging/homebrew/Formula/sec-kit.rb` — Homebrew Formula for the `sec-kit` CLI
-  (macOS universal + Linux x64/ARM64).
-- `packaging/homebrew/Casks/sec-kit.rb` — Homebrew Cask for `Sec-Kit.app`
-  (macOS universal `.dmg`).
-- `packaging/winget/manifests/q/QuantPhizz/SecKit/<version>/` — WinGet 1.6.0
+Homebrew and WinGet manifests are generated per release into
+`sec-kit-package-manifests.tar.gz` by `scripts/generate_package_manifests.py`
+rather than committed stale in git:
+
+- `homebrew/Formula/sec-kit.rb` — Homebrew Formula for the `sec-kit` CLI
+  (macOS arm64/x64 + Linux x64/arm64).
+- `homebrew/Casks/sec-kit.rb` — Homebrew Cask for `Sec-Kit.app`
+  (macOS arm64/x64 `.dmg`).
+- `winget/manifests/q/QuantPhizz/SecKit/<version>/` — WinGet 1.6.0
   multi-file manifest for the Windows desktop installer (`.msi` + NSIS `.exe`).
-- `packaging/winget/manifests/q/QuantPhizz/SecKit/CLI/<version>/` — WinGet 1.6.0
+- `winget/manifests/q/QuantPhizz/SecKit/CLI/<version>/` — WinGet 1.6.0
   multi-file portable manifest for the Windows CLI (`sec-kit.exe`).
 
 ## Regenerating Locally for a Release Tag
 
 ```bash
 python3 scripts/generate_package_manifests.py \
-  --version 0.2.0 \
-  --tag v0.2.0 \
+  --version 0.8.0-rc.6 \
+  --tag v0.8.0-rc.6 \
   --repo QuantPhizz/sec-kit \
   --checksums /path/to/SHA256SUMS.txt \
-  --out-dir packaging
+  --out-dir /tmp/sec-kit-manifests
 ```
 
 Client forks with BYO signing simply pass `--repo <org>/<repo>` (and optional

@@ -11,7 +11,7 @@ Claude Desktop. Nothing is uploaded. There is no account, no telemetry, and no c
 
 ## Current Release Status
 
-> **`v0.8.0-rc.1` — pre-release. macOS and Windows installers are unsigned.**
+> **`v0.8.0-rc.6` — pre-release. macOS and Windows installers are unsigned.**
 >
 > **What this means for you:** macOS Gatekeeper and Windows SmartScreen will warn you on first
 > install because the builds are not yet code-signed. This is a missing certificate, not a
@@ -121,7 +121,7 @@ public IPs, and home-directory usernames.
 **CLI instead of the app:**
 
 ```bash
-curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.1/sec-kit-darwin-arm64-cli-unsigned.tar.gz
+curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.6/sec-kit-darwin-arm64-cli-unsigned.tar.gz
 tar -xzf sec-kit-darwin-arm64-cli-unsigned.tar.gz
 sudo mv sec-kit /usr/local/bin/
 sec-kit --version
@@ -157,21 +157,21 @@ sec-kit --version
 **Debian / Ubuntu:**
 
 ```bash
-curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.1/Sec-Kit_0.8.0_amd64.deb
+curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.6/Sec-Kit_0.8.0_amd64.deb
 sudo dpkg -i Sec-Kit_0.8.0_amd64.deb
 ```
 
 **Fedora / RHEL:**
 
 ```bash
-curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.1/Sec-Kit-0.8.0-1.x86_64.rpm
+curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.6/Sec-Kit-0.8.0-1.x86_64.rpm
 sudo rpm -i Sec-Kit-0.8.0-1.x86_64.rpm
 ```
 
 **Any distribution (AppImage):**
 
 ```bash
-curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.1/Sec-Kit_0.8.0_amd64.AppImage
+curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.6/Sec-Kit_0.8.0_amd64.AppImage
 chmod +x Sec-Kit_0.8.0_amd64.AppImage
 ./Sec-Kit_0.8.0_amd64.AppImage
 ```
@@ -179,7 +179,7 @@ chmod +x Sec-Kit_0.8.0_amd64.AppImage
 **CLI (x64 or arm64):**
 
 ```bash
-curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.1/sec-kit-linux-x64-cli.tar.gz
+curl -LO https://github.com/QuantPhizz/sec-kit/releases/download/v0.8.0-rc.6/sec-kit-linux-x64-cli.tar.gz
 tar -xzf sec-kit-linux-x64-cli.tar.gz
 sudo install -m 0755 sec-kit /usr/local/bin/
 sec-kit --version
