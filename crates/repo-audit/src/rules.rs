@@ -151,6 +151,77 @@ struct Hit {
     auto_fixable: bool,
 }
 
+fn is_comment_line(relative: &Path, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let ext = relative
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let file_name = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let slash_lang = matches!(
+        ext.as_str(),
+        "rs" | "go"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "java"
+            | "kt"
+            | "kts"
+            | "cs"
+            | "swift"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "php"
+            | "tf"
+            | "hcl"
+    );
+    let hash_lang = matches!(
+        ext.as_str(),
+        "py" | "rb"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "tf"
+            | "hcl"
+            | "conf"
+            | "ini"
+            | "env"
+    ) || file_name == "dockerfile"
+        || file_name.starts_with("dockerfile.")
+        || file_name.ends_with(".dockerfile");
+
+    let is_slash_comment = slash_lang
+        && (trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with("* ")
+            || trimmed == "*"
+            || trimmed.starts_with("*/"));
+    let is_hash_comment = hash_lang && trimmed.starts_with('#');
+    let is_sql_comment = ext == "sql" && trimmed.starts_with("--");
+
+    is_slash_comment || is_hash_comment || is_sql_comment
+}
+
 /// Scan one text file for static rules and literal credentials.
 pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
     if text
@@ -172,6 +243,7 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
             continue;
         }
 
+        let comment_line = is_comment_line(relative, line);
         let provider_detail = provider_secret_detail(line, line_number);
         if let Some(detail) = &provider_detail {
             match provider.as_mut() {
@@ -189,6 +261,9 @@ pub fn scan_text(relative: &Path, text: &str) -> Vec<Finding> {
         }
 
         for rule in RULES {
+            if comment_line && rule.domain != Domain::SecretsAtRest {
+                continue;
+            }
             let matched = if rule.require_all {
                 rule.needles.iter().all(|needle| lower.contains(needle))
             } else {
@@ -631,5 +706,73 @@ mod tests {
                 .iter()
                 .any(|t| t == "rotate-immediately")
         );
+    }
+
+    #[test]
+    fn non_secret_rules_ignore_comment_lines() {
+        let rust_comments = concat!(
+            "//! privileged: true\n",
+            "/// verify=False\n",
+            "// sha1\n",
+            "/* 0.0.0.0 */\n",
+            " * 0.0.0.0\n",
+            "*/\n",
+        );
+        assert!(scan_text(Path::new("src/lib.rs"), rust_comments).is_empty());
+
+        let rust_code = concat!(
+            "let a = \"privileged: true\";\n",
+            "let b = \"verify=False\";\n",
+            "let c = sha1(x);\n",
+            "let d = \"0.0.0.0\";\n",
+        );
+        let rust_hits = scan_text(Path::new("src/lib.rs"), rust_code);
+        for rule_id in ["CODE-007", "PQ-009", "PQ-008", "NET-002"] {
+            assert!(
+                rust_hits.iter().any(|f| f.rule_id == rule_id),
+                "expected {rule_id} in uncommented rust code: {rust_hits:?}"
+            );
+        }
+
+        assert!(scan_text(Path::new("docker-compose.yml"), "# privileged: true\n").is_empty());
+        assert!(
+            scan_text(Path::new("docker-compose.yml"), "privileged: true\n")
+                .iter()
+                .any(|f| f.rule_id == "CODE-007")
+        );
+
+        assert!(scan_text(Path::new("client.py"), "# verify=False\n").is_empty());
+        assert!(
+            scan_text(Path::new("client.py"), "requests.get(u, verify=False)\n")
+                .iter()
+                .any(|f| f.rule_id == "PQ-009")
+        );
+
+        assert!(scan_text(Path::new("init.sql"), "-- 0.0.0.0\n").is_empty());
+        assert!(
+            scan_text(Path::new("init.sql"), "GRANT ALL TO 'app'@'0.0.0.0';\n")
+                .iter()
+                .any(|f| f.rule_id == "NET-002")
+        );
+    }
+
+    #[test]
+    fn secret_rules_still_fire_inside_comments() {
+        let rust_comment_secret =
+            format!("// temp key: sk-proj-{}\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4");
+        let rust_hits = scan_text(Path::new("src/config.rs"), &rust_comment_secret);
+        let secret = rust_hits
+            .iter()
+            .find(|f| f.rule_id == "SECRET-003")
+            .expect("SECRET-003 must still fire inside comments");
+        assert_eq!(secret.severity, Severity::Critical);
+
+        let py_comment_key = "# -----BEGIN RSA PRIVATE KEY-----\n";
+        let py_hits = scan_text(Path::new("app.py"), py_comment_key);
+        let pkey = py_hits
+            .iter()
+            .find(|f| f.rule_id == "SECRET-001")
+            .expect("SECRET-001 must still fire inside comments");
+        assert_eq!(pkey.severity, Severity::Critical);
     }
 }

@@ -190,9 +190,57 @@ describe("Sec-Kit Desktop 4-tier HUD DOM verification", () => {
     assert.ok(html.includes("owner: qa-team"));
     assert.ok(html.includes("expires: 2027-12-31"));
     assert.ok(html.includes("Isolated local lab fixture"));
-    assert.ok(html.includes("Accept Risk / Waive"), "ProAgencyView must expose Accept Risk / Waive action");
+    assert.ok(html.includes("Waive (No Fix)"), "ProAgencyView must expose Waive (No Fix) action");
     assert.ok(html.includes("SECRET-005"), "ProAgencyView must expose opt-in git history toggle");
     assert.ok(html.includes("SUPPLY-003"), "ProAgencyView must expose opt-in OSV advisory toggle");
+  });
+
+  it("Pro & Agency View keeps deep-scan toggles interactive before folder selection and shows baseline cue", async () => {
+    const mod = await vite.ssrLoadModule("/src/views/ProAgencyView.tsx");
+    const html = renderToStaticMarkup(
+      React.createElement(mod.default, {
+        mode: "pro",
+        report: SAMPLE_REPORT,
+        projectPath: null,
+        portfolioPaths: [],
+        brand: SAMPLE_BRAND,
+        domains: [],
+        scanning: false,
+        error: null,
+        onSelectProject: () => {},
+        onChangePortfolio: () => {},
+        onChangeBrand: () => {},
+        onChangeDomains: () => {},
+        onRunScan: () => {},
+        onExport: () => {},
+        onExportProof: () => {},
+      }),
+    );
+    assertStrictCspHtml(html, "ProAgencyView (no folder)");
+    for (const ruleId of ["SECRET-005", "SUPPLY-003"]) {
+      const idx = html.indexOf(ruleId);
+      assert.ok(idx !== -1, `${ruleId} label missing`);
+      const labelStart = html.lastIndexOf("<label", idx);
+      const labelHtml = html.slice(labelStart, idx);
+      const inputMatch = labelHtml.match(/<input[^>]*>/);
+      assert.ok(inputMatch, `${ruleId} checkbox input missing`);
+      assert.ok(
+        !/\bdisabled(?:=|\b)/i.test(inputMatch[0]),
+        `${ruleId} checkbox must not be disabled before folder selection: ${inputMatch[0]}`,
+      );
+    }
+    assert.ok(
+      html.includes("Baseline recorded (1 scan for this target)"),
+      "SolutionsPanel must render single-scan baseline cue",
+    );
+    assert.ok(
+      html.includes("Project-scoped checks — select a project folder above to run them."),
+      "ProAgencyView must show project-scoped cue when no folder is selected",
+    );
+    assert.ok(
+      html.includes("Select a project folder above to record expiring"),
+      "Findings Inspector must show no-folder waiver hint",
+    );
   });
 
   it("App shell renders tier tabs and zero inline styles", async () => {

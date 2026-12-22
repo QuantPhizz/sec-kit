@@ -117,25 +117,27 @@ export default function SolutionsPanel({
     };
   }, [mode, report, providedInsights]);
 
-  const spark = useMemo(
-    () => sparklinePoints(insights?.history ?? []),
-    [insights?.history],
-  );
+  const targetHistory = useMemo(() => {
+    const all = insights?.history ?? [];
+    if (!report) return all;
+    return all.filter((pt) => pt.target === report.target);
+  }, [insights?.history, report]);
+
+  const spark = useMemo(() => sparklinePoints(targetHistory), [targetHistory]);
 
   // Prior scans matching the active report's target scope (newest first) for the Baseline Picker.
   const matchingBaselines = useMemo(() => {
     if (!report) return [];
     const curMs = Date.parse(report.generated_at);
-    return (insights?.history ?? [])
+    return targetHistory
       .filter((pt) => {
-        if (pt.target !== report.target) return false;
         const ptMs = Date.parse(pt.generated_at);
         if (!Number.isNaN(curMs) && !Number.isNaN(ptMs) && ptMs === curMs) return false;
         return pt.generated_at !== report.generated_at;
       })
       .slice()
       .reverse();
-  }, [insights?.history, report]);
+  }, [targetHistory, report]);
 
   const activeSnippet = useMemo(() => {
     const list = insights?.fix_snippets ?? [];
@@ -205,6 +207,11 @@ export default function SolutionsPanel({
             <p className="text-xs text-shield-muted">
               Tracks redacted local scan history to verify fixes and detect new regressions.
             </p>
+            {report !== null && matchingBaselines.length === 0 && (
+              <p className="mt-2 inline-block rounded-md border border-shield-line bg-shield-bg px-2.5 py-1 text-xs text-shield-muted">
+                Baseline recorded (1 scan for this target) — run a 2nd scan or apply a fix to compare drift and unlock the Baseline picker.
+              </p>
+            )}
             {insights?.drift !== null && insights?.drift !== undefined && (
               <div className="mt-2 flex flex-wrap gap-2 text-xs">
                 <span className="rounded-md border border-shield-line bg-shield-bg px-2 py-0.5 text-shield-muted">
@@ -275,7 +282,7 @@ export default function SolutionsPanel({
                 }}
                 className="rounded-lg border border-shield-line bg-shield-bg px-2.5 py-1 text-xs text-shield-text"
               >
-                <option value="">Auto (earliest matching scan)</option>
+                <option value="">Auto (previous for drift · earliest for Proof PDF)</option>
                 {matchingBaselines.map((pt) => (
                   <option key={pt.id} value={pt.id}>
                     {pt.generated_at.slice(0, 16).replace("T", " ")} UTC · Grade {pt.grade} ({pt.total})

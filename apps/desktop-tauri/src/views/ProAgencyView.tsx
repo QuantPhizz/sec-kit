@@ -446,6 +446,7 @@ export default function ProAgencyView({
       const result = await undoRemediation({ snapshotId: manifest.snapshot_id, force: false });
       setNotice(`Restored ${result.restored.length} file(s) from snapshot ${result.snapshot_id}.`);
       setManifest(null);
+      runWithDomains();
     } catch (caught) {
       setRemError(toUiError(caught).message);
     } finally {
@@ -513,6 +514,7 @@ export default function ProAgencyView({
   }
 
   const isAgency = mode === "agency";
+  const hasRepoTarget = projectPath !== null || portfolioPaths.length > 0;
 
   return (
     <section className="space-y-6">
@@ -603,12 +605,12 @@ export default function ProAgencyView({
         </div>
 
         <div className="flex flex-wrap gap-4 rounded-lg border border-shield-line bg-shield-bg px-3 py-2.5 text-xs">
-          <label className="flex items-center gap-2 text-shield-text">
+          <label className="flex cursor-pointer items-center gap-2 text-shield-text">
             <input
               type="checkbox"
               className="h-3.5 w-3.5 accent-blue-600"
               checked={scanHistory}
-              disabled={scanning || (projectPath === null && portfolioPaths.length === 0)}
+              disabled={scanning}
               onChange={(event) => onChangeScanHistory?.(event.target.checked)}
             />
             <span>
@@ -616,12 +618,12 @@ export default function ProAgencyView({
               last 50 commits)
             </span>
           </label>
-          <label className="flex items-center gap-2 text-shield-text">
+          <label className="flex cursor-pointer items-center gap-2 text-shield-text">
             <input
               type="checkbox"
               className="h-3.5 w-3.5 accent-blue-600"
               checked={checkAdvisories}
-              disabled={scanning || (projectPath === null && portfolioPaths.length === 0)}
+              disabled={scanning}
               onChange={(event) => onChangeCheckAdvisories?.(event.target.checked)}
             />
             <span>
@@ -629,6 +631,17 @@ export default function ProAgencyView({
               names/versions over Rust TLS)
             </span>
           </label>
+          {!hasRepoTarget &&
+            (scanHistory || checkAdvisories ? (
+              <p className="w-full text-xs text-amber-200">
+                Enabled — these checks will run automatically once you select a project folder
+                above (or add a portfolio repo).
+              </p>
+            ) : (
+              <p className="w-full text-xs text-shield-muted">
+                Project-scoped checks — select a project folder above to run them.
+              </p>
+            ))}
         </div>
 
         {scanError !== null && (
@@ -911,10 +924,18 @@ export default function ProAgencyView({
       {/* Findings Inspector */}
       <div className="card">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-base font-semibold">
-            Findings Inspector ({filteredFindings.length}
-            {filteredFindings.length !== findings.length ? ` of ${findings.length}` : ""})
-          </h3>
+          <div>
+            <h3 className="text-base font-semibold">
+              Findings Inspector ({filteredFindings.length}
+              {filteredFindings.length !== findings.length ? ` of ${findings.length}` : ""})
+            </h3>
+            {projectPath === null && (
+              <p className="mt-1 text-xs text-shield-muted">
+                Select a project folder above to record expiring{" "}
+                <span className="font-mono">.sec-kit.toml</span> waivers.
+              </p>
+            )}
+          </div>
           <button
             type="button"
             className="btn-quiet text-xs"
@@ -959,10 +980,11 @@ export default function ProAgencyView({
                         <button
                           type="button"
                           className="rounded border border-shield-line px-2 py-0.5 text-xs font-semibold text-shield-muted hover:bg-shield-line hover:text-shield-text disabled:opacity-50"
+                          title="Record an expiring risk exception in .sec-kit.toml without changing code"
                           disabled={busy}
                           onClick={() => openWaiverModal(finding)}
                         >
-                          Accept Risk / Waive
+                          Waive (No Fix)
                         </button>
                       )}
                     </div>
@@ -1064,14 +1086,15 @@ export default function ProAgencyView({
             className="w-full max-w-lg rounded-2xl border border-shield-line bg-shield-panel p-6"
           >
             <h2 id="waiver-modal-title" className="text-lg font-bold">
-              Accept Risk — {waiverTarget.rule_id}
+              Waive Finding (No Fix) — {waiverTarget.rule_id}
             </h2>
             <p className="mt-1 text-sm text-shield-muted">{waiverTarget.title}</p>
-            <p className="mt-2 text-xs text-shield-muted">
-              Appends an expiring <span className="font-mono">[[waiver]]</span> entry to{" "}
-              <span className="font-mono">.sec-kit.toml</span> inside an undoable rollback snapshot.
-              Expired waivers automatically re-activate and raise{" "}
-              <span className="font-mono">POLICY-001</span>.
+            <p className="mt-2 rounded-lg border border-shield-line bg-shield-bg p-2.5 text-xs text-shield-text">
+              <strong>This does not fix the issue.</strong> It records an expiring{" "}
+              <span className="font-mono">[[waiver]]</span> exception in{" "}
+              <span className="font-mono">.sec-kit.toml</span> inside an undoable rollback snapshot so
+              auditors can see who accepted the risk, why, and when it expires. Expired waivers
+              automatically re-activate and raise <span className="font-mono">POLICY-001</span>.
             </p>
 
             <div className="mt-4 space-y-3 text-xs">

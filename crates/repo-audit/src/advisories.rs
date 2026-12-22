@@ -262,6 +262,31 @@ pub struct AdvisoryMatch {
     pub severity: Severity,
 }
 
+fn extract_summary(vuln: &serde_json::Value, id: &str) -> String {
+    if let Some(summary) = vuln
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return summary.to_owned();
+    }
+    if let Some(first_line) = vuln
+        .get("details")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+    {
+        return if first_line.chars().count() > 120 {
+            let mut truncated: String = first_line.chars().take(120).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            first_line.to_owned()
+        };
+    }
+    format!("see https://osv.dev/vulnerability/{id}")
+}
+
 /// Map an OSV `querybatch` response back onto the queried packages.
 pub fn parse_osv_response(
     packages: &[AdvisoryPackage],
@@ -289,11 +314,7 @@ pub fn parse_osv_response(
                 id: id.to_owned(),
                 package: package.name.clone(),
                 version: package.version.clone(),
-                summary: vuln
-                    .get("summary")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("no summary provided")
-                    .to_owned(),
+                summary: extract_summary(vuln, id),
                 fixed_version: fixed_version_for(vuln, &package.name),
                 severity: severity_for(vuln),
             });
@@ -392,11 +413,7 @@ pub fn match_offline(
                 id: id.to_owned(),
                 package: package.name.clone(),
                 version: package.version.clone(),
-                summary: vuln
-                    .get("summary")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("no summary provided")
-                    .to_owned(),
+                summary: extract_summary(vuln, id),
                 fixed_version: fixed_version_for(vuln, &package.name),
                 severity: severity_for(vuln),
             });
@@ -486,6 +503,43 @@ pub fn findings_from_matches(matches: &[AdvisoryMatch]) -> Vec<Finding> {
     matches
         .iter()
         .map(|advisory| {
+            let is_minimal_stub = advisory.fixed_version.is_none()
+                && advisory
+                    .summary
+                    .starts_with("see https://osv.dev/vulnerability/");
+            let technical_detail = if is_minimal_stub {
+                format!(
+                    "{} {} matches {} ({})",
+                    advisory.package, advisory.version, advisory.id, advisory.summary
+                )
+            } else {
+                format!(
+                    "{} {} is affected by {}: {}{}",
+                    advisory.package,
+                    advisory.version,
+                    advisory.id,
+                    advisory.summary,
+                    advisory
+                        .fixed_version
+                        .as_deref()
+                        .map(|v| format!(" (fixed in {v})"))
+                        .unwrap_or_else(|| " (no fixed version published)".to_owned())
+                )
+            };
+            let remediation = if is_minimal_stub {
+                format!(
+                    "Review https://osv.dev/vulnerability/{} and upgrade {} to a patched release if available.",
+                    advisory.id, advisory.package
+                )
+            } else {
+                match advisory.fixed_version.as_deref() {
+                    Some(version) => format!("Upgrade {} to {version} or later.", advisory.package),
+                    None => format!(
+                        "No fixed version is published; track {} and consider replacing it.",
+                        advisory.package
+                    ),
+                }
+            };
             Finding::new(
                 "SUPPLY-003",
                 "Dependency has a known published vulnerability",
@@ -496,26 +550,9 @@ pub fn findings_from_matches(matches: &[AdvisoryMatch]) -> Vec<Finding> {
             .with_plain_summary(
                 "A library this project depends on has a publicly known security flaw. Upgrading removes the risk.",
             )
-            .with_technical_detail(format!(
-                "{} {} is affected by {}: {}{}",
-                advisory.package,
-                advisory.version,
-                advisory.id,
-                advisory.summary,
-                advisory
-                    .fixed_version
-                    .as_deref()
-                    .map(|v| format!(" (fixed in {v})"))
-                    .unwrap_or_else(|| " (no fixed version published)".to_owned())
-            ))
+            .with_technical_detail(technical_detail)
             .with_location(format!("{}@{}", advisory.package, advisory.version))
-            .with_remediation(match advisory.fixed_version.as_deref() {
-                Some(version) => format!("Upgrade {} to {version} or later.", advisory.package),
-                None => format!(
-                    "No fixed version is published; track {} and consider replacing it.",
-                    advisory.package
-                ),
-            })
+            .with_remediation(remediation)
             .with_compliance_tag("SOC2-CC7.1")
         })
         .collect()
@@ -721,5 +758,60 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         collect_npm(&doc, &mut set);
         let names: Vec<&str> = set.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["lodash"]);
+    }
+
+    #[test]
+    fn minimal_querybatch_stub_links_osv_without_false_no_fix_claim() {
+        let packages = vec![AdvisoryPackage {
+            ecosystem: "cargo".to_owned(),
+            name: "demo-crate".to_owned(),
+            version: "1.2.3".to_owned(),
+        }];
+        let body = serde_json::json!({
+            "results": [{ "vulns": [{ "id": "RUSTSEC-2026-0543" }] }]
+        });
+        let matches = parse_osv_response(&packages, &body);
+        assert_eq!(matches.len(), 1);
+        let findings = findings_from_matches(&matches);
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .technical_detail
+                .contains("https://osv.dev/vulnerability/RUSTSEC-2026-0543")
+        );
+        assert!(!findings[0].technical_detail.contains("no summary provided"));
+        assert!(
+            !findings[0]
+                .technical_detail
+                .contains("no fixed version published")
+        );
+        assert!(
+            findings[0]
+                .remediation
+                .contains("https://osv.dev/vulnerability/RUSTSEC-2026-0543")
+        );
+    }
+
+    #[test]
+    fn details_first_line_used_when_summary_missing() {
+        let long_line = "a".repeat(140);
+        let vuln = serde_json::json!({
+            "id": "GHSA-detail-1",
+            "summary": "   ",
+            "details": format!("\n   \n  {long_line}\nSecond line ignored\n")
+        });
+        let summary = extract_summary(&vuln, "GHSA-detail-1");
+        assert_eq!(summary.chars().count(), 121);
+        assert!(summary.ends_with('…'));
+        assert!(summary.starts_with(&"a".repeat(120)));
+
+        let short_vuln = serde_json::json!({
+            "id": "GHSA-detail-2",
+            "details": "\n  Buffer over-read in parser.\nMore context.\n"
+        });
+        assert_eq!(
+            extract_summary(&short_vuln, "GHSA-detail-2"),
+            "Buffer over-read in parser."
+        );
     }
 }
